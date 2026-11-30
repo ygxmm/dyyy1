@@ -13961,6 +13961,65 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
 
 %end
 
+@interface DYYYDanmuCommentBackdropState : NSObject
+@property(nonatomic, strong) NSMapTable<UIView *, UIView *> *backgrounds;
+@property(nonatomic, strong) NSHashTable<UIView *> *hiddenChildren;
+@end
+
+@implementation DYYYDanmuCommentBackdropState
+@end
+
+static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHashTable<UIView *> *hosts) {
+    static char stateKey;
+    DYYYDanmuCommentBackdropState *state = objc_getAssociatedObject(controller, &stateKey);
+    if (!state) {
+        if (!hosts.count) return;
+        state = [DYYYDanmuCommentBackdropState new];
+        state.backgrounds = [NSMapTable weakToWeakObjectsMapTable];
+        state.hiddenChildren = [NSHashTable hashTableWithOptions:
+            NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+        objc_setAssociatedObject(controller, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+
+    for (UIView *host in state.backgrounds.keyEnumerator.allObjects) {
+        if ([hosts containsObject:host]) continue;
+        [[state.backgrounds objectForKey:host] removeFromSuperview];
+        [state.backgrounds removeObjectForKey:host];
+    }
+
+    NSHashTable<UIView *> *nativeTargets = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    for (UIView *host in hosts) {
+        UIView *background = [state.backgrounds objectForKey:host];
+        for (UIView *child in host.subviews) {
+            if (child == background) continue;
+            [nativeTargets addObject:child];
+            break;
+        }
+        if (!background) {
+            background = [[UIView alloc] initWithFrame:host.bounds];
+            background.backgroundColor = [UIColor whiteColor];
+            background.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            [state.backgrounds setObject:background forKey:host];
+        }
+        if (!CGRectEqualToRect(background.frame, host.bounds)) background.frame = host.bounds;
+        if (background.superview != host) [host addSubview:background];
+        else if (host.subviews.lastObject != background) [host bringSubviewToFront:background];
+    }
+
+    // 只记录本功能主动隐藏的子视图，不接管原生已经隐藏的子视图。
+    for (UIView *child in state.hiddenChildren.allObjects) {
+        if ([nativeTargets containsObject:child]) continue;
+        [state.hiddenChildren removeObject:child];
+        if (child.hidden) child.hidden = NO;
+    }
+    for (UIView *child in nativeTargets) {
+        if (child.hidden) continue;
+        [state.hiddenChildren addObject:child];
+        child.hidden = YES;
+    }
+    if (!hosts.count) objc_setAssociatedObject(controller, &stateKey, nil, OBJC_ASSOCIATION_ASSIGN);
+}
+
 %hook AWECommentContainerViewController
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -13999,9 +14058,8 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
     _TtC33AWECommentPanelContainerSwiftImpl30CommentContainerInnerViewModel *pausedViewModel = dyyyLastCommentPauseViewModel;
     %orig;
 
-    // Comment media preview temporarily drives this lifecycle callback while
-    // the comment panel is still active. Mirror the host's lifecycle gate so
-    // opening an image cannot release the comment-owned playback pause.
+    // 预览评论媒体会暂时触发退场回调，但评论面板仍在使用。
+    // 沿用抖音的生命周期判断，避免预览图片时恢复播放或移除弹幕背景。
     if (skipsPanelLifecycle) {
         dyyyCommentViewVisible = YES;
         updateSpeedButtonVisibility();
@@ -14009,6 +14067,7 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
         return;
     }
 
+    DYYYUpdateDanmuCommentBackdrops(self, nil);
     [DYYYFullscreenCoordinator commentController:self visible:NO];
     dyyyCommentViewVisible = NO;
     updateSpeedButtonVisibility();
@@ -14020,8 +14079,10 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
     %orig;
     [DYYYFullscreenCoordinator commentController:self visible:YES];
 
-    if (!DYYYGetBool(@"DYYYEnableCommentBlur"))
+    if (!DYYYGetBool(@"DYYYEnableCommentBlur")) {
+        DYYYUpdateDanmuCommentBackdrops(self, nil);
         return;
+    }
 
     Class containerViewClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputContainerView");
     NSArray<UIView *> *containerViews = [DYYYUtils findAllSubviewsOfClass:containerViewClass inContainer:self.view];
@@ -14039,6 +14100,7 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
 
     Class middleContainerClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputViewMiddleContainer");
     NSArray<UIView *> *middleContainers = [DYYYUtils findAllSubviewsOfClass:middleContainerClass inContainer:self.view];
+    NSHashTable<UIView *> *targets = nil;
     for (UIView *middleContainer in middleContainers) {
         BOOL containsDanmu = NO;
         for (UIView *innerSubviewCheck in middleContainer.subviews) {
@@ -14049,19 +14111,10 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
         }
 
         if (containsDanmu) {
-            UIView *parentView = middleContainer.superview;
-            for (UIView *innerSubview in parentView.subviews) {
-                if ([innerSubview isKindOfClass:[UIView class]]) {
-                    if (innerSubview.subviews.count > 0) {
-                        innerSubview.subviews[0].hidden = YES;
-                    }
-
-                    UIView *whiteBackgroundView = [[UIView alloc] initWithFrame:innerSubview.bounds];
-                    whiteBackgroundView.backgroundColor = [UIColor whiteColor];
-                    whiteBackgroundView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    [innerSubview addSubview:whiteBackgroundView];
-                    break;
-                }
+            UIView *host = middleContainer.superview.subviews.firstObject;
+            if (host) {
+                if (!targets) targets = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+                [targets addObject:host];
             }
         } else {
             for (UIView *subview in middleContainer.subviews) {
@@ -14071,6 +14124,7 @@ static void DYYYSetCommentInputSubviewsHidden(UIView *bar, BOOL hidden) {
             }
         }
     }
+    DYYYUpdateDanmuCommentBackdrops(self, targets);
 }
 
 %end
@@ -14225,10 +14279,15 @@ static BOOL DYYYViewHideGate(void) {
         for (NSString *className in targetClassNames) {
             if ([view isKindOfClass:NSClassFromString(className)]) {
                 if ([view isKindOfClass:NSClassFromString(@"AWELeftSideBarEntranceView")]) {
+                    __weak UIView *weakView = view;
+                    __weak HideUIButton *weakButton = hideButton;
                     dispatch_async(dispatch_get_main_queue(), ^{
-                      UIViewController *controller = [hideButton findViewController:view];
+                      UIView *liveView = weakView;
+                      HideUIButton *button = weakButton;
+                      if (!liveView || button != hideButton || !button.isElementsHidden) return;
+                      UIViewController *controller = [button findViewController:liveView];
                       if ([controller isKindOfClass:NSClassFromString(@"AWEFeedContainerViewController")]) {
-                          DYYYApplyClearTargetViewHiddenState(view);
+                          DYYYApplyClearTargetViewHiddenState(liveView);
                       }
                     });
                     break;

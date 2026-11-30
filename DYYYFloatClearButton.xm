@@ -62,6 +62,12 @@ typedef NS_ENUM(NSInteger, DYYYClearProgressMode) {
     DYYYClearProgressModeHide,
 };
 
+@interface HideUIButton ()
+@property(nonatomic, assign) DYYYClearButtonEdge dyyyActiveDragEdge;
+@property(nonatomic, strong) NSHashTable<UIView *> *dyyyTrackedClearViews;
+- (void)dyyyRestoreTrackedClearViews;
+@end
+
 // 清屏隐藏状态栏：遍历所有 window 的 VC 层级，触发系统重新评估状态栏显隐
 static void DYYYRefreshStatusBarVisibility(void) {
     if (![[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideStatusBarOnClear"] ||
@@ -86,6 +92,15 @@ char dyyyClearOriginalAlphaKey;
 static char dyyyClearOriginalHiddenKey;
 static char dyyyClearStateCapturedKey;
 
+static void DYYYTrackClearView(UIView *view, BOOL pending) {
+    NSHashTable<UIView *> *views = hideButton.dyyyTrackedClearViews;
+    // 创建视图时也可能在布局回调之外登记，访问集合时统一加锁。
+    @synchronized (views) {
+        if (pending) [views addObject:view];
+        else [views removeObject:view];
+    }
+}
+
 // AWEAwemePlayVideoPauseIcon 的 alpha 由抖音业务层动态控制（播放=0、暂停=1），
 // 对这类视图使用 hidden 属性隐藏而非修改 alpha，避免与业务层 alpha 控制冲突。
 BOOL DYYYIsDynamicAlphaView(UIView *view) {
@@ -109,6 +124,7 @@ static void DYYYCaptureClearTargetViewStateIfNeeded(UIView *view) {
     objc_setAssociatedObject(view, &dyyyClearStateCapturedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &dyyyClearOriginalAlphaKey, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &dyyyClearOriginalHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DYYYTrackClearView(view, YES);
 }
 
 BOOL DYYYShouldExemptClearTargetView(UIView *view) {
@@ -163,6 +179,7 @@ void DYYYRestoreClearTargetViewStateIfNeeded(UIView *view) {
     objc_setAssociatedObject(view, &dyyyClearOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(view, &dyyyClearOriginalAlphaKey, nil, OBJC_ASSOCIATION_ASSIGN);
     objc_setAssociatedObject(view, &dyyyClearStateCapturedKey, nil, OBJC_ASSOCIATION_ASSIGN);
+    if (!objc_getAssociatedObject(view, &dyyyProgressModeKey)) DYYYTrackClearView(view, NO);
 }
 
 static DYYYClearProgressMode DYYYCurrentClearProgressMode(void) {
@@ -226,6 +243,7 @@ static void DYYYRestoreClearProgressViewState(UIView *view) {
     objc_setAssociatedObject(view, &dyyyProgressOriginalHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &dyyyProgressOriginalInteractionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &dyyyProgressOriginalLayerOpacityKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!DYYYHasCapturedClearTargetViewState(view)) DYYYTrackClearView(view, NO);
 }
 
 static void DYYYApplyClearProgressViewState(UIView *view, DYYYClearProgressMode mode) {
@@ -247,6 +265,7 @@ static void DYYYApplyClearProgressViewState(UIView *view, DYYYClearProgressMode 
             objc_setAssociatedObject(view, &dyyyProgressOriginalHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             objc_setAssociatedObject(view, &dyyyProgressOriginalInteractionKey, @(view.userInteractionEnabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+        DYYYTrackClearView(view, YES);
     }
 
     view.layer.opacity = 0.0f;
@@ -322,28 +341,6 @@ void updateClearButtonVisibility() {
     DYYYApplyClearButtonHiddenState(hideButton, DYYYShouldHideClearButton());
 }
 
-static void forceResetAllUIElements(void) {
-    DYYYPerformClearButtonMutation(^{
-        initTargetClassNames();
-        NSArray<UIView *> *trackedViews = [hideButton.hiddenViewsList copy];
-        for (UIView *view in trackedViews) {
-            DYYYRestoreClearTargetViewStateIfNeeded(view);
-        }
-
-        for (UIWindow *window in [UIApplication sharedApplication].windows) {
-            for (NSString *className in targetClassNames) {
-                Class viewClass = NSClassFromString(className);
-                if (!viewClass)
-                    continue;
-                NSMutableArray *views = [NSMutableArray array];
-                findViewsOfClassHelper(window, viewClass, views);
-                for (UIView *view in views) {
-                    DYYYRestoreClearTargetViewStateIfNeeded(view);
-                }
-            }
-        }
-    });
-}
 void initTargetClassNames(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     NSUInteger configuration = 0;
@@ -400,6 +397,8 @@ void reloadClearButtonConfiguration(void) {
         if (hideButton) {
             if (hideButton.isElementsHidden) {
                 [hideButton safeResetState];
+            } else {
+                [hideButton dyyyRestoreTrackedClearViews];
             }
             [hideButton removeFromSuperview];
             hideButton = nil;
@@ -438,9 +437,6 @@ void reloadClearButtonConfiguration(void) {
     }
     updateClearButtonVisibility();
 }
-@interface HideUIButton ()
-@property(nonatomic, assign) DYYYClearButtonEdge dyyyActiveDragEdge;
-@end
 
 @implementation HideUIButton
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -451,7 +447,8 @@ void reloadClearButtonConfiguration(void) {
         self.layer.cornerRadius = frame.size.width / 2;
         self.layer.masksToBounds = YES;
         self.isElementsHidden = NO;
-        self.hiddenViewsList = [NSMutableArray array];
+        self.dyyyTrackedClearViews = [NSHashTable hashTableWithOptions:
+            NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
 
         self.originalAlpha = 1.0;
         self.alpha = 0.5;
@@ -909,9 +906,7 @@ void reloadClearButtonConfiguration(void) {
         DYYYRefreshStatusBarVisibility();
     } else {
         self.isElementsHidden = NO;
-        forceResetAllUIElements();
-        [self restoreAWEPlayInteractionProgressContainerView];
-        [self.hiddenViewsList removeAllObjects];
+        [self dyyyRestoreTrackedClearViews];
         self.selected = NO;
         updateSpeedButtonVisibility();
 
@@ -925,23 +920,22 @@ void reloadClearButtonConfiguration(void) {
     }
 }
 
-- (void)restoreAWEPlayInteractionProgressContainerView {
+- (void)dyyyRestoreTrackedClearViews {
     DYYYPerformClearButtonMutation(^{
-        for (UIWindow *window in [UIApplication sharedApplication].windows) {
-            [self recursivelyRestoreAWEPlayInteractionProgressContainerViewInView:window];
+        NSArray<UIView *> *views;
+        @synchronized (self.dyyyTrackedClearViews) {
+            views = self.dyyyTrackedClearViews.allObjects;
+            [self.dyyyTrackedClearViews removeAllObjects];
+        }
+        for (UIView *view in views) {
+            DYYYRestoreClearTargetViewStateIfNeeded(view);
+        }
+        for (UIView *view in views) {
+            DYYYRestoreClearProgressViewState(view);
         }
     });
 }
 
-- (void)recursivelyRestoreAWEPlayInteractionProgressContainerViewInView:(UIView *)view {
-    if (DYYYIsClearProgressView(view)) {
-        DYYYRestoreClearProgressViewState(view);
-    }
-
-    for (UIView *subview in view.subviews) {
-        [self recursivelyRestoreAWEPlayInteractionProgressContainerViewInView:subview];
-    }
-}
 - (void)handleLongPress:(UILongPressGestureRecognizer *)gesture {
     if (gesture.state == UIGestureRecognizerStateBegan) {
         [self resetFadeTimer];
@@ -962,7 +956,7 @@ void reloadClearButtonConfiguration(void) {
         [self findAndHideViews:targetClassNames];
         [self hideAWEPlayInteractionProgressContainerView];
         self.isElementsHidden = YES;
-        // self.hidden should be managed by updateClearButtonVisibility
+        // 按钮显隐由可见性更新函数统一处理。
         updateClearButtonVisibility();
         if (self.superview) {
             [self.superview bringSubviewToFront:self];
@@ -979,9 +973,6 @@ void reloadClearButtonConfiguration(void) {
 - (void)recursivelyHideAWEPlayInteractionProgressContainerViewInView:(UIView *)view {
     if (DYYYIsClearProgressView(view)) {
         DYYYApplyClearProgressViewState(view, DYYYCurrentClearProgressMode());
-        if (![self.hiddenViewsList containsObject:view]) {
-            [self.hiddenViewsList addObject:view];
-        }
     }
 
     for (UIView *subview in view.subviews) {
@@ -1006,14 +997,7 @@ void reloadClearButtonConfiguration(void) {
                             continue;
                         }
                     }
-                    if (DYYYShouldExemptClearTargetView(view)) {
-                        DYYYRestoreClearTargetViewStateIfNeeded(view);
-                        continue;
-                    }
                     DYYYApplyClearTargetViewHiddenState(view);
-                    if (![self.hiddenViewsList containsObject:view]) {
-                        [self.hiddenViewsList addObject:view];
-                    }
                 }
             }
         }
@@ -1021,9 +1005,7 @@ void reloadClearButtonConfiguration(void) {
 }
 - (void)safeResetState {
     self.isElementsHidden = NO;
-    forceResetAllUIElements();
-    [self restoreAWEPlayInteractionProgressContainerView];
-    [self.hiddenViewsList removeAllObjects];
+    [self dyyyRestoreTrackedClearViews];
     self.selected = NO;
     updateSpeedButtonVisibility();
 
