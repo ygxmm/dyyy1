@@ -19,6 +19,7 @@ for file in \
   "$TESTS/DYYYFullscreenGeometryTests.m" \
   "$TESTS/DYYYNowPlayingPolicyTests.m" \
   "$TESTS/check_fullscreen_frame_stability.py" \
+  "$TESTS/check_comment_media_paging.py" \
   "$ROOT/Sources/Features/DYYYFullscreenGeometry.h" \
   "$ROOT/Sources/Features/DYYYFullscreenGeometry.m" \
   "$FEATURES/DYYYNowPlayingPrivacy.h" \
@@ -48,6 +49,7 @@ python3 "$TESTS/check_video_quality_integration.py"
 python3 "$TESTS/check_maintenance_integration.py"
 python3 "$TESTS/check_story_layout_integration.py"
 python3 "$TESTS/check_fullscreen_frame_stability.py"
+python3 "$TESTS/check_comment_media_paging.py"
 python3 "$TESTS/check_view_lifecycle_integration.py"
 
 if ! command -v xcrun >/dev/null 2>&1; then

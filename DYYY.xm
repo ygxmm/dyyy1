@@ -16684,6 +16684,7 @@ static char kDYYYMediaCollectionExpandedKey;
 static char kDYYYMediaCollectionSizeKey;
 static char kDYYYMediaNativeReanchorKey;
 static char kDYYYMediaPendingReanchorKey;
+static char kDYYYMediaPendingIndexKey;
 
 static NSHashTable<UIView *> *gDYYYMediaManagedViews;
 static NSHashTable<UIViewController *> *gDYYYMediaControllers;
@@ -16907,12 +16908,35 @@ static BOOL DYYYMediaRectsClose(CGRect a, CGRect b) {
     return fabs(CGRectGetMinX(a) - CGRectGetMinX(b)) <= 0.5 && fabs(CGRectGetMinY(a) - CGRectGetMinY(b)) <= 0.5 && DYYYMediaSizesClose(a.size, b.size);
 }
 
-static BOOL DYYYMediaReanchorCurrentItem(AWECommentMediaFeedViewController *c, UICollectionView *col) {
-    NSInteger idx = (NSInteger)c.currentIndex;
+static NSInteger DYYYMediaCaptureVisibleIndex(AWECommentMediaFeedViewController *c, UICollectionView *col) {
+    NSArray<NSIndexPath *> *visible = [col.indexPathsForVisibleItems sortedArrayUsingComparator:^NSComparisonResult(NSIndexPath *a, NSIndexPath *b) {
+        if (a.section != b.section) return a.section < b.section ? NSOrderedAscending : NSOrderedDescending;
+        return a.item < b.item ? NSOrderedAscending : (a.item > b.item ? NSOrderedDescending : NSOrderedSame);
+    }];
+    if (visible.count == 0) return (NSInteger)c.currentIndex;
+    CGPoint center = CGPointMake(CGRectGetMidX(col.bounds), CGRectGetMidY(col.bounds));
+    NSIndexPath *best = nil;
+    CGFloat bestDistance = CGFLOAT_MAX;
+    for (NSIndexPath *indexPath in visible) {
+        UICollectionViewLayoutAttributes *attributes = [col.collectionViewLayout layoutAttributesForItemAtIndexPath:indexPath];
+        if (!attributes) continue;
+        CGFloat dx = attributes.center.x - center.x;
+        CGFloat dy = attributes.center.y - center.y;
+        CGFloat distance = dx * dx + dy * dy;
+        if (distance < bestDistance) { bestDistance = distance; best = indexPath; }
+    }
+    return best ? (NSInteger)best.item : (NSInteger)c.currentIndex;
+}
+
+static BOOL DYYYMediaReanchorIndex(AWECommentMediaFeedViewController *c, UICollectionView *col, NSInteger idx) {
     if (idx < 0 || col.numberOfSections == 0 || idx >= [col numberOfItemsInSection:0]) return NO;
     NSIndexPath *p = [NSIndexPath indexPathForItem:idx inSection:0];
     [col scrollToItemAtIndexPath:p atScrollPosition:UICollectionViewScrollPositionCenteredVertically animated:NO];
     return YES;
+}
+
+static BOOL DYYYMediaReanchorCurrentItem(AWECommentMediaFeedViewController *c, UICollectionView *col) {
+    return DYYYMediaReanchorIndex(c, col, (NSInteger)c.currentIndex);
 }
 
 static void DYYYMediaResetCollectionState(AWECommentMediaFeedViewController *c) {
@@ -16949,6 +16973,10 @@ static void DYYYMediaApplyCollectionState(AWECommentMediaFeedViewController *c, 
     BOOL wasExpanded = [objc_getAssociatedObject(col, &kDYYYMediaCollectionExpandedKey) boolValue];
     NSValue *lastSize = objc_getAssociatedObject(col, &kDYYYMediaCollectionSizeKey);
     BOOL sizeChanged = !wasExpanded || !lastSize || !DYYYMediaSizesClose(lastSize.CGSizeValue, target);
+    if (sizeChanged) {
+        NSInteger visibleIndex = DYYYMediaCaptureVisibleIndex(c, col);
+        objc_setAssociatedObject(c, &kDYYYMediaPendingIndexKey, @(visibleIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     objc_setAssociatedObject(col, &kDYYYMediaCollectionExpandedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(col, &kDYYYMediaCollectionSizeKey, [NSValue valueWithCGSize:target], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(c, &kDYYYMediaNativeReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -16960,8 +16988,13 @@ static void DYYYMediaApplyCollectionState(AWECommentMediaFeedViewController *c, 
             [col.collectionViewLayout invalidateLayout];
             [col layoutIfNeeded];
         }
-        if (pending && DYYYMediaReanchorCurrentItem(c, col)) {
-            objc_setAssociatedObject(c, &kDYYYMediaPendingReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (pending) {
+            NSNumber *savedIndex = objc_getAssociatedObject(c, &kDYYYMediaPendingIndexKey);
+            NSInteger index = savedIndex ? savedIndex.integerValue : (NSInteger)c.currentIndex;
+            if (DYYYMediaReanchorIndex(c, col, index)) {
+                objc_setAssociatedObject(c, &kDYYYMediaPendingReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(c, &kDYYYMediaPendingIndexKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
         }
     }];
 }
