@@ -16662,270 +16662,278 @@ static void v212_setBg(id self, SEL _cmd, id color) {
 
 }
 
-// ==================== 评论区图片清理底栏（DYKiller 提取） ====================
-// 开关 key: DYYYCommentMediaCleanBottomBar（设置项在 DYYYSettings.xm 视频播放界面）
+// ==================== 评论区图片清理底栏 ====================
+// 只处理大图页的装饰和互动；原生控制器仍负责选图、分页和容器几何。
+static Class gDYYYMediaFeedClass;
+static Class gDYYYMediaCommonControllerClass;
+static Class gDYYYMediaInteractionControllerClass;
+static Class gDYYYMediaInputClass;
+static Class gDYYYMediaGradientClass;
+static Class gDYYYMediaInteractionViewClass;
+static Class gDYYYMediaUserNameViewClass;
+static Class gDYYYMediaInteractionTagClass;
+static Class gDYYYMediaPreviewClass;
 
-static NSString *const kDYYYMediaInputClass = @"AWECommentInputViewSwiftImpl.CommentInputContainerView";
-static NSString *const kDYYYMediaCommonControllerClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedCommonImageCellViewController";
-static NSString *const kDYYYMediaInteractionControllerClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionViewController";
-static NSString *const kDYYYMediaInteractionViewClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionView";
-static NSString *const kDYYYMediaUserNameViewClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedUserNameContainerView";
-static NSString *const kDYYYMediaInteractionTagClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionTag";
-static NSString *const kDYYYMediaPreviewClass = @"AWECommentMediaFeedSwfitImpl.CommentMediaFeedImagePreviewView";
-static NSString *const kDYYYMediaBackButtonIdentifier = @"CommentMediaFeedBackButton";
+@interface DYYYMediaChromeState : NSObject
+@property (nonatomic, weak) UIView *root;
+@end
 
-static char kDYYYMediaVisibilityManagedKey;
-static char kDYYYMediaOriginalAlphaKey;
-static char kDYYYMediaOriginalHiddenKey;
-static char kDYYYMediaOriginalInteractionKey;
-static char kDYYYMediaOriginalAccessibilityKey;
+@implementation DYYYMediaChromeState
+@end
+
+static char kDYYYMediaChromeStateKey;
 static char kDYYYMediaOriginalContentModeKey;
 static NSHashTable<UIView *> *gDYYYMediaManagedViews;
 
 static BOOL DYYYCommentMediaCleanerEnabled(void) {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYCommentMediaCleanBottomBar"];
+    return DYYYGetBoolCached(@"DYYYCommentMediaCleanBottomBar");
 }
 
-static void DYYYMediaRememberVisibility(UIView *view) {
-    if (!view || [objc_getAssociatedObject(view, &kDYYYMediaVisibilityManagedKey) boolValue]) return;
-    objc_setAssociatedObject(view, &kDYYYMediaOriginalAlphaKey, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kDYYYMediaOriginalHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kDYYYMediaOriginalInteractionKey, @(view.userInteractionEnabled), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kDYYYMediaOriginalAccessibilityKey, @(view.accessibilityElementsHidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &kDYYYMediaVisibilityManagedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [gDYYYMediaManagedViews addObject:view];
+static void DYYYMediaRestoreVisibility(UIView *view, DYYYMediaChromeState *state) {
+    if (!state) return;
+    objc_setAssociatedObject(view, &kDYYYMediaChromeStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (view.hidden) view.hidden = NO;
+    if (!objc_getAssociatedObject(view, &kDYYYMediaOriginalContentModeKey)) [gDYYYMediaManagedViews removeObject:view];
 }
 
-static void DYYYMediaSuppressView(UIView *view) {
-    if (!view) return;
-    DYYYMediaRememberVisibility(view);
-    if (view.alpha != 0.0) view.alpha = 0.0;
-    if (!view.hidden) view.hidden = YES;
-    if (view.userInteractionEnabled) view.userInteractionEnabled = NO;
-    if (!view.accessibilityElementsHidden) view.accessibilityElementsHidden = YES;
+static BOOL DYYYMediaBelongsToRoot(UIView *view, UIView *root) {
+    return view && root.window && view.window == root.window && [view isDescendantOfView:root];
+}
+
+static void DYYYMediaSuppressView(UIView *view, UIView *root) {
+    if (view == root || !DYYYMediaBelongsToRoot(view, root)) return;
+    DYYYMediaChromeState *state = objc_getAssociatedObject(view, &kDYYYMediaChromeStateKey);
+    if (state && state.root != root) {
+        DYYYMediaRestoreVisibility(view, state);
+        state = nil;
+    }
+    // 原生已经隐藏的控件不登记，关闭时不擅自显示它。
+    if (view.hidden) return;
+    if (!state) {
+        state = [DYYYMediaChromeState new];
+        state.root = root;
+        objc_setAssociatedObject(view, &kDYYYMediaChromeStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [gDYYYMediaManagedViews addObject:view];
+    }
+    view.hidden = YES;
 }
 
 static void DYYYMediaApplyAspectFit(UIView *view) {
-    if (!view) return;
+    if (view.contentMode == UIViewContentModeScaleAspectFit) return;
     if (!objc_getAssociatedObject(view, &kDYYYMediaOriginalContentModeKey)) {
         objc_setAssociatedObject(view, &kDYYYMediaOriginalContentModeKey, @(view.contentMode), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [gDYYYMediaManagedViews addObject:view];
     }
-    if (view.contentMode != UIViewContentModeScaleAspectFit) view.contentMode = UIViewContentModeScaleAspectFit;
+    view.contentMode = UIViewContentModeScaleAspectFit;
 }
 
-static void DYYYMediaRestoreView(UIView *view) {
-    if (!view) return;
-    if ([objc_getAssociatedObject(view, &kDYYYMediaVisibilityManagedKey) boolValue]) {
-        NSNumber *alpha = objc_getAssociatedObject(view, &kDYYYMediaOriginalAlphaKey);
-        NSNumber *hidden = objc_getAssociatedObject(view, &kDYYYMediaOriginalHiddenKey);
-        NSNumber *interaction = objc_getAssociatedObject(view, &kDYYYMediaOriginalInteractionKey);
-        NSNumber *accessibility = objc_getAssociatedObject(view, &kDYYYMediaOriginalAccessibilityKey);
-        if (alpha) view.alpha = alpha.doubleValue;
-        if (hidden) view.hidden = hidden.boolValue;
-        if (interaction) view.userInteractionEnabled = interaction.boolValue;
-        if (accessibility) view.accessibilityElementsHidden = accessibility.boolValue;
-        objc_setAssociatedObject(view, &kDYYYMediaVisibilityManagedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, &kDYYYMediaOriginalAlphaKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, &kDYYYMediaOriginalHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, &kDYYYMediaOriginalInteractionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        objc_setAssociatedObject(view, &kDYYYMediaOriginalAccessibilityKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    NSNumber *cm = objc_getAssociatedObject(view, &kDYYYMediaOriginalContentModeKey);
-    if (cm) {
-        view.contentMode = (UIViewContentMode)cm.integerValue;
-        objc_setAssociatedObject(view, &kDYYYMediaOriginalContentModeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    [gDYYYMediaManagedViews removeObject:view];
+static void DYYYMediaRestoreAspectFit(UIView *view) {
+    NSNumber *mode = objc_getAssociatedObject(view, &kDYYYMediaOriginalContentModeKey);
+    if (!mode) return;
+    objc_setAssociatedObject(view, &kDYYYMediaOriginalContentModeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (view.contentMode == UIViewContentModeScaleAspectFit) view.contentMode = (UIViewContentMode)mode.integerValue;
+    if (!objc_getAssociatedObject(view, &kDYYYMediaChromeStateKey)) [gDYYYMediaManagedViews removeObject:view];
 }
 
 static void DYYYMediaRestoreViewsUnderRoot(UIView *root) {
-    if (!root) return;
+    if (!root || gDYYYMediaManagedViews.count == 0) return;
     for (UIView *view in gDYYYMediaManagedViews.allObjects) {
-        if (view == root || [view isDescendantOfView:root]) DYYYMediaRestoreView(view);
+        DYYYMediaChromeState *state = objc_getAssociatedObject(view, &kDYYYMediaChromeStateKey);
+        if (state.root == root) DYYYMediaRestoreVisibility(view, state);
+        if ([view isDescendantOfView:root]) DYYYMediaRestoreAspectFit(view);
     }
 }
 
-// v464.5: 删除未引用的媒体恢复聚合函数（零调用，功能由 DYYYMediaRestoreViewsUnderRoot 覆盖）
-
-static Class DYYYMediaInputClass(void) {
-    static Class cls;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ cls = NSClassFromString(kDYYYMediaInputClass); });
-    return cls;
+static AWECommentMediaFeedViewController *DYYYMediaFeedOwner(UIViewController *controller) {
+    for (NSUInteger i = 0; controller && i < 12; i++, controller = controller.parentViewController) {
+        if (gDYYYMediaFeedClass && [controller isKindOfClass:gDYYYMediaFeedClass]) {
+            return (AWECommentMediaFeedViewController *)controller;
+        }
+    }
+    return nil;
 }
 
-static BOOL DYYYMediaViewContainsClass(UIView *view, NSString *className, NSUInteger depth) {
-    if (!view || depth > 12) return NO;
-    if ([NSStringFromClass(view.class) isEqualToString:className]) return YES;
-    for (UIView *sub in view.subviews) {
-        if (DYYYMediaViewContainsClass(sub, className, depth + 1)) return YES;
+static void DYYYMediaRestoreIfDisabled(AWECommentMediaFeedViewController *page) {
+    if (!DYYYCommentMediaCleanerEnabled()) DYYYMediaRestoreViewsUnderRoot(page.viewIfLoaded);
+}
+
+static UIView *DYYYMediaActiveRoot(AWECommentMediaFeedViewController *page) {
+    if (!DYYYCommentMediaCleanerEnabled()) return nil;
+    UIView *root = page.viewIfLoaded;
+    return root.window ? root : nil;
+}
+
+static BOOL DYYYMediaIsBackButton(UIView *view) {
+    if (![view isKindOfClass:UIButton.class]) return NO;
+    UIButton *button = (UIButton *)view;
+    if ([button.accessibilityIdentifier isEqualToString:@"CommentMediaFeedBackButton"]) return YES;
+    for (id target in button.allTargets) {
+        NSArray<NSString *> *actions = [button actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
+        if ([actions containsObject:@"previewDismissByClickBackBtn:event:"] || [actions containsObject:@"previewDismissByClickBackBtn"]) return YES;
     }
     return NO;
 }
 
-static UIView *DYYYMediaDescendantNamed(UIView *view, NSString *className, NSUInteger depth) {
-    if (!view || depth > 12) return nil;
-    if ([NSStringFromClass(view.class) isEqualToString:className]) return view;
-    for (UIView *sub in view.subviews) {
-        UIView *m = DYYYMediaDescendantNamed(sub, className, depth + 1);
-        if (m) return m;
-    }
-    return nil;
-}
-
-static void DYYYMediaCollectControllersNamed(UIViewController *c, NSString *className, NSMutableArray *out, NSUInteger depth) {
-    if (!c || depth > 12) return;
-    for (UIViewController *child in c.childViewControllers) {
-        if ([NSStringFromClass(child.class) isEqualToString:className]) [out addObject:child];
-        DYYYMediaCollectControllersNamed(child, className, out, depth + 1);
-    }
-}
-
-static NSArray<UIViewController *> *DYYYMediaControllersNamed(UIViewController *c, NSString *className) {
-    NSMutableArray *r = [NSMutableArray array];
-    DYYYMediaCollectControllersNamed(c, className, r, 0);
-    return r;
-}
-
-static UIView *DYYYMediaInputView(AWECommentMediaFeedViewController *c) {
-    Class ic = DYYYMediaInputClass();
-    if (!ic || !c.isViewLoaded) return nil;
-    for (UIView *sub in c.view.subviews) {
-        if ([sub isKindOfClass:ic]) return sub;
-    }
-    return nil;
-}
-
-static BOOL DYYYMediaButtonHasAction(UIButton *b, SEL a) {
-    if (!b || !a) return NO;
-    for (id t in b.allTargets) {
-        NSArray<NSString *> *acts = [b actionsForTarget:t forControlEvent:UIControlEventTouchUpInside];
-        if ([acts containsObject:NSStringFromSelector(a)]) return YES;
-    }
-    return NO;
-}
-
-static UIView *DYYYMediaBackButton(AWECommentMediaFeedViewController *c) {
-    if (!c.isViewLoaded) return nil;
-    if ([c respondsToSelector:@selector(backButton)]) {
-        UIView *b = c.backButton;
-        if (b) return b;
-    }
-    SEL action = @selector(previewDismissByClickBackBtn);
-    for (UIView *sub in c.view.subviews) {
-        if (![sub isKindOfClass:UIButton.class]) continue;
-        UIButton *b = (UIButton *)sub;
-        if ([b.accessibilityIdentifier isEqualToString:kDYYYMediaBackButtonIdentifier] || DYYYMediaButtonHasAction(b, action)) return b;
-    }
-    return nil;
-}
-
-static void DYYYMediaApplyInteractionControls(AWECommentMediaFeedViewController *c) {
-    for (UIViewController *it in DYYYMediaControllersNamed(c, kDYYYMediaInteractionControllerClass)) {
-        UIView *root = it.viewIfLoaded;
-        for (UIView *container in root.subviews) {
-            BOOL like = DYYYMediaViewContainsClass(container, kDYYYMediaInteractionViewClass, 0);
-            BOOL info = DYYYMediaViewContainsClass(container, kDYYYMediaUserNameViewClass, 0) || DYYYMediaViewContainsClass(container, kDYYYMediaInteractionTagClass, 0);
-            if (like || info) DYYYMediaSuppressView(container);
-            else DYYYMediaRestoreView(container);
-        }
-    }
-}
-
-static BOOL DYYYMediaGradientMatchesEdge(UIView *view, BOOL top) {
-    if (![NSStringFromClass(view.class) isEqualToString:@"AWEGradientView"]) return NO;
-    UIView *p = view.superview;
-    if (!p) return NO;
-    CGRect f = [view convertRect:view.bounds toView:p];
-    CGRect b = p.bounds;
+static BOOL DYYYMediaIsInputSeparator(UIView *view, UIView *root, UIView *input) {
+    if (view.class != UIView.class || view.subviews.count || !input) return NO;
+    CGRect f = view.frame;
     CGFloat tol = MAX(1.0 / UIScreen.mainScreen.scale, 0.5);
-    BOOL fullW = fabs(CGRectGetMinX(f) - CGRectGetMinX(b)) <= tol && fabs(CGRectGetWidth(f) - CGRectGetWidth(b)) <= tol;
-    if (!fullW) return NO;
-    if (top) return fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) <= tol && CGRectGetMaxY(f) < CGRectGetMaxY(b) - tol;
-    return fabs(CGRectGetMaxY(f) - CGRectGetMaxY(b)) <= tol && CGRectGetMinY(f) > CGRectGetMinY(b) + tol;
+    return f.size.height > 0 && f.size.height <= 1.0 &&
+           fabs(CGRectGetMinX(f) - CGRectGetMinX(root.bounds)) <= tol &&
+           fabs(CGRectGetWidth(f) - CGRectGetWidth(root.bounds)) <= tol &&
+           fabs(CGRectGetMaxY(f) - CGRectGetMinY(input.frame)) <= tol;
 }
 
-static void DYYYMediaApplyChromeGradients(UIView *view) {
-    if (!view) return;
-    for (UIView *sub in view.subviews) {
-        if ([NSStringFromClass(sub.class) isEqualToString:@"AWEGradientView"]) {
-            if (DYYYMediaGradientMatchesEdge(sub, YES) || DYYYMediaGradientMatchesEdge(sub, NO)) DYYYMediaSuppressView(sub);
-            else DYYYMediaRestoreView(sub);
-            continue;
-        }
-        DYYYMediaApplyChromeGradients(sub);
-    }
-}
-
-static void DYYYMediaApplyCommonCellChrome(AWECommentMediaFeedViewController *c) {
-    for (UIViewController *common in DYYYMediaControllersNamed(c, kDYYYMediaCommonControllerClass)) {
-        DYYYMediaApplyChromeGradients(common.viewIfLoaded);
-    }
-}
-
-static BOOL DYYYMediaIsHairlineSeparator(UIView *v, UIView *root) {
-    if (!v || !root || v.class != UIView.class || v.subviews.count > 0) return NO;
-    CGFloat h = CGRectGetHeight(v.frame);
-    if (h <= 0.0 || h > 1.0) return NO;
-    CGFloat tol = MAX(1.0 / UIScreen.mainScreen.scale, 0.5);
-    return fabs(CGRectGetMinX(v.frame) - CGRectGetMinX(root.bounds)) <= tol && fabs(CGRectGetWidth(v.frame) - CGRectGetWidth(root.bounds)) <= tol;
-}
-
-static void DYYYMediaApplyHairlineSeparators(AWECommentMediaFeedViewController *c) {
-    UIView *root = c.viewIfLoaded;
+static void DYYYMediaApplyPageChrome(AWECommentMediaFeedViewController *page) {
+    UIView *root = DYYYMediaActiveRoot(page);
     if (!root) return;
+    UIView *input = nil;
     for (UIView *sub in root.subviews) {
-        if (DYYYMediaIsHairlineSeparator(sub, root)) DYYYMediaSuppressView(sub);
+        if (gDYYYMediaInputClass && [sub isKindOfClass:gDYYYMediaInputClass]) {
+            input = sub;
+            DYYYMediaSuppressView(sub, root);
+        } else if (DYYYMediaIsBackButton(sub)) {
+            DYYYMediaSuppressView(sub, root);
+        }
+    }
+    if (!input) return;
+    for (UIView *sub in root.subviews) {
+        if (DYYYMediaIsInputSeparator(sub, root, input)) DYYYMediaSuppressView(sub, root);
     }
 }
 
-static void DYYYMediaApplyControllerState(AWECommentMediaFeedViewController *c) {
-    if (!c || !c.isViewLoaded) return;
-    BOOL enabled = DYYYCommentMediaCleanerEnabled();
-    if (!enabled) {
-        DYYYMediaRestoreViewsUnderRoot(c.view);
-        return;
+static BOOL DYYYMediaGradientMatchesEdge(UIView *view) {
+    UIView *parent = view.superview;
+    if (!parent) return NO;
+    CGRect f = [view convertRect:view.bounds toView:parent];
+    CGRect b = parent.bounds;
+    CGFloat tol = MAX(1.0 / UIScreen.mainScreen.scale, 0.5);
+    if (fabs(CGRectGetMinX(f) - CGRectGetMinX(b)) > tol || fabs(CGRectGetWidth(f) - CGRectGetWidth(b)) > tol) return NO;
+    BOOL top = fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) <= tol && CGRectGetMaxY(f) < CGRectGetMaxY(b) - tol;
+    BOOL bottom = fabs(CGRectGetMaxY(f) - CGRectGetMaxY(b)) <= tol && CGRectGetMinY(f) > CGRectGetMinY(b) + tol;
+    return top || bottom;
+}
+
+static void DYYYMediaHideImageGradients(UIView *host, UIView *root, NSUInteger depth, NSUInteger *budget) {
+    if (!host || depth > 8) return;
+    for (UIView *sub in host.subviews) {
+        if (*budget == 0) return;
+        --*budget;
+        if (gDYYYMediaGradientClass && [sub isKindOfClass:gDYYYMediaGradientClass]) {
+            if (DYYYMediaGradientMatchesEdge(sub)) DYYYMediaSuppressView(sub, root);
+            else {
+                DYYYMediaChromeState *state = objc_getAssociatedObject(sub, &kDYYYMediaChromeStateKey);
+                if (state.root == root) DYYYMediaRestoreVisibility(sub, state);
+            }
+        } else if (![sub isKindOfClass:UIImageView.class]) {
+            DYYYMediaHideImageGradients(sub, root, depth + 1, budget);
+        }
     }
-    DYYYMediaSuppressView(DYYYMediaInputView(c));
-    DYYYMediaSuppressView(DYYYMediaBackButton(c));
-    DYYYMediaApplyHairlineSeparators(c);
-    DYYYMediaApplyInteractionControls(c);
-    DYYYMediaApplyCommonCellChrome(c);
+}
+
+static void DYYYMediaApplyImageChrome(UIViewController *controller) {
+    UIView *root = DYYYMediaActiveRoot(DYYYMediaFeedOwner(controller));
+    UIView *host = controller.viewIfLoaded;
+    if (!DYYYMediaBelongsToRoot(host, root)) return;
+    NSUInteger budget = 96;
+    DYYYMediaHideImageGradients(host, root, 0, &budget);
+}
+
+static void DYYYMediaHideInteractionItems(UIView *host, UIView *root, NSUInteger depth, NSUInteger *budget) {
+    if (!host || depth > 6) return;
+    for (UIView *item in host.subviews) {
+        if (*budget == 0) return;
+        --*budget;
+        BOOL like = gDYYYMediaInteractionViewClass && [item isKindOfClass:gDYYYMediaInteractionViewClass];
+        BOOL name = gDYYYMediaUserNameViewClass && [item isKindOfClass:gDYYYMediaUserNameViewClass];
+        BOOL tag = gDYYYMediaInteractionTagClass && [item isKindOfClass:gDYYYMediaInteractionTagClass];
+        if (like || name || tag) DYYYMediaSuppressView(item, root);
+        else DYYYMediaHideInteractionItems(item, root, depth + 1, budget);
+    }
+}
+
+static void DYYYMediaApplyInteractionChrome(UIViewController *controller) {
+    UIView *root = DYYYMediaActiveRoot(DYYYMediaFeedOwner(controller));
+    UIView *host = controller.viewIfLoaded;
+    if (!DYYYMediaBelongsToRoot(host, root)) return;
+    NSUInteger budget = 64;
+    DYYYMediaHideInteractionItems(host, root, 0, &budget);
+}
+
+static void DYYYMediaApplyImagePageChrome(UIViewController *controller) {
+    DYYYMediaApplyImageChrome(controller);
+    for (UIViewController *child in controller.childViewControllers) {
+        if (gDYYYMediaInteractionControllerClass && [child isKindOfClass:gDYYYMediaInteractionControllerClass]) {
+            DYYYMediaApplyInteractionChrome(child);
+        }
+    }
+}
+
+static void DYYYMediaApplyDisplayedCellChrome(AWECommentMediaFeedViewController *page, UICollectionViewCell *cell) {
+    if (!cell || !gDYYYMediaCommonControllerClass || !DYYYCommentMediaCleanerEnabled()) return;
+    for (UIViewController *child in page.childViewControllers) {
+        if ([child isKindOfClass:gDYYYMediaCommonControllerClass] && [child.viewIfLoaded isDescendantOfView:cell]) {
+            DYYYMediaApplyImagePageChrome(child);
+            return;
+        }
+    }
+}
+
+static UIView *DYYYMediaFindPreview(UIView *view, NSUInteger depth, NSUInteger *budget) {
+    if (!view || !gDYYYMediaPreviewClass || depth > 10 || *budget == 0) return nil;
+    --*budget;
+    if ([view isKindOfClass:gDYYYMediaPreviewClass]) return view;
+    for (UIView *sub in view.subviews) {
+        if (*budget == 0) break;
+        UIView *preview = DYYYMediaFindPreview(sub, depth + 1, budget);
+        if (preview) return preview;
+    }
+    return nil;
 }
 
 static BOOL DYYYMediaIsPreviewCarrier(UIView *view) {
-    if ([view isKindOfClass:UIImageView.class]) return YES;
-    return [NSStringFromClass(view.class) isEqualToString:@"PHLivePhotoView"];
+    return [view isKindOfClass:UIImageView.class] || [NSStringFromClass(view.class) isEqualToString:@"PHLivePhotoView"];
 }
 
 static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
-    UIView *mediaRoot = nil;
-    if ([cell respondsToSelector:@selector(mediaContainerView)]) mediaRoot = [cell mediaContainerView];
-    UIView *preview = DYYYMediaDescendantNamed(mediaRoot ?: cell, kDYYYMediaPreviewClass, 0);
-    if (!preview && mediaRoot != cell) preview = DYYYMediaDescendantNamed(cell, kDYYYMediaPreviewClass, 0);
-    if (!preview) return;
+    UIView *media = [cell respondsToSelector:@selector(mediaContainerView)] ? [cell mediaContainerView] : nil;
+    NSUInteger budget = 96;
+    UIView *preview = DYYYMediaFindPreview(media ?: cell, 0, &budget);
+    if (!preview && media && media != cell) preview = DYYYMediaFindPreview(cell, 0, &budget);
     BOOL enabled = DYYYCommentMediaCleanerEnabled() && cell.window;
     for (UIView *carrier in preview.subviews) {
         if (!DYYYMediaIsPreviewCarrier(carrier)) continue;
         if (enabled) DYYYMediaApplyAspectFit(carrier);
-        else DYYYMediaRestoreView(carrier);
+        else DYYYMediaRestoreAspectFit(carrier);
     }
 }
-// ==================== 工具函数结束 ====================
 
 %group DYYYMediaMainHook
 
 %hook AWECommentMediaFeedViewController
 
 - (void)viewDidLayoutSubviews {
+    DYYYMediaRestoreIfDisabled(self);
     %orig;
-    DYYYMediaApplyControllerState(self);
+    DYYYMediaApplyPageChrome(self);
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    DYYYMediaRestoreIfDisabled(self);
+    %orig;
+    DYYYMediaApplyPageChrome(self);
+}
+
+- (void)collectionView:(UICollectionView *)collectionView willDisplayCell:(UICollectionViewCell *)cell forItemAtIndexPath:(NSIndexPath *)indexPath {
+    %orig;
+    if (!collectionView || collectionView.superview != self.viewIfLoaded || collectionView.dataSource != (id<UICollectionViewDataSource>)self) return;
+    DYYYMediaApplyPageChrome(self);
+    DYYYMediaApplyDisplayedCellChrome(self, cell);
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
-    if (self.viewIfLoaded.window) return;
+    if (self.viewIfLoaded.window && !self.isBeingDismissed && !self.isMovingFromParentViewController) return;
     DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded);
 }
 
@@ -16947,11 +16955,63 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
 
 %end
 
-%ctor {
+%group DYYYMediaCommonImageChromeHook
 
+%hook DYYYMediaCommonImageController
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    DYYYMediaApplyImagePageChrome((UIViewController *)self);
+}
+
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DYYYMediaApplyImageChrome((UIViewController *)self);
+}
+
+- (void)didUpdatePaginatedProgressWithIndex:(long long)index totalCount:(long long)count {
+    %orig;
+    UIViewController *controller = (UIViewController *)self;
+    DYYYMediaApplyPageChrome(DYYYMediaFeedOwner(controller));
+    DYYYMediaApplyImagePageChrome(controller);
+}
+
+%end
+
+%end
+
+%group DYYYMediaInteractionChromeHook
+
+%hook DYYYMediaInteractionController
+
+- (void)viewDidLayoutSubviews {
+    %orig;
+    DYYYMediaApplyInteractionChrome((UIViewController *)self);
+}
+
+%end
+
+%end
+
+%ctor {
+    gDYYYMediaFeedClass = objc_getClass("AWECommentMediaFeedViewController");
+    if (!gDYYYMediaFeedClass || !class_getInstanceMethod(gDYYYMediaFeedClass, @selector(collectionView:willDisplayCell:forItemAtIndexPath:))) return;
+    gDYYYMediaCommonControllerClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedCommonImageCellViewController");
+    gDYYYMediaInteractionControllerClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionViewController");
+    gDYYYMediaInputClass = objc_getClass("AWECommentInputViewSwiftImpl.CommentInputContainerView");
+    gDYYYMediaGradientClass = objc_getClass("AWEGradientView");
+    gDYYYMediaInteractionViewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionView");
+    gDYYYMediaUserNameViewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedUserNameContainerView");
+    gDYYYMediaInteractionTagClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionTag");
+    gDYYYMediaPreviewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedImagePreviewView");
     gDYYYMediaManagedViews = [NSHashTable weakObjectsHashTable];
     %init(DYYYMediaMainHook);
-
+    if (gDYYYMediaCommonControllerClass && class_getInstanceMethod(gDYYYMediaCommonControllerClass, @selector(didUpdatePaginatedProgressWithIndex:totalCount:))) {
+        %init(DYYYMediaCommonImageChromeHook, DYYYMediaCommonImageController = gDYYYMediaCommonControllerClass);
+    }
+    if (gDYYYMediaInteractionControllerClass) {
+        %init(DYYYMediaInteractionChromeHook, DYYYMediaInteractionController = gDYYYMediaInteractionControllerClass);
+    }
 }
 
 

@@ -2532,10 +2532,9 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @end
 
 
-// MARK: - 评论区图片大图页（DYKiller 提取）
+// MARK: - 评论区图片大图页
 @interface AWECommentMediaFeedViewController : UIViewController
-@property (nonatomic, strong) UIButton *backButton;
-- (void)previewDismissByClickBackBtn;
+- (void)collectionView:(UICollectionView *)collectionView willDisplayCell:(UICollectionViewCell *)cell forItemAtIndexPath:(NSIndexPath *)indexPath;
 - (void)viewDidLayoutSubviews;
 - (void)viewDidDisappear:(BOOL)animated;
 @end
