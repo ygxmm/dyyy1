@@ -16930,6 +16930,8 @@ static NSInteger DYYYMediaCaptureVisibleIndex(AWECommentMediaFeedViewController 
 
 static BOOL DYYYMediaReanchorIndex(AWECommentMediaFeedViewController *c, UICollectionView *col, NSInteger idx) {
     if (idx < 0 || col.numberOfSections == 0 || idx >= [col numberOfItemsInSection:0]) return NO;
+    // 单项外层 feed 的目标固定为第 0 项，不需要滚动重定位；避免扰动 cell 内部多图页状态。
+    if (col.numberOfSections == 1 && [col numberOfItemsInSection:0] == 1) return YES;
     NSIndexPath *p = [NSIndexPath indexPathForItem:idx inSection:0];
     [col scrollToItemAtIndexPath:p atScrollPosition:UICollectionViewScrollPositionCenteredVertically animated:NO];
     return YES;

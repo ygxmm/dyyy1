@@ -11,6 +11,8 @@ reanchor = xm[start:end]
 apply_start = xm.index('static void DYYYMediaApplyCollectionState(')
 apply_end = xm.index('static void DYYYMediaApplyControllerState(', apply_start)
 apply = xm[apply_start:apply_end]
+reanchor_index = re.search(r'static BOOL DYYYMediaReanchorIndex\([^\{]+\{(.*?)\n\}', reanchor, re.S)
+reanchor_index_body = reanchor_index.group(1) if reanchor_index else ''
 
 def check(ok, label):
     print(('PASS' if ok else 'FAIL') + ' comment media paging: ' + label)
@@ -26,4 +28,8 @@ check(apply.index('DYYYMediaCaptureVisibleIndex') < apply.index('col.frame = tar
       '先捕获当前页，再改尺寸并失效布局')
 check('currentIndex' in reanchor,
       '无可见 cell 的首帧场景保留宿主索引回退')
-print('评论图片翻页回归：4 项通过')
+check(reanchor_index is not None and
+      re.search(r'if \(col\.numberOfSections == 1 && \[col numberOfItemsInSection:0\] == 1\) return YES;', reanchor_index_body) and
+      reanchor_index_body.index('numberOfItemsInSection:0] == 1') < reanchor_index_body.index('scrollToItemAtIndexPath'),
+      '单项 feed 无需滚动重定位，避免打断 cell 内部多图状态')
+print('评论图片翻页回归：5 项通过')
