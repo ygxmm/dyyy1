@@ -15263,7 +15263,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 
 %hook AWEFeedTableViewController
 
-// 旧版首页与 41.3 推荐走控制器的原生预留；已拆出布局模块的关注流走下方模块入口。
+// 保留仍由控制器计算原生预留的旧路径；模块化的首页频道走下方入口。
 - (double)tableViewBottomInsetForAllPlatform {
     if (DYYYGetBoolCached(@"DYYYEnableFullScreen")) return 0.0;
     return %orig;
@@ -15286,7 +15286,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 
 %end
 
-// 41.3 关注流直接读取这个模块的预留，不经上方控制器方法。
+// 41.3 的模块化首页在这里计算预留，列表、行高和播放器继续走原生布局。
 %hook AWEFeedLayoutContainer
 
 - (double)tableViewBottomInsetForAllPlatform {
@@ -15302,7 +15302,10 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
         AWEFeedPageInfo *page = [self pageInfo];
         if ([page respondsToSelector:@selector(referString)]) source = page.referString;
     }
-    if ([source isEqualToString:@"homepage_follow"]) return 0.0;
+    // 同城的首页来源是 homepage_fresh；这里只改视频视口，不接管互动层的底栏锚点。
+    if ([source isEqualToString:@"homepage_hot"] ||
+        [source isEqualToString:@"homepage_follow"] ||
+        [source isEqualToString:@"homepage_fresh"]) return 0.0;
     return %orig;
 }
 

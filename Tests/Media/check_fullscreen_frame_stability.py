@@ -197,16 +197,23 @@ check(hot_video_early_return and image_comment_guard and post_layout_refresh,
 layout_hooks = re.findall(r'^%hook AWEFeedLayoutContainer\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 check(len(layout_hooks) == 1, '41.3 原生 Feed 布局模块仅有一个入口')
 layout_inset = layout_hooks[0]
+disabled = 'if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return %orig;'
 check(re.findall(r'^[-+]\s*\([^)]*\)\s*(\w+)', layout_inset, re.M) == ['tableViewBottomInsetForAllPlatform'] and
-      re.findall(r'@"(homepage_[^"]+)"', layout_inset) == ['homepage_follow'] and
-      'if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return %orig;' in layout_inset and
+      disabled in layout_inset and layout_inset.index(disabled) < layout_inset.index('@selector(hostAbility)') and
       layout_inset.count('return 0.0;') == 1 and
-      'if ([source isEqualToString:@"homepage_follow"]) return 0.0;' in layout_inset and
       re.search(r'return %orig;\s*}\s*$', layout_inset) is not None,
-      '只在全屏开启且确切关注来源时取消布局模块占位，其他频道原样')
+      '模块预留只在全屏开启时才查来源，关闭及未匹配仍走原生')
+source_term = r'\[source\s+isEqualToString:\s*@"([^"]+)"\]'
+inset_gate = re.search(r'if\s*\((\s*\[source\b[^;]+?)\)\s*return 0\.0;', layout_inset)
+gate_body = inset_gate.group(1) if inset_gate else ''
+inset_sources = re.findall(source_term, gate_body)
+check(re.fullmatch(fr'\s*{source_term}(?:\s*\|\|\s*{source_term})*\s*', gate_body) is not None and
+      len(inset_sources) == 3 and set(inset_sources) == {'homepage_hot', 'homepage_follow', 'homepage_fresh'},
+      '推荐、关注与临清使用同一模块规则取消底部预留；其他来源不匹配')
 check('source = [(AWEFeedTableViewController *)host referString];' in layout_inset and
       'source.length == 0 && [self respondsToSelector:@selector(pageInfo)]' in layout_inset and
       'source = page.referString;' in layout_inset and
+      layout_inset.index('host referString') < layout_inset.index('source.length == 0') < layout_inset.index('source = page.referString;') < inset_gate.start() and
       not any(x in layout_inset for x in ('tableView]', 'setFrame', 'setNeedsLayout', 'Constraint', 'layoutInteraction', 'layoutBottomBar')),
       '以绑定宿主为准，未绑定才用页面配置，不写列表/互动/底栏几何')
 runner = (ROOT / 'Tests/Media/run_media_tests.sh').read_text()
