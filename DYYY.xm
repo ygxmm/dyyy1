@@ -16680,15 +16680,7 @@ static char kDYYYMediaOriginalHiddenKey;
 static char kDYYYMediaOriginalInteractionKey;
 static char kDYYYMediaOriginalAccessibilityKey;
 static char kDYYYMediaOriginalContentModeKey;
-static char kDYYYMediaCollectionExpandedKey;
-static char kDYYYMediaCollectionSizeKey;
-static char kDYYYMediaNativeReanchorKey;
-static char kDYYYMediaPendingReanchorKey;
-static char kDYYYMediaPendingIndexKey;
-
 static NSHashTable<UIView *> *gDYYYMediaManagedViews;
-static NSHashTable<UIViewController *> *gDYYYMediaControllers;
-static BOOL gDYYYMediaSuppressAdaptiveLayout;
 
 static BOOL DYYYCommentMediaCleanerEnabled(void) {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYCommentMediaCleanBottomBar"];
@@ -16796,18 +16788,6 @@ static NSArray<UIViewController *> *DYYYMediaControllersNamed(UIViewController *
     return r;
 }
 
-static UICollectionView *DYYYMediaPageCollection(AWECommentMediaFeedViewController *c) {
-    if (!c.isViewLoaded) return nil;
-    UICollectionView *fb = nil;
-    for (UIView *sub in c.view.subviews) {
-        if (![sub isKindOfClass:UICollectionView.class]) continue;
-        UICollectionView *col = (UICollectionView *)sub;
-        if (!fb) fb = col;
-        if (col.delegate == (id<UICollectionViewDelegate>)c || col.dataSource == (id<UICollectionViewDataSource>)c) return col;
-    }
-    return fb;
-}
-
 static UIView *DYYYMediaInputView(AWECommentMediaFeedViewController *c) {
     Class ic = DYYYMediaInputClass();
     if (!ic || !c.isViewLoaded) return nil;
@@ -16900,116 +16880,13 @@ static void DYYYMediaApplyHairlineSeparators(AWECommentMediaFeedViewController *
     }
 }
 
-static BOOL DYYYMediaSizesClose(CGSize a, CGSize b) {
-    return fabs(a.width - b.width) <= 0.5 && fabs(a.height - b.height) <= 0.5;
-}
-
-static BOOL DYYYMediaRectsClose(CGRect a, CGRect b) {
-    return fabs(CGRectGetMinX(a) - CGRectGetMinX(b)) <= 0.5 && fabs(CGRectGetMinY(a) - CGRectGetMinY(b)) <= 0.5 && DYYYMediaSizesClose(a.size, b.size);
-}
-
-static NSInteger DYYYMediaCaptureVisibleIndex(AWECommentMediaFeedViewController *c, UICollectionView *col) {
-    NSArray<NSIndexPath *> *visible = [col.indexPathsForVisibleItems sortedArrayUsingComparator:^NSComparisonResult(NSIndexPath *a, NSIndexPath *b) {
-        if (a.section != b.section) return a.section < b.section ? NSOrderedAscending : NSOrderedDescending;
-        return a.item < b.item ? NSOrderedAscending : (a.item > b.item ? NSOrderedDescending : NSOrderedSame);
-    }];
-    if (visible.count == 0) return (NSInteger)c.currentIndex;
-    CGPoint center = CGPointMake(CGRectGetMidX(col.bounds), CGRectGetMidY(col.bounds));
-    NSIndexPath *best = nil;
-    CGFloat bestDistance = CGFLOAT_MAX;
-    for (NSIndexPath *indexPath in visible) {
-        UICollectionViewLayoutAttributes *attributes = [col.collectionViewLayout layoutAttributesForItemAtIndexPath:indexPath];
-        if (!attributes) continue;
-        CGFloat dx = attributes.center.x - center.x;
-        CGFloat dy = attributes.center.y - center.y;
-        CGFloat distance = dx * dx + dy * dy;
-        if (distance < bestDistance) { bestDistance = distance; best = indexPath; }
-    }
-    return best ? (NSInteger)best.item : (NSInteger)c.currentIndex;
-}
-
-static BOOL DYYYMediaReanchorIndex(AWECommentMediaFeedViewController *c, UICollectionView *col, NSInteger idx) {
-    if (idx < 0 || col.numberOfSections == 0 || idx >= [col numberOfItemsInSection:0]) return NO;
-    // 单项外层 feed 的目标固定为第 0 项，不需要滚动重定位；避免扰动 cell 内部多图页状态。
-    if (col.numberOfSections == 1 && [col numberOfItemsInSection:0] == 1) return YES;
-    NSIndexPath *p = [NSIndexPath indexPathForItem:idx inSection:0];
-    [col scrollToItemAtIndexPath:p atScrollPosition:UICollectionViewScrollPositionCenteredVertically animated:NO];
-    return YES;
-}
-
-static BOOL DYYYMediaReanchorCurrentItem(AWECommentMediaFeedViewController *c, UICollectionView *col) {
-    return DYYYMediaReanchorIndex(c, col, (NSInteger)c.currentIndex);
-}
-
-static void DYYYMediaResetCollectionState(AWECommentMediaFeedViewController *c) {
-    UICollectionView *col = DYYYMediaPageCollection(c);
-    if (!col || ![objc_getAssociatedObject(col, &kDYYYMediaCollectionExpandedKey) boolValue]) return;
-    objc_setAssociatedObject(col, &kDYYYMediaCollectionExpandedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(col, &kDYYYMediaCollectionSizeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(c, &kDYYYMediaPendingReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(c, &kDYYYMediaNativeReanchorKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [col.collectionViewLayout invalidateLayout];
-    [c.view setNeedsLayout];
-}
-
-static void DYYYMediaApplyCollectionState(AWECommentMediaFeedViewController *c, BOOL enabled) {
-    UICollectionView *col = DYYYMediaPageCollection(c);
-    if (!col) return;
-    if (!enabled) {
-        DYYYMediaResetCollectionState(c);
-        if ([objc_getAssociatedObject(c, &kDYYYMediaNativeReanchorKey) boolValue]) {
-            [UIView performWithoutAnimation:^{
-                [col.collectionViewLayout invalidateLayout];
-                [col layoutIfNeeded];
-                DYYYMediaReanchorCurrentItem(c, col);
-            }];
-            objc_setAssociatedObject(c, &kDYYYMediaNativeReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        }
-        return;
-    }
-    CGFloat w = CGRectGetWidth(c.view.bounds);
-    CGFloat h = CGRectGetHeight(c.view.bounds);
-    if (w <= 0.0 || h <= 0.0) return;
-    CGSize target = CGSizeMake(w, h);
-    CGRect targetFrame = CGRectMake(0.0, 0.0, w, h);
-    BOOL wasExpanded = [objc_getAssociatedObject(col, &kDYYYMediaCollectionExpandedKey) boolValue];
-    NSValue *lastSize = objc_getAssociatedObject(col, &kDYYYMediaCollectionSizeKey);
-    BOOL sizeChanged = !wasExpanded || !lastSize || !DYYYMediaSizesClose(lastSize.CGSizeValue, target);
-    if (sizeChanged) {
-        NSInteger visibleIndex = DYYYMediaCaptureVisibleIndex(c, col);
-        objc_setAssociatedObject(c, &kDYYYMediaPendingIndexKey, @(visibleIndex), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    objc_setAssociatedObject(col, &kDYYYMediaCollectionExpandedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(col, &kDYYYMediaCollectionSizeKey, [NSValue valueWithCGSize:target], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(c, &kDYYYMediaNativeReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (sizeChanged) objc_setAssociatedObject(c, &kDYYYMediaPendingReanchorKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    BOOL pending = [objc_getAssociatedObject(c, &kDYYYMediaPendingReanchorKey) boolValue];
-    [UIView performWithoutAnimation:^{
-        if (!DYYYMediaRectsClose(col.frame, targetFrame)) col.frame = targetFrame;
-        if (sizeChanged) {
-            [col.collectionViewLayout invalidateLayout];
-            [col layoutIfNeeded];
-        }
-        if (pending) {
-            NSNumber *savedIndex = objc_getAssociatedObject(c, &kDYYYMediaPendingIndexKey);
-            NSInteger index = savedIndex ? savedIndex.integerValue : (NSInteger)c.currentIndex;
-            if (DYYYMediaReanchorIndex(c, col, index)) {
-                objc_setAssociatedObject(c, &kDYYYMediaPendingReanchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                objc_setAssociatedObject(c, &kDYYYMediaPendingIndexKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-        }
-    }];
-}
-
 static void DYYYMediaApplyControllerState(AWECommentMediaFeedViewController *c) {
     if (!c || !c.isViewLoaded) return;
     BOOL enabled = DYYYCommentMediaCleanerEnabled();
     if (!enabled) {
         DYYYMediaRestoreViewsUnderRoot(c.view);
-        DYYYMediaApplyCollectionState(c, NO);
         return;
     }
-    DYYYMediaApplyCollectionState(c, YES);
     DYYYMediaSuppressView(DYYYMediaInputView(c));
     DYYYMediaSuppressView(DYYYMediaBackButton(c));
     DYYYMediaApplyHairlineSeparators(c);
@@ -17041,27 +16918,8 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
 
 %hook AWECommentMediaFeedViewController
 
-- (CGSize)collectionView:(UICollectionView *)collectionView
-                  layout:(UICollectionViewLayout *)collectionViewLayout
-  sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
-    CGSize size = %orig;
-    if (!DYYYCommentMediaCleanerEnabled() || collectionView != DYYYMediaPageCollection(self)) return size;
-    CGSize target = self.view.bounds.size;
-    return target.width > 0.0 && target.height > 0.0 ? target : size;
-}
-
-- (void)viewWillAppear:(BOOL)animated {
-    %orig;
-    [gDYYYMediaControllers addObject:self];
-    [self.view setNeedsLayout];
-}
-
 - (void)viewDidLayoutSubviews {
-    BOOL outerSuppress = gDYYYMediaSuppressAdaptiveLayout;
-    gDYYYMediaSuppressAdaptiveLayout = DYYYCommentMediaCleanerEnabled();
     %orig;
-    gDYYYMediaSuppressAdaptiveLayout = outerSuppress;
-    [gDYYYMediaControllers addObject:self];
     DYYYMediaApplyControllerState(self);
 }
 
@@ -17069,8 +16927,6 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
     %orig;
     if (self.viewIfLoaded.window) return;
     DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded);
-    DYYYMediaResetCollectionState(self);
-    [gDYYYMediaControllers removeObject:self];
 }
 
 %end
@@ -17091,28 +16947,10 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
 
 %end
 
-%group DYYYMediaAdaptiveLayoutHook
-
-%hook AWECommentABTestSettings
-
-+ (BOOL)enableCommentAdaptiveWindowResponsiveLayout {
-    if (gDYYYMediaSuppressAdaptiveLayout) return NO;
-    return %orig;
-}
-
-%end
-
-%end
-
 %ctor {
 
     gDYYYMediaManagedViews = [NSHashTable weakObjectsHashTable];
-    gDYYYMediaControllers = [NSHashTable weakObjectsHashTable];
     %init(DYYYMediaMainHook);
-    Class dyyyAbTest = NSClassFromString(@"AWECommentABTestSettings");
-    if ([dyyyAbTest respondsToSelector:@selector(enableCommentAdaptiveWindowResponsiveLayout)]) {
-        %init(DYYYMediaAdaptiveLayoutHook);
-    }
 
 }
 

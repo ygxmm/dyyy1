@@ -1,35 +1,35 @@
 #!/usr/bin/env python3
-"""评论图片全屏重排必须保留用户当前选中页。"""
+"""评论图片清理只管显示，不接管原生分页。"""
 from pathlib import Path
 import re
 
-ROOT = Path(__file__).resolve().parents[2]
-xm = (ROOT / 'DYYY.xm').read_text()
-start = xm.index('static NSInteger DYYYMediaCaptureVisibleIndex(')
-end = xm.index('static void DYYYMediaResetCollectionState(', start)
-reanchor = xm[start:end]
-apply_start = xm.index('static void DYYYMediaApplyCollectionState(')
-apply_end = xm.index('static void DYYYMediaApplyControllerState(', apply_start)
-apply = xm[apply_start:apply_end]
-reanchor_index = re.search(r'static BOOL DYYYMediaReanchorIndex\([^\{]+\{(.*?)\n\}', reanchor, re.S)
-reanchor_index_body = reanchor_index.group(1) if reanchor_index else ''
+xm = (Path(__file__).resolve().parents[2] / 'DYYY.xm').read_text()
+media = xm.split('// ==================== 评论区图片清理底栏', 1)[1]
+media = media.split('// ==================== 详情页几何', 1)[0]
 
-def check(ok, label):
-    print(('PASS' if ok else 'FAIL') + ' comment media paging: ' + label)
+
+def check(ok, message):
+    print(('PASS' if ok else 'FAIL') + ' comment media: ' + message)
     if not ok:
         raise SystemExit(1)
 
-check('indexPathsForVisibleItems' in reanchor and 'kDYYYMediaPendingIndexKey' in xm,
-      '调整布局前记录当前可见页索引，避免默认 currentIndex=0')
-check('DYYYMediaReanchorIndex' in reanchor and 'kDYYYMediaPendingIndexKey' in apply,
-      '扩展尺寸后的重定位使用已捕获索引，而非控制器过期索引')
-check(apply.index('DYYYMediaCaptureVisibleIndex') < apply.index('col.frame = targetFrame') and
-      apply.index('DYYYMediaCaptureVisibleIndex') < apply.index('[col.collectionViewLayout invalidateLayout]', apply.index('if (sizeChanged) {')),
-      '先捕获当前页，再改尺寸并失效布局')
-check('currentIndex' in reanchor,
-      '无可见 cell 的首帧场景保留宿主索引回退')
-check(reanchor_index is not None and
-      re.search(r'if \(col\.numberOfSections == 1 && \[col numberOfItemsInSection:0\] == 1\) return YES;', reanchor_index_body) and
-      reanchor_index_body.index('numberOfItemsInSection:0] == 1') < reanchor_index_body.index('scrollToItemAtIndexPath'),
-      '单项 feed 无需滚动重定位，避免打断 cell 内部多图状态')
-print('评论图片翻页回归：5 项通过')
+
+check(not any(s in media for s in (
+    'UICollectionView', 'currentIndex', 'scrollToItem', 'contentOffset',
+    'setContentOffset:', 'reloadData', 'invalidateLayout', 'setNeedsLayout',
+    'layoutIfNeeded', 'col.frame', 'enableCommentAdaptiveWindowResponsiveLayout',
+    'Reanchor', 'DYYYMediaAdaptiveLayoutHook')),
+    '移除列表几何、索引缓存、滚动以及自适应布局接管')
+check(bool(re.search(r'- \(void\)viewDidLayoutSubviews\s*\{\s*%orig;\s*DYYYMediaApplyControllerState\(self\);\s*\}', media)),
+      '控制器先走完整原生布局，再处理显示状态')
+check(all(s in media for s in (
+    'DYYYMediaSuppressView(DYYYMediaInputView(c))',
+    'DYYYMediaSuppressView(DYYYMediaBackButton(c))',
+    'DYYYMediaApplyInteractionControls(c)', 'DYYYMediaApplyCommonCellChrome(c)',
+    'DYYYMediaApplyHairlineSeparators(c)', 'DYYYMediaRestoreViewsUnderRoot(c.view)',
+    'DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded)')),
+    '保留底栏、返回键和互动显示处理及关闭恢复')
+check(all(s in media for s in (
+    'UIViewContentModeScaleAspectFit', 'if (enabled) DYYYMediaApplyAspectFit(carrier)',
+    'else DYYYMediaRestoreView(carrier)')),
+    '图片只在原生容器内等比适配，可恢复原显示模式')

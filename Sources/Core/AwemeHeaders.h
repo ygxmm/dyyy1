@@ -2534,13 +2534,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 // MARK: - 评论区图片大图页（DYKiller 提取）
 @interface AWECommentMediaFeedViewController : UIViewController
-@property (nonatomic, assign) long long currentIndex;
 @property (nonatomic, strong) UIButton *backButton;
-- (CGSize)collectionView:(UICollectionView *)collectionView
-                  layout:(UICollectionViewLayout *)collectionViewLayout
-  sizeForItemAtIndexPath:(NSIndexPath *)indexPath;
 - (void)previewDismissByClickBackBtn;
-- (void)viewWillAppear:(BOOL)animated;
 - (void)viewDidLayoutSubviews;
 - (void)viewDidDisappear:(BOOL)animated;
 @end
@@ -2553,7 +2548,6 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 @interface AWECommentABTestSettings : NSObject
 + (BOOL)enableCommentRenderingOptimize:(id)context;
-+ (BOOL)enableCommentAdaptiveWindowResponsiveLayout;
 @end
 
 // v441: 详情页 cell VC，interactionController 属性直取用
