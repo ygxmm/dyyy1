@@ -16689,6 +16689,8 @@ static Class gDYYYMediaPreviewClass;
 
 @interface DYYYMediaViewportState : NSObject
 @property (nonatomic, weak) UICollectionView *list;
+@property (nonatomic, assign) CGRect rootBounds;
+@property (nonatomic, assign) CGRect nativeFrame;
 @property (nonatomic, assign) CGPoint nativeCenter;
 @property (nonatomic, assign) CGPoint appliedCenter;
 @end
@@ -16785,7 +16787,9 @@ static void DYYYMediaRestoreViewport(UIView *root) {
     objc_setAssociatedObject(root, &kDYYYMediaViewportKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UICollectionView *list = state.list;
     if (list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)) {
-        list.center = state.nativeCenter;
+        [UIView performWithoutAnimation:^{
+            list.center = state.nativeCenter;
+        }];
     }
 }
 
@@ -16857,33 +16861,52 @@ static void DYYYMediaCenterImageViewport(AWECommentMediaFeedViewController *page
     }
     DYYYMediaViewportState *state = objc_getAssociatedObject(root, &kDYYYMediaViewportKey);
     if (state && state.list != list) { DYYYMediaRestoreViewport(root); state = nil; }
+    if (!list || !gDYYYMediaCommonCellClass) return;
+    BOOL moving = list.tracking || list.dragging || list.decelerating;
+    if (!CGAffineTransformIsIdentity(list.transform)) return;
     NSArray<UICollectionViewCell *> *visible = list.visibleCells;
-    if (!input || !list || !CGAffineTransformIsIdentity(list.transform) || !gDYYYMediaCommonCellClass || visible.count == 0) {
+    BOOL hasImage = NO;
+    BOOL allImages = visible.count > 0;
+    for (UICollectionViewCell *cell in visible) {
+        BOOL image = [cell isKindOfClass:gDYYYMediaCommonCellClass];
+        hasImage |= image;
+        allImages &= image;
+    }
+    if (!moving && visible.count && !hasImage) {
         DYYYMediaRestoreViewport(root);
         return;
-    }
-    for (UICollectionViewCell *cell in visible) {
-        if (![cell isKindOfClass:gDYYYMediaCommonCellClass]) { DYYYMediaRestoreViewport(root); return; }
     }
     BOOL stillApplied = state && CGPointEqualToPoint(list.center, state.appliedCenter);
     CGPoint native = stillApplied ? state.nativeCenter : list.center;
     CGRect b = root.bounds;
     CGRect f = list.frame;
-    if (stillApplied) f.origin.y += native.y - state.appliedCenter.y;
+    if (stillApplied) {
+        f.origin.x += native.x - state.appliedCenter.x;
+        f.origin.y += native.y - state.appliedCenter.y;
+    }
+    BOOL sameGeometry = state && CGRectEqualToRect(b, state.rootBounds) && CGRectEqualToRect(f, state.nativeFrame);
+    // 滑动时可见项和输入栏可能暂时未就绪；同一份已确认的几何继续沿用。
+    if ((!allImages || moving) && !sameGeometry) return;
     CGRect bar = input.frame;
-    if (f.size.height <= 0 || bar.size.height <= 0 ||
+    if (!sameGeometry && (!input || f.size.height <= 0 || bar.size.height <= 0 ||
         fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) > 1 ||
         fabs(CGRectGetMidX(f) - CGRectGetMidX(b)) > 1 || fabs(f.size.width - b.size.width) > 1 ||
-        fabs(CGRectGetMaxY(f) - CGRectGetMinY(bar)) > 1 || fabs(CGRectGetMaxY(bar) - CGRectGetMaxY(b)) > 1) {
+        fabs(CGRectGetMaxY(f) - CGRectGetMinY(bar)) > 1 || fabs(CGRectGetMaxY(bar) - CGRectGetMaxY(b)) > 1)) {
         DYYYMediaRestoreViewport(root);
         return;
     }
     if (!state) { state = [DYYYMediaViewportState new]; objc_setAssociatedObject(root, &kDYYYMediaViewportKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     state.list = list;
     state.nativeCenter = native;
+    state.nativeFrame = f;
+    state.rootBounds = b;
     // 只移整个可裁剪视口，不改列表尺寸、行高、滚动状态或图片缩放。
-    state.appliedCenter = CGPointMake(native.x, CGRectGetMidY(b));
-    if (!CGPointEqualToPoint(list.center, state.appliedCenter)) list.center = state.appliedCenter;
+    state.appliedCenter = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
+    if (!CGPointEqualToPoint(list.center, state.appliedCenter)) {
+        [UIView performWithoutAnimation:^{
+            list.center = state.appliedCenter;
+        }];
+    }
 }
 
 static BOOL DYYYMediaGradientMatchesEdge(UIView *view) {

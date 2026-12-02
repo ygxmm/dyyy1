@@ -72,12 +72,26 @@ check('[page currentCommentInputView]' in media and 'input.superview == root' in
 check(re.findall(r'\b(\w+\.center\s*=\s*[^;]+);', media) ==
       ['list.center = state.nativeCenter', 'list.center = state.appliedCenter'] and
       'list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)' in media and
-      'CGPointMake(native.x, CGRectGetMidY(b))' in media and
+      'CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b))' in media and
       '[cell isKindOfClass:gDYYYMediaCommonCellClass]' in media and
       'CGRectGetMaxY(f) - CGRectGetMinY(bar)' in media and
       'CGRectGetMaxY(bar) - CGRectGetMaxY(b)' in media and
       'DYYYMediaRestoreViewport(self.viewIfLoaded)' in page,
       '只平移已证实带回复栏预留的图片视口，改动可恢复且不接管分页')
+viewport = media.split('static void DYYYMediaCenterImageViewport(', 1)[1].split('\nstatic ', 1)[0]
+restore_viewport = media.split('static void DYYYMediaRestoreViewport(', 1)[1].split('\nstatic ', 1)[0]
+check('sameGeometry' in viewport and 'CGRectEqualToRect(b, state.rootBounds)' in viewport and
+      'CGRectEqualToRect(f, state.nativeFrame)' in viewport and
+      'if ((!allImages || moving) && !sameGeometry) return;' in viewport and
+      'if (!moving && visible.count && !hasImage)' in viewport and
+      not re.search(r'visible\.count\s*==\s*0[^}]+DYYYMediaRestoreViewport', viewport),
+      '滑动中的空列表或混合页不撤销同一几何下已确认的中心，静止的非图片页才退出')
+check('if (!sameGeometry && (!input ||' in viewport and
+      'state.nativeFrame = f;' in viewport and 'state.rootBounds = b;' in viewport,
+      '没有输入栏或原生几何发生变化时，不把旧居中基准带进未确认的新布局')
+check(re.search(r'\[UIView performWithoutAnimation:\^\{\s*list\.center = state\.appliedCenter;', viewport) and
+      re.search(r'\[UIView performWithoutAnimation:\^\{\s*list\.center = state\.nativeCenter;', restore_viewport),
+      '应用与恢复不参与原生手势动画，也不改变列表尺寸和滚动偏移')
 check(all(s in media for s in (
     'UIViewContentModeScaleAspectFit', 'if (enabled) DYYYMediaApplyAspectFit(carrier)',
     'else DYYYMediaRestoreAspectFit(carrier)')),
