@@ -14372,8 +14372,17 @@ static BOOL DYYYViewHideGate(void) {
     %orig([DYYYFullscreenCoordinator centerForMediaHost:self proposed:center]);
 }
 
-// 不在 UIView 的全局 setter 丢弃原生位移。仅已登记的媒体宿主和互动根视图会被协调。
+static BOOL DYYYMediaResolveListFrame(UIView *view, CGRect proposed, CGRect *result);
+
+// 仅已登记的视图可调整原生几何。
 - (void)setFrame:(CGRect)frame {
+    if ([NSThread isMainThread]) {
+        CGRect centered;
+        if (DYYYMediaResolveListFrame(self, frame, &centered)) {
+            %orig(centered);
+            return;
+        }
+    }
     if (gDYYYSetFrameDepth > 0 || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
         %orig(frame);
         return;
@@ -16689,10 +16698,10 @@ static Class gDYYYMediaPreviewClass;
 
 @interface DYYYMediaViewportState : NSObject
 @property (nonatomic, weak) UICollectionView *list;
+@property (nonatomic, weak) UIView *root;
+@property (nonatomic, weak) AWECommentMediaFeedViewController *page;
 @property (nonatomic, assign) CGRect rootBounds;
 @property (nonatomic, assign) CGRect nativeFrame;
-@property (nonatomic, assign) CGPoint nativeCenter;
-@property (nonatomic, assign) CGPoint appliedCenter;
 @end
 @implementation DYYYMediaViewportState
 @end
@@ -16704,6 +16713,25 @@ static NSHashTable<UIView *> *gDYYYMediaManagedViews;
 
 static BOOL DYYYCommentMediaCleanerEnabled(void) {
     return DYYYGetBoolCached(@"DYYYCommentMediaCleanBottomBar");
+}
+
+static CGRect DYYYMediaCenteredFrame(CGRect frame, CGRect bounds) {
+    frame.origin.x = CGRectGetMidX(bounds) - CGRectGetWidth(frame) * 0.5;
+    frame.origin.y = CGRectGetMidY(bounds) - CGRectGetHeight(frame) * 0.5;
+    return frame;
+}
+
+static BOOL DYYYMediaResolveListFrame(UIView *view, CGRect proposed, CGRect *result) {
+    DYYYMediaViewportState *state = objc_getAssociatedObject(view, &kDYYYMediaViewportKey);
+    if (!state || state.list != view) return NO;
+    UIView *root = state.root;
+    AWECommentMediaFeedViewController *page = state.page;
+    if (!root.window || view.superview != root || !page || state.list.dataSource != (id<UICollectionViewDataSource>)page || !DYYYCommentMediaCleanerEnabled() ||
+        !CGRectEqualToRect(root.bounds, state.rootBounds) || !CGAffineTransformIsIdentity(view.transform)) return NO;
+    // 只归一化真机确认的原生预留矩形；转场、键盘和尺寸变化保持原样。
+    if (!CGRectEqualToRect(proposed, state.nativeFrame)) return NO;
+    *result = DYYYMediaCenteredFrame(proposed, state.rootBounds);
+    return YES;
 }
 
 static void DYYYMediaRestoreVisibility(UIView *view, DYYYMediaChromeState *state) {
@@ -16786,9 +16814,13 @@ static void DYYYMediaRestoreViewport(UIView *root) {
     if (!state) return;
     objc_setAssociatedObject(root, &kDYYYMediaViewportKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UICollectionView *list = state.list;
-    if (list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)) {
+    if (list && objc_getAssociatedObject(list, &kDYYYMediaViewportKey) == state) {
+        objc_setAssociatedObject(list, &kDYYYMediaViewportKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (list.superview == root && CGAffineTransformIsIdentity(list.transform) &&
+        CGRectEqualToRect(list.frame, DYYYMediaCenteredFrame(state.nativeFrame, state.rootBounds))) {
         [UIView performWithoutAnimation:^{
-            list.center = state.nativeCenter;
+            list.frame = state.nativeFrame;
         }];
     }
 }
@@ -16876,37 +16908,28 @@ static void DYYYMediaCenterImageViewport(AWECommentMediaFeedViewController *page
         DYYYMediaRestoreViewport(root);
         return;
     }
-    BOOL stillApplied = state && CGPointEqualToPoint(list.center, state.appliedCenter);
-    CGPoint native = stillApplied ? state.nativeCenter : list.center;
     CGRect b = root.bounds;
     CGRect f = list.frame;
-    if (stillApplied) {
-        f.origin.x += native.x - state.appliedCenter.x;
-        f.origin.y += native.y - state.appliedCenter.y;
-    }
-    BOOL sameGeometry = state && CGRectEqualToRect(b, state.rootBounds) && CGRectEqualToRect(f, state.nativeFrame);
-    // 滑动时可见项和输入栏可能暂时未就绪；同一份已确认的几何继续沿用。
-    if ((!allImages || moving) && !sameGeometry) return;
-    CGRect bar = input.frame;
-    if (!sameGeometry && (!input || f.size.height <= 0 || bar.size.height <= 0 ||
-        fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) > 1 ||
-        fabs(CGRectGetMidX(f) - CGRectGetMidX(b)) > 1 || fabs(f.size.width - b.size.width) > 1 ||
-        fabs(CGRectGetMaxY(f) - CGRectGetMinY(bar)) > 1 || fabs(CGRectGetMaxY(bar) - CGRectGetMaxY(b)) > 1)) {
-        DYYYMediaRestoreViewport(root);
+    if (state && CGRectEqualToRect(b, state.rootBounds) &&
+        (CGRectEqualToRect(f, state.nativeFrame) ||
+         CGRectEqualToRect(f, DYYYMediaCenteredFrame(state.nativeFrame, b)))) {
         return;
     }
+    if (!allImages || moving) return;
+    CGRect bar = input.frame;
+    if (!input || f.size.height <= 0 || bar.size.height <= 0 ||
+        fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) > 1 ||
+        fabs(CGRectGetMidX(f) - CGRectGetMidX(b)) > 1 || fabs(f.size.width - b.size.width) > 1 ||
+        fabs(CGRectGetMaxY(f) - CGRectGetMinY(bar)) > 1 || fabs(CGRectGetMaxY(bar) - CGRectGetMaxY(b)) > 1) return;
     if (!state) { state = [DYYYMediaViewportState new]; objc_setAssociatedObject(root, &kDYYYMediaViewportKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
     state.list = list;
-    state.nativeCenter = native;
+    state.root = root;
+    state.page = page;
     state.nativeFrame = f;
     state.rootBounds = b;
-    // 只移整个可裁剪视口，不改列表尺寸、行高、滚动状态或图片缩放。
-    state.appliedCenter = CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b));
-    if (!CGPointEqualToPoint(list.center, state.appliedCenter)) {
-        [UIView performWithoutAnimation:^{
-            list.center = state.appliedCenter;
-        }];
-    }
+    objc_setAssociatedObject(list, &kDYYYMediaViewportKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // 首次绑定也走同一个 setter；之后原生的重复写入不会先提交 y=0。
+    [UIView performWithoutAnimation:^{ list.frame = f; }];
 }
 
 static BOOL DYYYMediaGradientMatchesEdge(UIView *view) {

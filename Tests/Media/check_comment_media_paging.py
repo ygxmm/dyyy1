@@ -19,7 +19,7 @@ check(not any(s in media for s in (
     'reloadData', 'invalidateLayout', 'setNeedsLayout', 'layoutIfNeeded',
     'scrollViewDidScroll:', 'enableCommentAdaptiveWindowResponsiveLayout',
     'Reanchor', '%hook UIView\n', '%hook UIButton\n', 'dispatch_after', 'NSTimer')) and
-    not re.search(r'\.(?:frame|bounds|transform|contentInset|delegate|dataSource)\s*=(?!=)', media),
+    not re.search(r'\.(?:center|bounds|transform|contentInset|delegate|dataSource)\s*=(?!=)', media),
     '不改列表尺寸、索引、滚动或自适应布局')
 
 
@@ -69,29 +69,31 @@ check('[page currentCommentInputView]' in media and 'input.superview == root' in
       not re.search(r'\.(?:userInteractionEnabled|accessibilityElementsHidden)\s*=(?!=)', media) and
       'DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded)' in page,
       '根控件以原生输入归属定位，用可恢复透明度避开手势重写 hidden')
-check(re.findall(r'\b(\w+\.center\s*=\s*[^;]+);', media) ==
-      ['list.center = state.nativeCenter', 'list.center = state.appliedCenter'] and
-      'list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)' in media and
-      'CGPointMake(CGRectGetMidX(b), CGRectGetMidY(b))' in media and
-      '[cell isKindOfClass:gDYYYMediaCommonCellClass]' in media and
-      'CGRectGetMaxY(f) - CGRectGetMinY(bar)' in media and
-      'CGRectGetMaxY(bar) - CGRectGetMaxY(b)' in media and
-      'DYYYMediaRestoreViewport(self.viewIfLoaded)' in page,
-      '只平移已证实带回复栏预留的图片视口，改动可恢复且不接管分页')
 viewport = media.split('static void DYYYMediaCenterImageViewport(', 1)[1].split('\nstatic ', 1)[0]
 restore_viewport = media.split('static void DYYYMediaRestoreViewport(', 1)[1].split('\nstatic ', 1)[0]
-check('sameGeometry' in viewport and 'CGRectEqualToRect(b, state.rootBounds)' in viewport and
-      'CGRectEqualToRect(f, state.nativeFrame)' in viewport and
-      'if ((!allImages || moving) && !sameGeometry) return;' in viewport and
+resolver = media.split('static BOOL DYYYMediaResolveListFrame(', 1)[1].split('\nstatic ', 1)[0]
+check(re.search(r'if \(DYYYMediaResolveListFrame\(self, frame, &centered\)\)\s*\{\s*%orig\(centered\);\s*return;', xm) and
+      re.findall(r'\b(\w+\.frame\s*=\s*[^;]+);', media) ==
+      ['list.frame = state.nativeFrame', 'list.frame = f'],
+      '命中的原生位置只提交居中结果，移除事后反复重写 center')
+check(all(s in resolver for s in ('state.list != view', 'view.superview != root',
+      '!DYYYCommentMediaCleanerEnabled()', '!CGRectEqualToRect(root.bounds, state.rootBounds)',
+      '!CGAffineTransformIsIdentity(view.transform)', '!CGRectEqualToRect(proposed, state.nativeFrame)')) and
+      'frame.origin.x = CGRectGetMidX(bounds)' in media and 'frame.origin.y = CGRectGetMidY(bounds)' in media and
+      not re.search(r'frame\.size\s*=', media),
+      '仅注册同页的对应原生矩形会被居中，开关关、转场或尺寸变化走原生')
+check('CGRectEqualToRect(f, DYYYMediaCenteredFrame(state.nativeFrame, b))' in viewport and
       'if (!moving && visible.count && !hasImage)' in viewport and
-      not re.search(r'visible\.count\s*==\s*0[^}]+DYYYMediaRestoreViewport', viewport),
-      '滑动中的空列表或混合页不撤销同一几何下已确认的中心，静止的非图片页才退出')
-check('if (!sameGeometry && (!input ||' in viewport and
-      'state.nativeFrame = f;' in viewport and 'state.rootBounds = b;' in viewport,
-      '没有输入栏或原生几何发生变化时，不把旧居中基准带进未确认的新布局')
-check(re.search(r'\[UIView performWithoutAnimation:\^\{\s*list\.center = state\.appliedCenter;', viewport) and
-      re.search(r'\[UIView performWithoutAnimation:\^\{\s*list\.center = state\.nativeCenter;', restore_viewport),
-      '应用与恢复不参与原生手势动画，也不改变列表尺寸和滚动偏移')
+      'if (!allImages || moving) return;' in viewport and
+      '[cell isKindOfClass:gDYYYMediaCommonCellClass]' in viewport and
+      'CGRectGetMaxY(f) - CGRectGetMinY(bar)' in viewport and
+      'CGRectGetMaxY(bar) - CGRectGetMaxY(b)' in viewport,
+      '绑定需确认图片及输入栏预留，同一矩形不在布局回调里反复补位')
+check('objc_getAssociatedObject(list, &kDYYYMediaViewportKey) == state' in restore_viewport and
+      restore_viewport.index('objc_setAssociatedObject(list, &kDYYYMediaViewportKey, nil') <
+      restore_viewport.index('list.frame = state.nativeFrame') and
+      'DYYYMediaRestoreViewport(self.viewIfLoaded)' in page,
+      '退出先解除绑定，只还原仍由本模块拥有的几何')
 check(all(s in media for s in (
     'UIViewContentModeScaleAspectFit', 'if (enabled) DYYYMediaApplyAspectFit(carrier)',
     'else DYYYMediaRestoreAspectFit(carrier)')),
