@@ -306,4 +306,14 @@ check('DYYYCommentInputMatchesDarkReserve(candidate, bar, YES)' in reserve_sibli
 check('DYYYFullscreenGeometryTests.m' in runner and 'DYYYFullscreenGeometry.m' in runner and
       'check_fullscreen_frame_stability.py' in runner,
       '集成结构与原生 geometry 断言都加入现有 CI runner')
+gradient_hooks = re.findall(r'^%hook AWEGradientView\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+check(len(gradient_hooks) == 1 and re.fullmatch(
+    r'\s*- \(void\)layoutSubviews\s*\{\s*'
+    r'if \(DYYYGetBool\(@"DYYYHideGradient"\)\)\s*\{\s*'
+    r'UIView \*parent = self\.superview;\s*if \([^{}]+\)\s*\{\s*'
+    r'self\.hidden = YES;\s*return;\s*\}\s*\}\s*%orig;\s*\}\s*',
+    gradient_hooks[0], re.S) is not None and all(token in gradient_hooks[0] for token in (
+        '@"暂停，按钮"', '@"播放，按钮"', '@"“切换视角，按钮"',
+        '%c(AWEStoryProgressContainerView)')),
+    '只对现有匹配遮罩提前返回，其他渐变及关闭态继续执行原生布局')
 print('Fullscreen frame structural checks passed; native and device tests remain separate.')
