@@ -72,7 +72,11 @@ check('[page currentCommentInputView]' in media and 'input.superview == root' in
 viewport = media.split('static void DYYYMediaCenterImageViewport(', 1)[1].split('\nstatic ', 1)[0]
 restore_viewport = media.split('static void DYYYMediaRestoreViewport(', 1)[1].split('\nstatic ', 1)[0]
 resolver = media.split('static BOOL DYYYMediaResolveListFrame(', 1)[1].split('\nstatic ', 1)[0]
-check(re.search(r'if \(DYYYMediaResolveListFrame\(self, frame, &centered\)\)\s*\{\s*%orig\(centered\);\s*return;', xm) and
+list_hook = re.search(r'^%hook UICollectionView\s*$(.*?)^%end\s*$', xm, re.M | re.S).group(1)
+view_hook = re.search(r'^%hook UIView\s*$(.*?)^%end\s*$', xm, re.M | re.S).group(1)
+check(list_hook.count('- (void)setFrame:(CGRect)frame') == 1 and
+      re.search(r'BOOL matched = \[NSThread isMainThread\] && DYYYMediaResolveListFrame\(self, frame, &centered\);\s*%orig\(matched \? centered : frame\);', list_hook) and
+      'DYYYMediaResolveListFrame' not in view_hook and
       re.findall(r'\b(\w+\.frame\s*=\s*[^;]+);', media) ==
       ['list.frame = state.nativeFrame', 'list.frame = f'],
       '命中的原生位置只提交居中结果，移除事后反复重写 center')
@@ -94,6 +98,14 @@ check('objc_getAssociatedObject(list, &kDYYYMediaViewportKey) == state' in resto
       restore_viewport.index('list.frame = state.nativeFrame') and
       'DYYYMediaRestoreViewport(self.viewIfLoaded)' in page,
       '退出先解除绑定，只还原仍由本模块拥有的几何')
+caption = media.split('static BOOL DYYYMediaIsInteractionTextScroll(', 1)[1].split('\nstatic ', 1)[0]
+check(all(s in caption for s in ('view.class != UIScrollView.class',
+      '[parent isKindOfClass:gDYYYMediaInteractionTransparentClass]',
+      '[wrapper isKindOfClass:gDYYYMediaInteractionTransparentClass]',
+      '[wrapper isDescendantOfView:host]', 'child.class == gDYYYMediaInteractionTextClass')) and
+      'DYYYMediaHideInteractionItems(host, host, root, 0, &budget)' in media and
+      'DYYYMediaIsInteractionTextScroll(item, owner)) DYYYMediaSuppressView(item, root, YES)' in media,
+      '仅在大图互动控制器内隐藏匹配原生容器层级的文案滚区')
 check(all(s in media for s in (
     'UIViewContentModeScaleAspectFit', 'if (enabled) DYYYMediaApplyAspectFit(carrier)',
     'else DYYYMediaRestoreAspectFit(carrier)')),

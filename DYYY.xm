@@ -2948,7 +2948,16 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 }
 %end
 
+static BOOL DYYYMediaResolveListFrame(UIView *view, CGRect proposed, CGRect *result);
+
 %hook UICollectionView
+
+- (void)setFrame:(CGRect)frame {
+    // 大图外层列表走 UICollectionView 自身实现，不经过 UIView 的 Hook。
+    CGRect centered;
+    BOOL matched = [NSThread isMainThread] && DYYYMediaResolveListFrame(self, frame, &centered);
+    %orig(matched ? centered : frame);
+}
 
 // 拦截手指拖动
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
@@ -14372,17 +14381,8 @@ static BOOL DYYYViewHideGate(void) {
     %orig([DYYYFullscreenCoordinator centerForMediaHost:self proposed:center]);
 }
 
-static BOOL DYYYMediaResolveListFrame(UIView *view, CGRect proposed, CGRect *result);
-
 // 仅已登记的视图可调整原生几何。
 - (void)setFrame:(CGRect)frame {
-    if ([NSThread isMainThread]) {
-        CGRect centered;
-        if (DYYYMediaResolveListFrame(self, frame, &centered)) {
-            %orig(centered);
-            return;
-        }
-    }
     if (gDYYYSetFrameDepth > 0 || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
         %orig(frame);
         return;
@@ -16685,6 +16685,8 @@ static Class gDYYYMediaGradientClass;
 static Class gDYYYMediaInteractionViewClass;
 static Class gDYYYMediaUserNameViewClass;
 static Class gDYYYMediaInteractionTagClass;
+static Class gDYYYMediaInteractionTransparentClass;
+static Class gDYYYMediaInteractionTextClass;
 static Class gDYYYMediaPreviewClass;
 
 @interface DYYYMediaChromeState : NSObject
@@ -16969,7 +16971,21 @@ static void DYYYMediaApplyImageChrome(UIViewController *controller) {
     DYYYMediaHideImageGradients(host, root, 0, &budget);
 }
 
-static void DYYYMediaHideInteractionItems(UIView *host, UIView *root, NSUInteger depth, NSUInteger *budget) {
+static BOOL DYYYMediaIsInteractionTextScroll(UIView *view, UIView *host) {
+    // 只认互动控制器内两层原生透明容器下承载 YYLabel 的文案滚区。
+    UIView *parent = view.superview;
+    UIView *wrapper = parent.superview;
+    if (view.class != UIScrollView.class || !gDYYYMediaInteractionTransparentClass || !gDYYYMediaInteractionTextClass ||
+        ![parent isKindOfClass:gDYYYMediaInteractionTransparentClass] ||
+        ![wrapper isKindOfClass:gDYYYMediaInteractionTransparentClass] ||
+        (wrapper != host && ![wrapper isDescendantOfView:host])) return NO;
+    for (UIView *child in view.subviews) {
+        if (child.class == gDYYYMediaInteractionTextClass) return YES;
+    }
+    return NO;
+}
+
+static void DYYYMediaHideInteractionItems(UIView *host, UIView *owner, UIView *root, NSUInteger depth, NSUInteger *budget) {
     if (!host || depth > 6) return;
     for (UIView *item in host.subviews) {
         if (*budget == 0) return;
@@ -16978,7 +16994,12 @@ static void DYYYMediaHideInteractionItems(UIView *host, UIView *root, NSUInteger
         BOOL name = gDYYYMediaUserNameViewClass && [item isKindOfClass:gDYYYMediaUserNameViewClass];
         BOOL tag = gDYYYMediaInteractionTagClass && [item isKindOfClass:gDYYYMediaInteractionTagClass];
         if (like || name || tag) DYYYMediaSuppressView(item, root, NO);
-        else DYYYMediaHideInteractionItems(item, root, depth + 1, budget);
+        else if (DYYYMediaIsInteractionTextScroll(item, owner)) DYYYMediaSuppressView(item, root, YES);
+        else {
+            DYYYMediaChromeState *state = objc_getAssociatedObject(item, &kDYYYMediaChromeStateKey);
+            if ([item isKindOfClass:UIScrollView.class] && state.usesAlpha && state.root == root) DYYYMediaRestoreVisibility(item, state);
+            DYYYMediaHideInteractionItems(item, owner, root, depth + 1, budget);
+        }
     }
 }
 
@@ -16987,7 +17008,7 @@ static void DYYYMediaApplyInteractionChrome(UIViewController *controller) {
     UIView *host = controller.viewIfLoaded;
     if (!DYYYMediaBelongsToRoot(host, root)) return;
     NSUInteger budget = 64;
-    DYYYMediaHideInteractionItems(host, root, 0, &budget);
+    DYYYMediaHideInteractionItems(host, host, root, 0, &budget);
 }
 
 static void DYYYMediaApplyImagePageChrome(UIViewController *controller) {
@@ -17137,6 +17158,8 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
     gDYYYMediaInteractionViewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionView");
     gDYYYMediaUserNameViewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedUserNameContainerView");
     gDYYYMediaInteractionTagClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionTag");
+    gDYYYMediaInteractionTransparentClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionTransparentView");
+    gDYYYMediaInteractionTextClass = objc_getClass("YYLabel");
     gDYYYMediaPreviewClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedImagePreviewView");
     gDYYYMediaManagedViews = [NSHashTable weakObjectsHashTable];
     %init(DYYYMediaMainHook);
