@@ -16666,9 +16666,10 @@ static void v212_setBg(id self, SEL _cmd, id color) {
 }
 
 // ==================== 评论区图片清理底栏 ====================
-// 只处理大图页的装饰和互动；原生控制器仍负责选图、分页和容器几何。
+// 只处理大图页的装饰与视口位置；原生控制器仍负责选图、分页和缩放。
 static Class gDYYYMediaFeedClass;
 static Class gDYYYMediaCommonControllerClass;
+static Class gDYYYMediaCommonCellClass;
 static Class gDYYYMediaInteractionControllerClass;
 static Class gDYYYMediaInputClass;
 static Class gDYYYMediaGradientClass;
@@ -16679,12 +16680,23 @@ static Class gDYYYMediaPreviewClass;
 
 @interface DYYYMediaChromeState : NSObject
 @property (nonatomic, weak) UIView *root;
+@property (nonatomic, assign) BOOL usesAlpha;
+@property (nonatomic, assign) CGFloat nativeAlpha;
 @end
 
 @implementation DYYYMediaChromeState
 @end
 
+@interface DYYYMediaViewportState : NSObject
+@property (nonatomic, weak) UICollectionView *list;
+@property (nonatomic, assign) CGPoint nativeCenter;
+@property (nonatomic, assign) CGPoint appliedCenter;
+@end
+@implementation DYYYMediaViewportState
+@end
+
 static char kDYYYMediaChromeStateKey;
+static char kDYYYMediaViewportKey;
 static char kDYYYMediaOriginalContentModeKey;
 static NSHashTable<UIView *> *gDYYYMediaManagedViews;
 
@@ -16695,7 +16707,11 @@ static BOOL DYYYCommentMediaCleanerEnabled(void) {
 static void DYYYMediaRestoreVisibility(UIView *view, DYYYMediaChromeState *state) {
     if (!state) return;
     objc_setAssociatedObject(view, &kDYYYMediaChromeStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (view.hidden) view.hidden = NO;
+    if (state.usesAlpha) {
+        if (view.alpha == 0) view.alpha = state.nativeAlpha;
+    } else if (view.hidden) {
+        view.hidden = NO;
+    }
     if (!objc_getAssociatedObject(view, &kDYYYMediaOriginalContentModeKey)) [gDYYYMediaManagedViews removeObject:view];
 }
 
@@ -16703,22 +16719,28 @@ static BOOL DYYYMediaBelongsToRoot(UIView *view, UIView *root) {
     return view && root.window && view.window == root.window && [view isDescendantOfView:root];
 }
 
-static void DYYYMediaSuppressView(UIView *view, UIView *root) {
+static void DYYYMediaSuppressView(UIView *view, UIView *root, BOOL usesAlpha) {
     if (view == root || !DYYYMediaBelongsToRoot(view, root)) return;
     DYYYMediaChromeState *state = objc_getAssociatedObject(view, &kDYYYMediaChromeStateKey);
-    if (state && state.root != root) {
+    if (state && (state.root != root || state.usesAlpha != usesAlpha)) {
         DYYYMediaRestoreVisibility(view, state);
         state = nil;
     }
     // 原生已经隐藏的控件不登记，关闭时不擅自显示它。
-    if (view.hidden) return;
+    if (usesAlpha ? view.alpha == 0 : view.hidden) return;
     if (!state) {
         state = [DYYYMediaChromeState new];
         state.root = root;
+        state.usesAlpha = usesAlpha;
         objc_setAssociatedObject(view, &kDYYYMediaChromeStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [gDYYYMediaManagedViews addObject:view];
     }
-    view.hidden = YES;
+    if (usesAlpha) {
+        state.nativeAlpha = view.alpha;
+        view.alpha = 0;
+    } else {
+        view.hidden = YES;
+    }
 }
 
 static void DYYYMediaApplyAspectFit(UIView *view) {
@@ -16756,8 +16778,21 @@ static AWECommentMediaFeedViewController *DYYYMediaFeedOwner(UIViewController *c
     return nil;
 }
 
+static void DYYYMediaRestoreViewport(UIView *root) {
+    if (!root) return;
+    DYYYMediaViewportState *state = objc_getAssociatedObject(root, &kDYYYMediaViewportKey);
+    if (!state) return;
+    objc_setAssociatedObject(root, &kDYYYMediaViewportKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UICollectionView *list = state.list;
+    if (list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)) {
+        list.center = state.nativeCenter;
+    }
+}
+
 static void DYYYMediaRestoreIfDisabled(AWECommentMediaFeedViewController *page) {
-    if (!DYYYCommentMediaCleanerEnabled()) DYYYMediaRestoreViewsUnderRoot(page.viewIfLoaded);
+    if (DYYYCommentMediaCleanerEnabled()) return;
+    DYYYMediaRestoreViewport(page.viewIfLoaded);
+    DYYYMediaRestoreViewsUnderRoot(page.viewIfLoaded);
 }
 
 static UIView *DYYYMediaActiveRoot(AWECommentMediaFeedViewController *page) {
@@ -16787,22 +16822,68 @@ static BOOL DYYYMediaIsInputSeparator(UIView *view, UIView *root, UIView *input)
            fabs(CGRectGetMaxY(f) - CGRectGetMinY(input.frame)) <= tol;
 }
 
+static UIView *DYYYMediaPageInput(AWECommentMediaFeedViewController *page, UIView *root) {
+    if (![page respondsToSelector:@selector(currentCommentInputView)]) return nil;
+    UIView *input = [page currentCommentInputView];
+    return gDYYYMediaInputClass && [input isKindOfClass:gDYYYMediaInputClass] && input.superview == root ? input : nil;
+}
+
 static void DYYYMediaApplyPageChrome(AWECommentMediaFeedViewController *page) {
     UIView *root = DYYYMediaActiveRoot(page);
     if (!root) return;
-    UIView *input = nil;
+    UIView *input = DYYYMediaPageInput(page, root);
+    // 原生手势会单独恢复 hidden；根控件只由本模块管理透明度，不争写 hidden。
     for (UIView *sub in root.subviews) {
-        if (gDYYYMediaInputClass && [sub isKindOfClass:gDYYYMediaInputClass]) {
-            input = sub;
-            DYYYMediaSuppressView(sub, root);
-        } else if (DYYYMediaIsBackButton(sub)) {
-            DYYYMediaSuppressView(sub, root);
+        if (sub == input || DYYYMediaIsBackButton(sub) || DYYYMediaIsInputSeparator(sub, root, input)) {
+            DYYYMediaSuppressView(sub, root, YES);
+        } else {
+            DYYYMediaChromeState *state = objc_getAssociatedObject(sub, &kDYYYMediaChromeStateKey);
+            if (state.usesAlpha && state.root == root) DYYYMediaRestoreVisibility(sub, state);
         }
     }
-    if (!input) return;
+}
+
+static void DYYYMediaCenterImageViewport(AWECommentMediaFeedViewController *page) {
+    UIView *root = DYYYMediaActiveRoot(page);
+    if (!root) return;
+    UIView *input = DYYYMediaPageInput(page, root);
+    UICollectionView *list = nil;
     for (UIView *sub in root.subviews) {
-        if (DYYYMediaIsInputSeparator(sub, root, input)) DYYYMediaSuppressView(sub, root);
+        if (![sub isKindOfClass:UICollectionView.class]) continue;
+        UICollectionView *candidate = (UICollectionView *)sub;
+        if (candidate.dataSource != (id<UICollectionViewDataSource>)page) continue;
+        if (list) { DYYYMediaRestoreViewport(root); return; }
+        list = candidate;
     }
+    DYYYMediaViewportState *state = objc_getAssociatedObject(root, &kDYYYMediaViewportKey);
+    if (state && state.list != list) { DYYYMediaRestoreViewport(root); state = nil; }
+    NSArray<UICollectionViewCell *> *visible = list.visibleCells;
+    if (!input || !list || !CGAffineTransformIsIdentity(list.transform) || !gDYYYMediaCommonCellClass || visible.count == 0) {
+        DYYYMediaRestoreViewport(root);
+        return;
+    }
+    for (UICollectionViewCell *cell in visible) {
+        if (![cell isKindOfClass:gDYYYMediaCommonCellClass]) { DYYYMediaRestoreViewport(root); return; }
+    }
+    BOOL stillApplied = state && CGPointEqualToPoint(list.center, state.appliedCenter);
+    CGPoint native = stillApplied ? state.nativeCenter : list.center;
+    CGRect b = root.bounds;
+    CGRect f = list.frame;
+    if (stillApplied) f.origin.y += native.y - state.appliedCenter.y;
+    CGRect bar = input.frame;
+    if (f.size.height <= 0 || bar.size.height <= 0 ||
+        fabs(CGRectGetMinY(f) - CGRectGetMinY(b)) > 1 ||
+        fabs(CGRectGetMidX(f) - CGRectGetMidX(b)) > 1 || fabs(f.size.width - b.size.width) > 1 ||
+        fabs(CGRectGetMaxY(f) - CGRectGetMinY(bar)) > 1 || fabs(CGRectGetMaxY(bar) - CGRectGetMaxY(b)) > 1) {
+        DYYYMediaRestoreViewport(root);
+        return;
+    }
+    if (!state) { state = [DYYYMediaViewportState new]; objc_setAssociatedObject(root, &kDYYYMediaViewportKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    state.list = list;
+    state.nativeCenter = native;
+    // 只移整个可裁剪视口，不改列表尺寸、行高、滚动状态或图片缩放。
+    state.appliedCenter = CGPointMake(native.x, CGRectGetMidY(b));
+    if (!CGPointEqualToPoint(list.center, state.appliedCenter)) list.center = state.appliedCenter;
 }
 
 static BOOL DYYYMediaGradientMatchesEdge(UIView *view) {
@@ -16823,7 +16904,7 @@ static void DYYYMediaHideImageGradients(UIView *host, UIView *root, NSUInteger d
         if (*budget == 0) return;
         --*budget;
         if (gDYYYMediaGradientClass && [sub isKindOfClass:gDYYYMediaGradientClass]) {
-            if (DYYYMediaGradientMatchesEdge(sub)) DYYYMediaSuppressView(sub, root);
+            if (DYYYMediaGradientMatchesEdge(sub)) DYYYMediaSuppressView(sub, root, NO);
             else {
                 DYYYMediaChromeState *state = objc_getAssociatedObject(sub, &kDYYYMediaChromeStateKey);
                 if (state.root == root) DYYYMediaRestoreVisibility(sub, state);
@@ -16850,7 +16931,7 @@ static void DYYYMediaHideInteractionItems(UIView *host, UIView *root, NSUInteger
         BOOL like = gDYYYMediaInteractionViewClass && [item isKindOfClass:gDYYYMediaInteractionViewClass];
         BOOL name = gDYYYMediaUserNameViewClass && [item isKindOfClass:gDYYYMediaUserNameViewClass];
         BOOL tag = gDYYYMediaInteractionTagClass && [item isKindOfClass:gDYYYMediaInteractionTagClass];
-        if (like || name || tag) DYYYMediaSuppressView(item, root);
+        if (like || name || tag) DYYYMediaSuppressView(item, root, NO);
         else DYYYMediaHideInteractionItems(item, root, depth + 1, budget);
     }
 }
@@ -16919,12 +17000,14 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
     DYYYMediaRestoreIfDisabled(self);
     %orig;
     DYYYMediaApplyPageChrome(self);
+    DYYYMediaCenterImageViewport(self);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     DYYYMediaRestoreIfDisabled(self);
     %orig;
     DYYYMediaApplyPageChrome(self);
+    DYYYMediaCenterImageViewport(self);
 }
 
 - (void)collectionView:(UICollectionView *)collectionView willDisplayCell:(UICollectionViewCell *)cell forItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -16937,6 +17020,7 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
     if (self.viewIfLoaded.window && !self.isBeingDismissed && !self.isMovingFromParentViewController) return;
+    DYYYMediaRestoreViewport(self.viewIfLoaded);
     DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded);
 }
 
@@ -17000,6 +17084,7 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
     gDYYYMediaFeedClass = objc_getClass("AWECommentMediaFeedViewController");
     if (!gDYYYMediaFeedClass || !class_getInstanceMethod(gDYYYMediaFeedClass, @selector(collectionView:willDisplayCell:forItemAtIndexPath:))) return;
     gDYYYMediaCommonControllerClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedCommonImageCellViewController");
+    gDYYYMediaCommonCellClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedCommonImageCollectionViewCell");
     gDYYYMediaInteractionControllerClass = objc_getClass("AWECommentMediaFeedSwfitImpl.CommentMediaFeedPlayInteractionViewController");
     gDYYYMediaInputClass = objc_getClass("AWECommentInputViewSwiftImpl.CommentInputContainerView");
     gDYYYMediaGradientClass = objc_getClass("AWEGradientView");

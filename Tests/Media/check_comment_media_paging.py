@@ -19,8 +19,8 @@ check(not any(s in media for s in (
     'reloadData', 'invalidateLayout', 'setNeedsLayout', 'layoutIfNeeded',
     'scrollViewDidScroll:', 'enableCommentAdaptiveWindowResponsiveLayout',
     'Reanchor', '%hook UIView\n', '%hook UIButton\n', 'dispatch_after', 'NSTimer')) and
-    not re.search(r'\.(?:frame|bounds|center|transform|contentInset|delegate|dataSource)\s*=(?!=)', media),
-    '移除列表几何、索引缓存、滚动以及自适应布局接管')
+    not re.search(r'\.(?:frame|bounds|transform|contentInset|delegate|dataSource)\s*=(?!=)', media),
+    '不改列表尺寸、索引、滚动或自适应布局')
 
 
 def hook(name):
@@ -32,7 +32,7 @@ page = hook('AWECommentMediaFeedViewController')
 image = hook('DYYYMediaCommonImageController')
 interaction = hook('DYYYMediaInteractionController')
 check(media.count('%hook AWECommentMediaFeedViewController\n') == 1 and all(re.search(
-    signature + r'\s*\{\s*DYYYMediaRestoreIfDisabled\(self\);\s*%orig;\s*DYYYMediaApplyPageChrome\(self\);\s*\}', page)
+    signature + r'\s*\{\s*DYYYMediaRestoreIfDisabled\(self\);\s*%orig;\s*DYYYMediaApplyPageChrome\(self\);\s*DYYYMediaCenterImageViewport\(self\);\s*\}', page)
     for signature in (r'viewDidLayoutSubviews', r'viewDidAppear:\(BOOL\)animated')),
     '大图首次入场和布局共用一套显隐，关闭时在原生更新前恢复')
 check(re.search(r'viewDidAppear:\(BOOL\)animated\s*\{\s*%orig;\s*DYYYMediaApplyImagePageChrome\(\(UIViewController \*\)self\);\s*\}', image),
@@ -63,12 +63,21 @@ check('view.window == root.window' in media and '[view isDescendantOfView:root]'
       'CGRectGetMinY(input.frame)' in media and
       'isKindOfClass:gDYYYMediaGradientClass' in media,
       '以原生类继承、同窗归属、返回键角色和输入栏上沿精确匹配')
-check('if (view.hidden) return;' in media and
-      'state.root == root' in media and
-      re.search(r'kDYYYMediaChromeStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC\);\s*if \(view.hidden\) view.hidden = NO;', media) and
-      not re.search(r'\.(?:alpha|userInteractionEnabled|accessibilityElementsHidden)\s*=(?!=)', media) and
+check('[page currentCommentInputView]' in media and 'input.superview == root' in media and
+      'DYYYMediaSuppressView(sub, root, YES)' in media and 'state.nativeAlpha = view.alpha;' in media and
+      'if (view.alpha == 0) view.alpha = state.nativeAlpha;' in media and
+      not re.search(r'\.(?:userInteractionEnabled|accessibilityElementsHidden)\s*=(?!=)', media) and
       'DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded)' in page,
-      '只恢复插件实际隐藏的对象，不覆盖原生透明、点击和无障碍属性')
+      '根控件以原生输入归属定位，用可恢复透明度避开手势重写 hidden')
+check(re.findall(r'\b(\w+\.center\s*=\s*[^;]+);', media) ==
+      ['list.center = state.nativeCenter', 'list.center = state.appliedCenter'] and
+      'list.superview == root && CGPointEqualToPoint(list.center, state.appliedCenter)' in media and
+      'CGPointMake(native.x, CGRectGetMidY(b))' in media and
+      '[cell isKindOfClass:gDYYYMediaCommonCellClass]' in media and
+      'CGRectGetMaxY(f) - CGRectGetMinY(bar)' in media and
+      'CGRectGetMaxY(bar) - CGRectGetMaxY(b)' in media and
+      'DYYYMediaRestoreViewport(self.viewIfLoaded)' in page,
+      '只平移已证实带回复栏预留的图片视口，改动可恢复且不接管分页')
 check(all(s in media for s in (
     'UIViewContentModeScaleAspectFit', 'if (enabled) DYYYMediaApplyAspectFit(carrier)',
     'else DYYYMediaRestoreAspectFit(carrier)')),
