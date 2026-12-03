@@ -8,7 +8,11 @@
 #import "DYYYKeyboardAvoidanceCoordinator.h"
 #import "DYYYSettingsHelper.h"
 #import "DYYYAvatarSurroundingPolicy.h"
+#import "DYYYHookManager.h"
 #import "DYYYUtils.h"
+
+FOUNDATION_EXPORT void DYYYRefreshMusicButtonVisibilityForCurrentViews(void);
+FOUNDATION_EXPORT void DYYYRefreshMinePageChromeForCurrentViews(void);
 
 typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYYYSettingItemTypeTextField, DYYYSettingItemTypePicker };
 
@@ -52,6 +56,8 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 @property(nonatomic, strong) UIVisualEffectView *vibrancyEffectView;
 @property(nonatomic, assign) BOOL isAgreementShown;
 
+- (void)normalizeSynchronizedSettings;
+
 @end
 
 @implementation DYYYSettingViewController
@@ -68,6 +74,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
     [self setupTableView];
     [self setupDefaultValues];
     [self setupSettingItems];
+    [self normalizeSynchronizedSettings];
     [self setupSectionTitles];
     [self setupFooterLabel];
     [self addTitleGradientAnimation];
@@ -90,17 +97,85 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
 }
 
-- (BOOL)isSpeedButtonSettingEnabledForKey:(NSString *)key {
-    if ([key isEqualToString:@"DYYYAutoHideSpeedButton"]) {
-        return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYEnableFloatSpeedButton"] &&
-               [[NSUserDefaults standardUserDefaults] boolForKey:DYYY_SPEED_BUTTON_STICK_TO_EDGE_KEY];
+- (BOOL)isSettingActiveForKey:(NSString *)identifier {
+    id value = [[NSUserDefaults standardUserDefaults] objectForKey:identifier];
+    if ([value isKindOfClass:NSNumber.class]) {
+        return [value boolValue];
     }
-    if ([key isEqualToString:@"DYYYAutoHideSpeedButtonTime"]) {
-        return [self isSpeedButtonSettingEnabledForKey:@"DYYYAutoHideSpeedButton"] &&
-               [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYAutoHideSpeedButton"];
+    if ([value isKindOfClass:NSString.class]) {
+        return [(NSString *)value length] > 0;
     }
-    return YES;
+    return NO;
 }
+
+- (BOOL)isSettingEnabledForKey:(NSString *)key {
+    if (key.length == 0) {
+        return YES;
+    }
+
+    NSDictionary *config = [DYYYSettingsHelper settingsDependencyConfig];
+    NSDictionary<NSString *, NSArray<NSString *> *> *dependencies = config[@"dependencies"];
+    __block NSString *directSource = nil;
+    [dependencies enumerateKeysAndObjectsUsingBlock:^(NSString *sourceKey, NSArray<NSString *> *dependentKeys, BOOL *stop) {
+      if ([dependentKeys containsObject:key]) {
+          directSource = sourceKey;
+          *stop = YES;
+      }
+    }];
+
+    BOOL enabled = directSource ? [self isSettingActiveForKey:directSource] : YES;
+    NSDictionary *conditional = config[@"conditionalDependencies"][key];
+    if ([conditional isKindOfClass:NSDictionary.class]) {
+        NSArray<NSString *> *sources = conditional[@"settings"];
+        NSString *condition = conditional[@"condition"];
+        if ([condition isEqualToString:@"OR"]) {
+            enabled = NO;
+            for (NSString *source in sources) {
+                if ([self isSettingActiveForKey:source]) {
+                    enabled = YES;
+                    break;
+                }
+            }
+        } else if ([condition isEqualToString:@"AND"]) {
+            enabled = YES;
+            for (NSString *source in sources) {
+                if (![self isSettingActiveForKey:source]) {
+                    enabled = NO;
+                    break;
+                }
+            }
+        }
+    }
+
+    NSDictionary *valueDependencies = config[@"valueDependencies"];
+    [valueDependencies enumerateKeysAndObjectsUsingBlock:^(NSString *sourceKey, NSDictionary *rule, BOOL *stop) {
+      if (![rule[@"dependents"] containsObject:key] ||
+          ![rule[@"valueType"] isEqualToString:@"string"] ||
+          ![rule[@"condition"] isEqualToString:@"isNotEmpty"]) {
+          return;
+      }
+      id sourceValue = [[NSUserDefaults standardUserDefaults] objectForKey:sourceKey];
+      enabled = [sourceValue isKindOfClass:NSString.class] && [(NSString *)sourceValue length] > 0;
+      *stop = YES;
+    }];
+
+    NSDictionary<NSString *, NSArray<NSString *> *> *mutualExclusions = config[@"mutualExclusions"];
+    [mutualExclusions enumerateKeysAndObjectsUsingBlock:^(NSString *sourceKey, NSArray<NSString *> *excludedKeys, BOOL *stop) {
+      if ([excludedKeys containsObject:key] && [self isSettingActiveForKey:sourceKey]) {
+          enabled = NO;
+          *stop = YES;
+      }
+    }];
+    return enabled;
+}
+
+- (void)normalizeSynchronizedSettings {
+    // Use Blur as the deterministic canonical value if legacy/external defaults contain XOR.
+    BOOL blurEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYLongPressPanelBlur"];
+    [DYYYSettingsHelper handleConflictsAndDependenciesForSetting:@"DYYYLongPressPanelBlur"
+                                                       isEnabled:blurEnabled];
+}
+
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
@@ -547,6 +622,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
                                                             if ([inputText isEqualToString:@"我已阅读并同意继续使用"]) {
                                                                 [[NSUserDefaults standardUserDefaults] setBool:YES forKey:@"DYYYUserAgreementAccepted"];
+                                                                DYYYStartAgreementHooksForCurrentProcess();
                                                             } else {
                                                                 UIAlertController *errorAlert = [UIAlertController alertControllerWithTitle:@"输入错误"
                                                                                                                                     message:@"请正确输入"
@@ -664,7 +740,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
     }
 
     cell.textLabel.text = item.title;
-    BOOL itemEnabled = [self isSpeedButtonSettingEnabledForKey:item.key];
+    BOOL itemEnabled = [self isSettingEnabledForKey:item.key];
     cell.textLabel.textColor = itemEnabled ? [UIColor whiteColor] : [UIColor grayColor];
     cell.selectionStyle = itemEnabled ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
     cell.backgroundColor = [UIColor colorWithWhite:1 alpha:0.1];
@@ -856,8 +932,15 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 - (void)switchToggled:(UISwitch *)sender {
     NSIndexPath *indexPath = [NSIndexPath indexPathForRow:sender.tag % 1000 inSection:sender.tag / 1000];
     DYYYSettingItem *item = self.settingSections[indexPath.section][indexPath.row];
-    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [DYYYSettingsHelper setUserDefaults:@(sender.isOn) forKey:item.key];
+    if ([item.key isEqualToString:@"DYYYHideMusicButton"] ||
+        [item.key isEqualToString:@"DYYYHideCancelMute"]) {
+        DYYYRefreshMusicButtonVisibilityForCurrentViews();
+    }
+    if ([item.key isEqualToString:@"DYYYHideMineAvatarPlus"] ||
+        [item.key isEqualToString:@"DYYYHideMineAICreation"]) {
+        DYYYRefreshMinePageChromeForCurrentViews();
+    }
     if ([item.key isEqualToString:DYYY_DISABLE_FEED_NOW_PLAYING_INFO_KEY]) {
         DYYYApplyNowPlayingPrivacySettingChange(sender.isOn);
     }
@@ -901,19 +984,8 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
         }
     }
 
-    if (sender.isOn) {
-        NSString *conflictingKey = nil;
-        if ([item.key isEqualToString:@"DYYYHideLOTAnimationView"]) {
-            conflictingKey = @"DYYYHideFollowPromptView";
-        } else if ([item.key isEqualToString:@"DYYYHideFollowPromptView"]) {
-            conflictingKey = @"DYYYHideLOTAnimationView";
-        }
-
-        if (conflictingKey) {
-            [defaults setBool:NO forKey:conflictingKey];
-            [self.tableView reloadData];
-        }
-    }
+    [DYYYSettingsHelper handleConflictsAndDependenciesForSetting:item.key isEnabled:sender.isOn];
+    [self.tableView reloadData];
 }
 
 - (void)textFieldDidChange:(UITextField *)textField {
@@ -978,6 +1050,11 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
     [[NSUserDefaults standardUserDefaults] setObject:textField.text forKey:item.key];
     if ([item.key isEqualToString:@"DYYYEnableFloatClearButtonSize"]) {
         reloadClearButtonConfiguration();
+    }
+    NSDictionary *valueDependencyRules = [DYYYSettingsHelper settingsDependencyConfig][@"valueDependencies"];
+    if (valueDependencyRules[item.key]) {
+        [DYYYSettingsHelper updateDependentItemsForSetting:item.key value:textField.text];
+        [self.tableView reloadData];
     }
 }
 

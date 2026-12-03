@@ -65,10 +65,11 @@ check('view.window == root.window' in media and '[view isDescendantOfView:root]'
       '以原生类继承、同窗归属、返回键角色和输入栏上沿精确匹配')
 check('[page currentCommentInputView]' in media and 'input.superview == root' in media and
       'DYYYMediaSuppressView(sub, root, YES)' in media and 'state.nativeAlpha = view.alpha;' in media and
-      'if (view.alpha == 0) view.alpha = state.nativeAlpha;' in media and
+      'BOOL shouldRestore = state.usesAlpha ? (view.alpha == 0)' in media and
+      'if (state.usesAlpha) view.alpha = nativeAlpha;' in media and
       not re.search(r'\.(?:userInteractionEnabled|accessibilityElementsHidden)\s*=(?!=)', media) and
       'DYYYMediaRestoreViewsUnderRoot(self.viewIfLoaded)' in page,
-      '根控件以原生输入归属定位，用可恢复透明度避开手势重写 hidden')
+      '根控件以原生输入归属定位，按插件所有权恢复透明度且不改 hidden')
 viewport = media.split('static void DYYYMediaCenterImageViewport(', 1)[1].split('\nstatic ', 1)[0]
 restore_viewport = media.split('static void DYYYMediaRestoreViewport(', 1)[1].split('\nstatic ', 1)[0]
 resolver = media.split('static BOOL DYYYMediaResolveListFrame(', 1)[1].split('\nstatic ', 1)[0]

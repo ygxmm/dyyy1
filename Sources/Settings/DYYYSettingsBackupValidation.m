@@ -2,6 +2,7 @@
 #import "DYYYAvatarSurroundingPolicy.h"
 #import "DYYYConstants.h"
 #import <ImageIO/ImageIO.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <math.h>
 #import <fcntl.h>
 #import <sys/stat.h>
@@ -143,7 +144,74 @@ static BOOL DYYYBackupValidKey(id key) {
         [key rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location == NSNotFound;
 }
 
+static NSSet<NSString *> *DYYYBackupKnownStringKeys(void) {
+    // 主设置页的文本输入、以及备用页的文本行都按 NSString 持久化。
+    // 由 setFloat 写入的三个尺寸/时间键允许 NSNumber，见 numeric schema。
+    static NSSet<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = [NSSet setWithArray:@[
+            @"DYYYCommentContent", @"DYYYFriendsTitle", @"DYYYGeonamesUsername",
+            @"DYYYIndexTitle", @"DYYYInterfaceDownload", @"DYYYMsgTitle",
+            @"DYYYRemoteConfigURL", @"DYYYSelfTitle", @"DYYYVideoBGColor", @"DYYYDanmuColor",
+            @"DYYYLabelColor", @"DYYYProgressLabelColor", @"DYYYSpeedSettings", @"DYYYHidePanelItems",
+            @"DYYYScheduleStyle"
+        ]];
+    });
+    return keys;
+}
+
+static NSSet<NSString *> *DYYYBackupKnownNumericTextKeys(void) {
+    // 用户输入为数值语义；历史设置/默认项有 setFloat NSNumber 存储，导入后统一成字符串。
+    static NSSet<NSString *> *keys = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        keys = [NSSet setWithArray:@[
+            @"DYYYAvatarViewTransparency", @"DYYYCommentBlurTransparent", @"DYYYElementScale",
+            @"DYYYFilterLowLikes", @"DYYYFilterTimeLimit", @"DYYYNearbyFilterTimeLimit",
+            @"DYYYGlobalTransparency", @"DYYYIPLabelScale", @"DYYYIPLabelVerticalOffset",
+            @"DYYYNotificationCornerRadius", @"DYYYDescriptionScale", @"DYYYDescriptionVerticalOffset",
+            @"DYYYNicknameScale", @"DYYYNicknameVerticalOffset", @"DYYYSheetBlurTransparent",
+            @"DYYYTabBarHeight", @"DYYYTimelineVerticalPosition", @"DYYYTopBarTransparent",
+            @"DYYYEnableFloatClearButtonSize", @"DYYYAutoHideSpeedButtonTime", @"DYYYSpeedButtonSize"
+        ]];
+    });
+    return keys;
+}
+
+static BOOL DYYYBackupIsFiniteNonBooleanNumber(id value) {
+    return [value isKindOfClass:NSNumber.class] &&
+        CFGetTypeID((__bridge CFTypeRef)value) != CFBooleanGetTypeID() &&
+        isfinite([value doubleValue]);
+}
+
+static id DYYYBackupNormalizeKnownValue(NSString *key, id value) {
+    if ([DYYYBackupKnownNumericTextKeys() containsObject:key] && DYYYBackupIsFiniteNonBooleanNumber(value)) {
+        return [(NSNumber *)value stringValue];
+    }
+    return value;
+}
+
+static NSDictionary *DYYYBackupNormalizeKnownSettings(NSDictionary *settings) {
+    NSMutableDictionary *normalized = [settings mutableCopy];
+    [settings enumerateKeysAndObjectsUsingBlock:^(NSString *key, id value, BOOL *stop) {
+        id safeValue = DYYYBackupNormalizeKnownValue(key, value);
+        if (safeValue != value) normalized[key] = safeValue;
+    }];
+    return [normalized copy];
+}
+
 static BOOL DYYYBackupValidateKnownValue(NSString *key, id value, NSError **error) {
+    if ([DYYYBackupKnownNumericTextKeys() containsObject:key] &&
+        ![value isKindOfClass:NSString.class] && !DYYYBackupIsFiniteNonBooleanNumber(value)) {
+        return DYYYBackupFail(error, @"数值设置必须为字符串或有限数字，未导入任何项目");
+    }
+    if ([DYYYBackupKnownStringKeys() containsObject:key] && ![value isKindOfClass:NSString.class]) {
+        return DYYYBackupFail(error, @"文本设置必须为字符串，未导入任何项目");
+    }
+    if ([DYYYBackupKnownStringKeys() containsObject:key] && ![value isKindOfClass:NSString.class]) {
+        return DYYYBackupFail(error, @"文本设置必须为字符串，未导入任何项目");
+    }
     if ([key isEqualToString:DYYY_DISABLE_FEED_NOW_PLAYING_INFO_KEY]) {
         if ([value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) &&
             ([value doubleValue] == 0.0 || [value doubleValue] == 1.0)) return YES;
@@ -208,7 +276,7 @@ DYYYValidatedSettingsBackup *DYYYValidateSettingsBackupData(NSData *data, NSErro
             }
         } else {
             if (!DYYYBackupValidateKnownValue(key, value, error) || !DYYYBackupValidateValue(value, 0, &nodes, error)) return nil;
-            settings[key] = value;
+            settings[key] = DYYYBackupNormalizeKnownValue(key, value);
         }
     }
     if (![NSPropertyListSerialization propertyList:settings isValidForFormat:NSPropertyListBinaryFormat_v1_0]) { DYYYBackupFail(error, @"配置不能安全保存为 plist"); return nil; }
@@ -257,6 +325,7 @@ BOOL DYYYCommitSettingsBackup(NSDictionary<NSString *, id> *settings, NSDictiona
             for (NSString *key in settings) if (!DYYYBackupValidateKnownValue(key, settings[key], error) || !DYYYBackupValidateValue(settings[key], 0, &nodes, error)) { valid = NO; break; }
             for (NSString *name in icons) if (![names containsObject:name]) { valid = NO; break; }
             if (!valid) break;
+            settings = DYYYBackupNormalizeKnownSettings(settings);
             persisted = [[defaults persistentDomainForName:domain] copy] ?: @{};
             NSSet *legacyRemovals = nil;
             settings = DYYYNormalizeLegacySettingsBackup(settings, persisted, &legacyRemovals, error);

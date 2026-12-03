@@ -9,7 +9,7 @@ typedef NS_ENUM(NSUInteger, DYYYABConfigMode) {
     DYYYABConfigModeRemote,
 };
 
-/// 仅限制接收完成后的提交大小，不是流式接收的内存上限。
+/// 仅用于拒绝超大 Content-Length 声明；delegate 限制累计接收缓冲不超过此值，不代表 NSURLSession 单次交付块或峰值 RSS 的硬上限。
 FOUNDATION_EXPORT const NSUInteger DYYYABConfigMaximumRemoteBytes;
 /// 本地历史整份配置允许到四十兆，不沿用远程提交的八兆限制。
 FOUNDATION_EXPORT const NSUInteger DYYYABConfigMaximumLocalBytes;

@@ -26,7 +26,7 @@ typedef void (*DYYYVoidHeaderBarAppearIMP)(id, SEL, id, id, id, BOOL);
 typedef CGSize (*DYYYSizeForItemIMP)(id, SEL, NSInteger, id, CGSize);
 typedef void (*DYYYVoidConfigCellIMP)(id, SEL, id, NSInteger, id);
 
-static atomic_bool gDYYYHideTemplateCollectionHooksStarted = false;
+static atomic_bool gDYYYHideTemplateCollectionHooksInProgress = false;
 static char kDYYYCommentHeaderTemplateCollapseModelKey;
 
 static DYYYVoidLayoutIMP gOrigAntiAddictedNoticeBarLayout = NULL;
@@ -719,7 +719,11 @@ static BOOL DYYYInstallCommentHeaderBuildSubComponentsHook(NSString *className, 
 
 void DYYYStartHideTemplateCollectionHooks(void) {
     bool expected = false;
-    if (!atomic_compare_exchange_strong(&gDYYYHideTemplateCollectionHooksStarted, &expected, true)) {
+    if (!atomic_compare_exchange_strong_explicit(&gDYYYHideTemplateCollectionHooksInProgress,
+                                                  &expected,
+                                                  true,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
         return;
     }
 
@@ -865,5 +869,6 @@ void DYYYStartHideTemplateCollectionHooks(void) {
         installed += 1;
     }
 
-    NSLog(@"[DYYY][RuntimeHook][HideTemplateCollection] 安装完成，成功 %lu 个目标", (unsigned long)installed);
+    atomic_store_explicit(&gDYYYHideTemplateCollectionHooksInProgress, false, memory_order_release);
+    NSLog(@"[DYYY][RuntimeHook][HideTemplateCollection] 安装尝试完成，成功 %lu 个目标", (unsigned long)installed);
 }

@@ -22,7 +22,7 @@ static DYYYExactCountFormatterIMP gDYYYOriginalStandardCommentShowString;
 static DYYYExactCountFormatterIMP gDYYYOriginalFavoriteShowString;
 static DYYYExactCountFormatterIMP gDYYYOriginalShareShowString;
 static DYYYLikeUpdateDiggCountIMP gDYYYOriginalLikeUpdateDiggCount;
-static atomic_bool gDYYYExactInteractionCountHooksStarted = false;
+static atomic_bool gDYYYExactInteractionCountInstallInProgress = false;
 
 static BOOL DYYYExactInteractionCountsEnabled(void) {
     return DYYYGetBoolCached(DYYY_SHOW_EXACT_INTERACTION_COUNTS_KEY);
@@ -152,7 +152,7 @@ static void DYYYInstallExactInteractionHook(const char *identifier,
 
 void DYYYStartExactInteractionCountHooks(void) {
     bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYExactInteractionCountHooksStarted,
+    if (!atomic_compare_exchange_strong_explicit(&gDYYYExactInteractionCountInstallInProgress,
                                                   &expected,
                                                   true,
                                                   memory_order_acq_rel,
@@ -196,4 +196,5 @@ void DYYYStartExactInteractionCountHooks(void) {
                                     (IMP *)&gDYYYOriginalLikeUpdateDiggCount,
                                     kDYYYVoidNoArgumentEncodings,
                                     sizeof(kDYYYVoidNoArgumentEncodings) / sizeof(kDYYYVoidNoArgumentEncodings[0]));
+    atomic_store_explicit(&gDYYYExactInteractionCountInstallInProgress, false, memory_order_release);
 }

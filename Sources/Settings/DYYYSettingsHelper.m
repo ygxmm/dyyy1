@@ -334,8 +334,8 @@ static NSArray *allSettingsViewControllers(void) {
         NSString *sourceKey = valueRule[@"sourceKey"];
 
         if ([valueType isEqualToString:@"string"] && [condition isEqualToString:@"isNotEmpty"]) {
-            NSString *sourceValue = [[NSUserDefaults standardUserDefaults] objectForKey:sourceKey];
-            enableState = (sourceValue != nil && sourceValue.length > 0);
+            id sourceValue = [[NSUserDefaults standardUserDefaults] objectForKey:sourceKey];
+            enableState = [sourceValue isKindOfClass:NSString.class] && [(NSString *)sourceValue length] > 0;
         }
     }
 

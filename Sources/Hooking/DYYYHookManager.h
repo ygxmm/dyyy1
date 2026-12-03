@@ -11,4 +11,7 @@ FOUNDATION_EXPORT void DYYYHookManagerStartAfterLoginCorePhase(void);
 /// 用户协议通过后安装需要完整业务环境的 Runtime Domain。
 FOUNDATION_EXPORT void DYYYHookManagerStartAfterAgreementPhase(void);
 
+/// 主入口提供的当前进程协议阶段启动入口，供首次接受协议的设置回调立即调用。
+FOUNDATION_EXPORT void DYYYStartAgreementHooksForCurrentProcess(void);
+
 NS_ASSUME_NONNULL_END

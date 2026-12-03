@@ -12,6 +12,10 @@
 
 #import "DYYYABTestHook.h"
 
+@interface DYYYABTestHook (ABModeSelection)
++ (void)selectABTestModePreference:(NSString *)preference;
+@end
+
 #import "DYYYAboutDialogView.h"
 #import "DYYYBottomAlertView.h"
 #import "DYYYCustomInputView.h"
@@ -4628,36 +4632,25 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               item.cellTappedBlock = ^{
                 if (!item.isEnable)
                     return;
-                NSString *currentMode = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYABTestModeString"] ?: @"替换模式：忽略原配置，使用新数据";
-
                 NSArray *modeOptions = @[ @"覆写模式：保留原设置，覆盖同名项", @"替换模式：忽略原配置，使用新数据", DYYY_REMOTE_MODE_STRING ];
+                __block BOOL didCommitModeChange = NO;
 
                 [DYYYOptionsSelectionView showWithPreferenceKey:@"DYYYABTestModeString"
                                                    optionsArray:modeOptions
                                                      headerText:@"选择本地配置的应用方式"
                                                  onPresentingVC:topView()
+                                            selectionWillDismiss:^(NSString *selectedValue) {
+                                                 if (didCommitModeChange) return;
+                                                 didCommitModeChange = YES;
+                                                 [DYYYABTestHook selectABTestModePreference:selectedValue];
+                                                 refreshConfigConflictState();
+                                            }
                                                selectionChanged:^(NSString *selectedValue) {
                                                  BOOL isPatchMode = [DYYYABTestHook isPatchMode];
                                                  if ([DYYYABTestHook isRemoteMode]) {
                                                      item.detail = isPatchMode ? @"远程模式(覆写)" : @"远程模式(替换)";
                                                  } else {
                                                      item.detail = isPatchMode ? @"覆写模式" : @"替换模式";
-                                                 }
-
-                                                 BOOL wasRemote = [[NSUserDefaults standardUserDefaults] boolForKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-
-                                                 if ([selectedValue isEqualToString:DYYY_REMOTE_MODE_STRING]) {
-                                                     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-                                                     refreshConfigConflictState();
-                                                 } else {
-                                                     if (wasRemote) {
-                                                         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-                                                         refreshConfigConflictState();
-                                                     }
-                                                 }
-
-                                                 if (![selectedValue isEqualToString:currentMode]) {
-                                                     [DYYYABTestHook applyFixedABTestData];
                                                  }
                                                  [item refreshCell];
                                                }];

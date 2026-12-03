@@ -415,18 +415,29 @@ static CFAbsoluteTime dyyyLoginBypassLastHandledAt = 0;
         return headers;
     }
 
+    static NSSet<NSString *> *bundleHeaderNames;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+      bundleHeaderNames = [NSSet setWithArray:@[
+          @"x-bundle-id",
+          @"x-app-bundle-id",
+          @"bundle-identifier",
+          @"app-bundle-id",
+      ]];
+    });
+
     NSMutableDictionary *mutableHeaders = [headers mutableCopy];
-    NSArray<NSString *> *headerKeys = @[ @"X-Bundle-ID", @"X-App-Bundle-ID", @"Bundle-Identifier", @"App-Bundle-ID" ];
-    for (NSString *headerKey in headerKeys) {
-        id value = mutableHeaders[headerKey];
-        if ([self isTargetBundleIdentifier:value]) {
-            mutableHeaders[headerKey] = [self replacementBundleIdentifier:value];
+    for (id key in headers) {
+        if (![key isKindOfClass:NSString.class] ||
+            ![bundleHeaderNames containsObject:[(NSString *)key lowercaseString]]) {
+            continue;
         }
 
-        NSString *lowercaseKey = headerKey.lowercaseString;
-        id lowercaseValue = mutableHeaders[lowercaseKey];
-        if ([self isTargetBundleIdentifier:lowercaseValue]) {
-            mutableHeaders[lowercaseKey] = [self replacementBundleIdentifier:lowercaseValue];
+        id value = headers[key];
+        if ([self isTargetBundleIdentifier:value]) {
+            // Keep the caller's original field spelling; HTTP names are compared
+            // case-insensitively, but NSDictionary keys are not.
+            mutableHeaders[key] = [self replacementBundleIdentifier:value];
         }
     }
     return mutableHeaders;
