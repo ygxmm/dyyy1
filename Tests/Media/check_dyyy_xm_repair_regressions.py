@@ -181,6 +181,18 @@ class DYYYXMRepairRegressions(unittest.TestCase):
         self.assertIn("DYYYApplyFeedVideoButtonVisibilitySettings", layout)
         self.assertNotIn("if (!hideBtn && !hideLabel) {\n        return", layout)
 
+    def test_collect_images_keep_native_updates_and_button_visibility(self):
+        for legacy in ("kDYYYFeedVideoCollectButtonHiddenViewKey", "kDYYYFeedVideoCollectButtonHiddenLayerKey",
+                       "DYYYClearFeedVideoCollectImageView"):
+            self.assertIsNone(re.search(rf"\b{legacy}\b", SOURCE), legacy)
+        start = SOURCE.index("%hook UIImageView\n")
+        images = SOURCE[start:SOURCE.index("%end", start)]
+        self.assertIn('DYYYHideCommentDiscover', method_body("UIImageView", "- (void)layoutSubviews"))
+        self.assertNotRegex(images, r"(?m)^- \(void\)set(?:Highlighted)?(?:Image|AnimationImages):")
+        button = method_body("AWEFeedVideoButton", "- (void)layoutSubviews")
+        self.assertIn('DYYYHideCollectButton', button)
+        self.assertIn('DYYYHideCollectLabel', button)
+
     def test_progress_background_snapshots_and_restores_only_plugin_value(self):
         b = method_body("AWEPlayInteractionProgressContainerView", "- (void)layoutSubviews")
         self.assertIn("DYYYApplyProgressBackgroundState(self)", b)
@@ -189,6 +201,20 @@ class DYYYXMRepairRegressions(unittest.TestCase):
         self.assertIn("nativeBackgroundColor", f)
         self.assertIn("lastAppliedBackgroundColor", f)
         self.assertIn("DYYYRestoreProgressBackgroundState", f)
+
+    def test_progress_background_state_uses_weak_view_identity_not_copying_keys(self):
+        apply = function_body("static void DYYYApplyProgressBackgroundState(")
+        restore = function_body("static void DYYYRestoreProgressBackgroundState(")
+        self.assertRegex(apply, r"NSMapTable<UIView\s*\*,\s*NSDictionary\s*\*>")
+        self.assertIn("NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality", apply)
+        self.assertIn("[states setObject:state forKey:view]", apply)
+        self.assertIn("[states removeObjectForKey:view]", apply)
+        self.assertIn("DYYYRestoreProgressBackgroundColor(view,", apply)
+        self.assertIn("DYYYRestoreProgressBackgroundColor(view,", restore)
+        self.assertNotRegex(apply + restore, r"\b(?:states|saved)\[view\]")
+        color = function_body("static void DYYYRestoreProgressBackgroundColor(")
+        self.assertIn('isEqual:state[@"lastAppliedBackgroundColor"]', color)
+        self.assertIn('native == NSNull.null ? nil : native', color)
 
     def test_comment_list_restores_three_independent_native_values(self):
         b = method_body("AWEListKitMagicCollectionView", "- (void)layoutSubviews")
@@ -239,6 +265,15 @@ class DYYYXMRepairRegressions(unittest.TestCase):
         self.assertEqual((a, bb, restored), ("A", "B", "首页"))
         self.assertIn("DYYYApplyBottomTabTitle", SOURCE)
         self.assertIn("DYYYIndexTitle", SOURCE)
+
+    def test_bottom_titles_retry_uses_typed_weak_capture_in_objcpp(self):
+        layout = method_body("AWENormalModeTabBarTextView", "- (void)layoutSubviews")
+        self.assertEqual(layout.count("%orig;"), 1)
+        retry = block_after(layout, "if (![NSThread isMainThread])")
+        self.assertIn("__weak AWENormalModeTabBarTextView *", retry)
+        self.assertIn("dispatch_async(dispatch_get_main_queue()", retry)
+        self.assertIn("[weakSelf setNeedsLayout]", retry)
+        self.assertNotRegex(retry, r"\btypeof\s*\(")
 
     def test_double_column_and_badges_rescan_live_children_and_restore(self):
         b = method_body("AWENormalModeTabBarFeedView", "- (void)layoutSubviews")

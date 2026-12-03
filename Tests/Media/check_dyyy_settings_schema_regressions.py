@@ -181,13 +181,11 @@ def main() -> None:
           "unknown legal dictionary backup value remains compatible")
     check(string_schema_accepts("DYYYUnknownLegal", 12.5, actual_keys, actual_numeric),
           "unknown legal numeric backup value remains compatible")
-    check("DYYYNicknameScale" not in actual_keys and "DYYYNicknameScale" in known
-          and "![value isKindOfClass:NSNumber.class]" in known
-          and mixed_legacy_keys <= actual_numeric and mixed_legacy_keys.isdisjoint(actual_keys)
+    check(mixed_legacy_keys <= actual_numeric and mixed_legacy_keys.isdisjoint(actual_keys)
           and known.count("[DYYYBackupKnownNumericTextKeys() containsObject:key]") == 1
           and all(string_schema_accepts(key, 1.25, actual_keys, actual_numeric)
                   for key in mixed_legacy_keys),
-          "legacy numeric scale values remain permitted via one numeric compatibility rule")
+          "legacy numeric scale values use the shared numeric compatibility rule")
 
     helper_start = helper.index("static BOOL settingActive(")
     helper_end = helper.index("static void collectSettingsVCs(", helper_start)

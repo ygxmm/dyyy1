@@ -2558,8 +2558,7 @@ static inline BOOL DYYYLayerHookNeeded(void) {
     uint32_t gen = gDYYYSettingsGeneration;
     if (__builtin_expect(lastGen == gen, 1)) return lastVal;
     lastVal = DYYYGetBool(@"DYYYHideLOTAnimationView") ||
-              DYYYGetBool(@"DYYYHideFollowPromptView") ||
-              DYYYGetBool(@"DYYYHideCollectButton");
+              DYYYGetBool(@"DYYYHideFollowPromptView");
     lastGen = gen;
     return lastVal;
 }
@@ -2569,17 +2568,6 @@ static BOOL DYYYShouldForceHideAvatarActionLayer(CALayer *layer);
 static BOOL DYYYShouldClearAvatarActionLayer(CALayer *layer);
 static void DYYYPrepareAvatarActionSublayer(CALayer *parentLayer, CALayer *sublayer);
 
-// 收藏按钮在部分视频中会异步重建图片/动画图层，标记后在写入点继续压制。
-static char kDYYYFeedVideoCollectButtonHiddenViewKey;
-static char kDYYYFeedVideoCollectButtonHiddenLayerKey;
-static char kDYYYFeedVideoCollectButtonDeferredApplyKey;
-
-static BOOL DYYYShouldForceHideFeedVideoCollectButtonLayer(CALayer *layer);
-static BOOL DYYYShouldClearFeedVideoCollectButtonLayer(CALayer *layer);
-static void DYYYPrepareFeedVideoCollectButtonSublayer(CALayer *parentLayer, CALayer *sublayer);
-static BOOL DYYYShouldForceHideFeedVideoCollectButtonView(UIView *view);
-static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
-
 %hook CALayer
 
 - (void)setHidden:(BOOL)hidden {
@@ -2587,7 +2575,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(hidden);
         return;
     }
-    BOOL shouldForceHidden = DYYYShouldForceHideAvatarActionLayer(self) || DYYYShouldForceHideFeedVideoCollectButtonLayer(self);
+    BOOL shouldForceHidden = DYYYShouldForceHideAvatarActionLayer(self);
     %orig(shouldForceHidden ? YES : hidden);
 }
 
@@ -2596,7 +2584,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(contents);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? nil : contents);
 }
 
@@ -2605,7 +2593,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(backgroundColor);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? UIColor.clearColor.CGColor : backgroundColor);
 }
 
@@ -2614,7 +2602,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(opaque);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? NO : opaque);
 }
 
@@ -2623,7 +2611,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(borderWidth);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? 0.0 : borderWidth);
 }
 
@@ -2632,7 +2620,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(borderColor);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? UIColor.clearColor.CGColor : borderColor);
 }
 
@@ -2641,7 +2629,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(shadowOpacity);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? 0.0f : shadowOpacity);
 }
 
@@ -2650,38 +2638,33 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         %orig(shadowColor);
         return;
     }
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? UIColor.clearColor.CGColor : shadowColor);
 }
 
 - (void)addSublayer:(CALayer *)layer {
     DYYYPrepareAvatarActionSublayer(self, layer);
-    DYYYPrepareFeedVideoCollectButtonSublayer(self, layer);
     %orig(layer);
 }
 
 - (void)insertSublayer:(CALayer *)layer atIndex:(unsigned int)index {
     DYYYPrepareAvatarActionSublayer(self, layer);
-    DYYYPrepareFeedVideoCollectButtonSublayer(self, layer);
     %orig(layer, index);
 }
 
 - (void)insertSublayer:(CALayer *)layer below:(CALayer *)sibling {
     DYYYPrepareAvatarActionSublayer(self, layer);
-    DYYYPrepareFeedVideoCollectButtonSublayer(self, layer);
     %orig(layer, sibling);
 }
 
 - (void)insertSublayer:(CALayer *)layer above:(CALayer *)sibling {
     DYYYPrepareAvatarActionSublayer(self, layer);
-    DYYYPrepareFeedVideoCollectButtonSublayer(self, layer);
     %orig(layer, sibling);
 }
 
 - (void)setSublayers:(NSArray<CALayer *> *)sublayers {
     for (CALayer *layer in sublayers) {
         DYYYPrepareAvatarActionSublayer(self, layer);
-        DYYYPrepareFeedVideoCollectButtonSublayer(self, layer);
     }
     %orig(sublayers);
 }
@@ -2691,12 +2674,12 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 %hook CAShapeLayer
 
 - (void)setFillColor:(CGColorRef)fillColor {
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? UIColor.clearColor.CGColor : fillColor);
 }
 
 - (void)setStrokeColor:(CGColorRef)strokeColor {
-    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self) || DYYYShouldClearFeedVideoCollectButtonLayer(self);
+    BOOL shouldClearLayer = DYYYShouldClearAvatarActionLayer(self);
     %orig(shouldClearLayer ? UIColor.clearColor.CGColor : strokeColor);
 }
 
@@ -3872,59 +3855,6 @@ static BOOL DYYYIsFeedVideoCollectButton(id button) {
     return DYYYFeedVideoCollectKeywordMatches(imageNameString);
 }
 
-static void DYYYMarkFeedVideoCollectButtonLayerHidden(CALayer *layer) {
-    if (!layer) {
-        return;
-    }
-
-    objc_setAssociatedObject(layer, &kDYYYFeedVideoCollectButtonHiddenLayerKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    layer.hidden = YES;
-    layer.contents = nil;
-    layer.opacity = 0.0f;
-    layer.backgroundColor = UIColor.clearColor.CGColor;
-    layer.borderWidth = 0.0;
-    layer.borderColor = UIColor.clearColor.CGColor;
-    layer.shadowOpacity = 0.0f;
-    layer.shadowColor = UIColor.clearColor.CGColor;
-    if ([layer isKindOfClass:[CAShapeLayer class]]) {
-        CAShapeLayer *shapeLayer = (CAShapeLayer *)layer;
-        shapeLayer.fillColor = UIColor.clearColor.CGColor;
-        shapeLayer.strokeColor = UIColor.clearColor.CGColor;
-    }
-
-    for (CALayer *sublayer in [layer.sublayers copy]) {
-        DYYYMarkFeedVideoCollectButtonLayerHidden(sublayer);
-    }
-}
-
-// CALayer 的各个 setter 属于渲染最热路径，而关联对象查询需要经过 runtime 全局表。
-// 先判定开关（命中缓存后近乎零开销），关闭时直接短路，避免无谓的关联对象查找。
-static BOOL DYYYShouldForceHideFeedVideoCollectButtonLayer(CALayer *layer) {
-    return layer && DYYYFeedVideoCollectButtonHideEnabled() && objc_getAssociatedObject(layer, &kDYYYFeedVideoCollectButtonHiddenLayerKey);
-}
-
-static BOOL DYYYShouldClearFeedVideoCollectButtonLayer(CALayer *layer) {
-    return DYYYShouldForceHideFeedVideoCollectButtonLayer(layer);
-}
-
-static void DYYYPrepareFeedVideoCollectButtonSublayer(CALayer *parentLayer, CALayer *sublayer) {
-    if (!parentLayer || !sublayer) {
-        return;
-    }
-
-    if (DYYYFeedVideoCollectButtonHideEnabled() && objc_getAssociatedObject(parentLayer, &kDYYYFeedVideoCollectButtonHiddenLayerKey)) {
-        DYYYMarkFeedVideoCollectButtonLayerHidden(sublayer);
-    }
-}
-
-static BOOL DYYYShouldForceHideFeedVideoCollectButtonView(UIView *view) {
-    return view && DYYYFeedVideoCollectButtonHideEnabled() && objc_getAssociatedObject(view, &kDYYYFeedVideoCollectButtonHiddenViewKey);
-}
-
-static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view) {
-    DYYYSetManagedHiddenState(view, YES);
-}
-
 static void DYYYSetFeedVideoButtonLabelsHidden(UIView *view, BOOL hidden) {
     if (!view) return;
     if ([view isKindOfClass:UILabel.class]) DYYYSetManagedHiddenState(view, hidden);
@@ -3941,11 +3871,6 @@ static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button) 
     if (!DYYYIsFeedVideoCollectButton(button)) return;
     DYYYApplyFeedVideoButtonVisibilitySettings(button, DYYYFeedVideoCollectButtonHideEnabled(),
                                                DYYYGetBoolCached(@"DYYYHideCollectLabel"));
-}
-
-// layoutSubviews and setImage: are the native update points; no detached deferred retry is needed.
-static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton *button) {
-    DYYYApplyFeedVideoCollectButtonSettings(button);
 }
 
 %hook AWEFeedVideoButton
@@ -4023,7 +3948,7 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 
     %orig(imageToApply);
     if (isCollectButton) {
-        DYYYApplyFeedVideoCollectButtonSettingsWithRetry(self);
+        DYYYApplyFeedVideoCollectButtonSettings(self);
     }
 }
 
@@ -4053,45 +3978,45 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 %end
 
 static char kDYYYProgressBackgroundStateKey;
+static void DYYYRestoreProgressBackgroundColor(UIView *view, NSDictionary *state) {
+    if (![view.backgroundColor isEqual:state[@"lastAppliedBackgroundColor"]]) return;
+    id native = state[@"nativeBackgroundColor"];
+    view.backgroundColor = native == NSNull.null ? nil : native;
+}
+
 static void DYYYRestoreProgressBackgroundState(UIView *container) {
-    NSDictionary *saved = objc_getAssociatedObject(container, &kDYYYProgressBackgroundStateKey);
-    if (![saved isKindOfClass:[NSDictionary class]]) return;
-    for (UIView *view in saved.allKeys) {
-        UIColor *last = saved[view][@"lastAppliedBackgroundColor"];
-        if ([view.backgroundColor isEqual:last]) {
-            id native = saved[view][@"nativeBackgroundColor"];
-            view.backgroundColor = native == NSNull.null ? nil : native;
-        }
+    NSMapTable<UIView *, NSDictionary *> *saved = objc_getAssociatedObject(container, &kDYYYProgressBackgroundStateKey);
+    if (!saved) return;
+    for (UIView *view in saved.keyEnumerator.allObjects) {
+        DYYYRestoreProgressBackgroundColor(view, [saved objectForKey:view]);
     }
     objc_setAssociatedObject(container, &kDYYYProgressBackgroundStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void DYYYApplyProgressBackgroundState(UIView *container) {
     BOOL enabled = DYYYGetBoolCached(@"DYYYEnableFullScreen");
-    NSMutableDictionary *states = objc_getAssociatedObject(container, &kDYYYProgressBackgroundStateKey);
     if (!enabled) { DYYYRestoreProgressBackgroundState(container); return; }
+    NSMapTable<UIView *, NSDictionary *> *states = objc_getAssociatedObject(container, &kDYYYProgressBackgroundStateKey);
     if (!states) {
-        states = [NSMutableDictionary dictionary];
+        states = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                     valueOptions:NSPointerFunctionsStrongMemory];
         objc_setAssociatedObject(container, &kDYYYProgressBackgroundStateKey, states, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    NSHashTable *live = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
+    NSHashTable<UIView *> *live = [NSHashTable hashTableWithOptions:NSPointerFunctionsObjectPointerPersonality];
     for (UIView *view in container.subviews) {
         if (view.class != UIView.class) continue;
         [live addObject:view];
-        NSDictionary *state = states[view];
-        if (!state) state = @{ @"nativeBackgroundColor" : view.backgroundColor ?: NSNull.null,
-                               @"lastAppliedBackgroundColor" : UIColor.clearColor };
-        else if (![view.backgroundColor isEqual:state[@"lastAppliedBackgroundColor"]])
+        NSDictionary *state = [states objectForKey:view];
+        if (!state || ![view.backgroundColor isEqual:state[@"lastAppliedBackgroundColor"]]) {
             state = @{ @"nativeBackgroundColor" : view.backgroundColor ?: NSNull.null,
                        @"lastAppliedBackgroundColor" : UIColor.clearColor };
-        states[view] = state;
+            [states setObject:state forKey:view];
+        }
         view.backgroundColor = UIColor.clearColor;
     }
-    for (UIView *view in [states.allKeys copy]) {
+    for (UIView *view in states.keyEnumerator.allObjects) {
         if ([live containsObject:view]) continue;
-        NSDictionary *state = states[view];
-        if ([view.backgroundColor isEqual:state[@"lastAppliedBackgroundColor"]])
-            view.backgroundColor = state[@"nativeBackgroundColor"] == NSNull.null ? nil : state[@"nativeBackgroundColor"];
+        DYYYRestoreProgressBackgroundColor(view, [states objectForKey:view]);
         [states removeObjectForKey:view];
     }
     if (states.count == 0) objc_setAssociatedObject(container, &kDYYYProgressBackgroundStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -7538,7 +7463,7 @@ static BOOL DYYYAvatarFollowOptionsEnabled(void) {
     return DYYYGetBoolCached(@"DYYYHideLOTAnimationView") || DYYYGetBoolCached(@"DYYYHideFollowPromptView");
 }
 
-// 与收藏按钮同理：开关关闭时不再进入 runtime 关联对象表查询。
+// 头像选项关闭时无需查询图层关联状态。
 static BOOL DYYYShouldForceHideAvatarActionLayer(CALayer *layer) {
     return layer && DYYYAvatarFollowOptionsEnabled() && objc_getAssociatedObject(layer, &kDYYYAvatarActionHiddenLayerKey);
 }
@@ -13617,7 +13542,7 @@ static NSDictionary<NSString *, NSString *> *DYYYBottomTabTitleMapping(NSString 
 - (void)layoutSubviews {
     %orig;
     if (![NSThread isMainThread]) {
-        __weak typeof(self) weakSelf = self;
+        __weak AWENormalModeTabBarTextView *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf setNeedsLayout]; });
         return;
     }
@@ -14144,7 +14069,7 @@ static BOOL DYYYViewHideGate(void) {
         return;
     }
 
-    BOOL shouldForceHidden = DYYYShouldForceAvatarActionViewHidden(self) || DYYYShouldForceHideFeedVideoCollectButtonView(self);
+    BOOL shouldForceHidden = DYYYShouldForceAvatarActionViewHidden(self);
 
     if (!hidden && !shouldForceHidden && DYYYIsCommentBlurOwnedInteractionBlackBar(self)) {
         %orig(YES);
@@ -14159,10 +14084,6 @@ static BOOL DYYYViewHideGate(void) {
 
     if (!subview) {
         return;
-    }
-
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        DYYYMarkFeedVideoCollectButtonViewHidden(subview);
     }
 
     BOOL hasSuppressedChrome = objc_getAssociatedObject(self, &kDYYYAvatarActionChromeViewKey) != nil;
@@ -14220,11 +14141,6 @@ static BOOL DYYYViewHideGate(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
           [self setBackgroundColor:backgroundColor];
         });
-        return;
-    }
-
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        %orig([UIColor clearColor]);
         return;
     }
 
@@ -16010,49 +15926,9 @@ static char kDYYYV29DoneKey; // v439
 %end
 
 %hook UIImageView
-- (void)setImage:(UIImage *)image {
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        %orig(nil);
-        return;
-    }
-
-    %orig;
-}
-
-- (void)setHighlightedImage:(UIImage *)highlightedImage {
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        %orig(nil);
-        return;
-    }
-
-    %orig;
-}
-
-- (void)setAnimationImages:(NSArray<UIImage *> *)animationImages {
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        %orig(nil);
-        return;
-    }
-
-    %orig;
-}
-
-- (void)setHighlightedAnimationImages:(NSArray<UIImage *> *)highlightedAnimationImages {
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        %orig(nil);
-        return;
-    }
-
-    %orig;
-}
 
 - (void)layoutSubviews {
     %orig;
-    if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
-        DYYYClearFeedVideoCollectImageView(self);
-        self.hidden = YES;
-        return;
-    }
 
     if (DYYYGetBoolCached(@"DYYYHideCommentDiscover")) {
         if (!self.accessibilityLabel) {
