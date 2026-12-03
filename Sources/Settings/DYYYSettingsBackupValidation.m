@@ -232,8 +232,6 @@ static BOOL DYYYBackupValidateKnownValue(NSString *key, id value, NSError **erro
         return DYYYBackupFail(error, @"连播或迁移开关类型无效，未导入任何项目");
     }
     if ([key isEqualToString:@"DYYYHDRMode"] && ![value isKindOfClass:NSString.class]) return DYYYBackupFail(error, @"HDR 模式必须为字符串");
-    if ([@[@"DYYYNicknameScale", @"DYYYDescriptionScale", @"DYYYIPLabelScale", @"DYYYNicknameVerticalOffset", @"DYYYDescriptionVerticalOffset"] containsObject:key] &&
-        ![value isKindOfClass:NSString.class] && ![value isKindOfClass:NSNumber.class]) return DYYYBackupFail(error, @"尺寸或偏移配置类型无效");
     return YES;
 }
 

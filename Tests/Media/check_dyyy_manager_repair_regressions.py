@@ -85,8 +85,10 @@ class DYYYManagerRepairRegressionTests(unittest.TestCase):
         self.assertIn("status == PHAuthorizationStatusAuthorized", PHOTO_ACCESS_HELPERS)
         rejection = SAVE_MEDIA.index("if (!DYYYDownloadStateIsActive(state) || !canAddAssets)")
         accepted = PHOTO_ACCESS_HELPERS.index("status == PHAuthorizationStatusLimited")
+        access_gate = SAVE_MEDIA.index("DYYYPhotoLibraryCanAddAssets(accessLevel, status)")
         rejected_cleanup = SAVE_MEDIA.index("removeItemAtURL:mediaURL", rejection)
         self.assertLess(accepted, rejection)
+        self.assertLess(access_gate, rejection)
         self.assertLess(rejection, rejected_cleanup)
         self.assertIn("TARGET = iphone:clang:latest:14.0", (ROOT / "Makefile").read_text(encoding="utf-8"))
 
@@ -106,6 +108,7 @@ class DYYYManagerRepairRegressionTests(unittest.TestCase):
         self.assertNotIn("requestAuthorization:^(PHAuthorizationStatus status)", SAVE_LIVE_BATCH)
         self.assertIn("DYYYResolvePhotoLibraryAccessLevel(&accessLevel)", SOURCE)
         self.assertNotRegex(SOURCE, r"PHPhotoLibrary requestAuthorization:\\^\\(PHAuthorizationStatus status\\)")
+        self.assertNotIn("[PHPhotoLibrary requestAuthorization:", SOURCE)
         self.assertIn("DYYYPhotoLibraryCanAddAssets(accessLevel, status)", SOURCE)
         self.assertIn("removeItemAtPath:livePhotoPath", SAVE_LIVE_BATCH)
 
