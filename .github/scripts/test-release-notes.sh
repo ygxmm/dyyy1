@@ -46,7 +46,8 @@ find_commit_touching() {
 }
 
 # Sources/<Domain> 是 DYYY 的真实构建输入；发布脚本自身不应触发业务 Release。
-hide_ai_commit=$(find_commit_touching 'AWEGeneralSearchAIBallButton' DYYY.xm Sources)
+# 此处验证历史 #19 功能，不能把后来触碰同类名的维护提交误当成原始样本。
+hide_ai_commit=$(git log -n 1 HEAD --format='%H' --fixed-strings --grep='feat: 隐藏综合搜索 AI 浮钮入口')
 image_speed_commit=$(find_commit_touching 'DYYYApplySpeedToVisibleAFDSlidesViews' DYYY.xm)
 release_automation_commit=$(git log -n 1 HEAD --format='%H' --grep='发布日志生成')
 

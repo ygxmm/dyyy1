@@ -247,6 +247,16 @@ class MusicButtonLifecycleRegressionTests(unittest.TestCase):
 
 
 class BackupSettingsDependencyRegressionTests(unittest.TestCase):
+    def test_dependency_accumulator_allows_writes_from_both_blocks(self) -> None:
+        settings = read_source("Sources/Settings/DYYYSettingViewController.m")
+        decision = block_after(settings, "- (BOOL)isSettingEnabledForKey:(NSString *)key {")
+        # 两个枚举 block 都会更新同一结果；缺少 __block 会导致原生编译失败。
+        self.assertRegex(decision, r"__block\s+BOOL\s+enabled\s*=")
+        for marker in ("[valueDependencies enumerateKeysAndObjectsUsingBlock:",
+                       "[mutualExclusions enumerateKeysAndObjectsUsingBlock:"):
+            self.assertIn("enabled =", block_after(decision, marker))
+        self.assertIn("return enabled;", decision)
+
     @staticmethod
     def _legacy_backup_page_enabled(key: str) -> bool:
         # The old fallback returned YES for every non-speed-button key.

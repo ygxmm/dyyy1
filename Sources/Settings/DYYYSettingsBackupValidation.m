@@ -209,9 +209,6 @@ static BOOL DYYYBackupValidateKnownValue(NSString *key, id value, NSError **erro
     if ([DYYYBackupKnownStringKeys() containsObject:key] && ![value isKindOfClass:NSString.class]) {
         return DYYYBackupFail(error, @"文本设置必须为字符串，未导入任何项目");
     }
-    if ([DYYYBackupKnownStringKeys() containsObject:key] && ![value isKindOfClass:NSString.class]) {
-        return DYYYBackupFail(error, @"文本设置必须为字符串，未导入任何项目");
-    }
     if ([key isEqualToString:DYYY_DISABLE_FEED_NOW_PLAYING_INFO_KEY]) {
         if ([value isKindOfClass:NSNumber.class] && isfinite([value doubleValue]) &&
             ([value doubleValue] == 0.0 || [value doubleValue] == 1.0)) return YES;

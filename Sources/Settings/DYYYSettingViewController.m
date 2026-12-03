@@ -123,7 +123,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
       }
     }];
 
-    BOOL enabled = directSource ? [self isSettingActiveForKey:directSource] : YES;
+    __block BOOL enabled = directSource ? [self isSettingActiveForKey:directSource] : YES;
     NSDictionary *conditional = config[@"conditionalDependencies"][key];
     if ([conditional isKindOfClass:NSDictionary.class]) {
         NSArray<NSString *> *sources = conditional[@"settings"];

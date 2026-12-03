@@ -140,6 +140,8 @@ def main() -> None:
         current, "static BOOL DYYYBackupValidateKnownValue(",
         "DYYYValidatedSettingsBackup *DYYYValidateSettingsBackupData(",
     )
+    check(known.count("[DYYYBackupKnownStringKeys() containsObject:key]") == 1,
+          "strict text value validation has exactly one decision branch")
     check(
         "[DYYYBackupKnownStringKeys() containsObject:key]" in known
         and "![value isKindOfClass:NSString.class]" in known,
