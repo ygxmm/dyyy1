@@ -37,7 +37,7 @@ require_pattern "$workflow" 'actions/upload-artifact@[0-9a-f]{40}' 'artifact act
 require_pattern "$workflow" 'if-no-files-found:[[:space:]]*error' 'missing DEB artifact must fail upload'
 require_pattern "$workflow" 'THEOS_COMMIT:[[:space:]]*"?[0-9a-f]{40}' 'Theos must use a pinned upstream commit'
 require_pattern "$workflow" 'THEOS_SDKS_COMMIT:[[:space:]]*"?[0-9a-f]{40}' 'Theos SDKs must use a pinned upstream commit'
-require_pattern "$workflow" 'EXPECTED_LDID_VERSION:[[:space:]]*"?2\.1\.5' 'ldid version lock must be explicit'
+require_pattern "$workflow" 'EXPECTED_LDID_VERSION:[[:space:]]*"?2\.1\.5_2"?$' 'ldid package version and Homebrew revision must be explicit'
 require_pattern "$workflow" 'EXPECTED_DPKG_VERSION:[[:space:]]*"?1\.23\.12' 'dpkg version lock must be explicit'
 require_pattern "$workflow" 'EXPECTED_MAKE_VERSION:[[:space:]]*"?4\.4\.1' 'GNU make version lock must be explicit'
 require_pattern "$workflow" 'EXPECTED_RIPGREP_VERSION:[[:space:]]*"?16\.0\.0' 'ripgrep version lock must be explicit'

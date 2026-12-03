@@ -17,7 +17,7 @@ jobs:
       EXPECTED_MACOS_SDK_VERSION: "15.5"
       EXPECTED_IPHONEOS_SDK_VERSION: "18.5"
       # Versions resolved from Homebrew formula API on 2026-12-03; fail closed on drift.
-      EXPECTED_LDID_VERSION: "2.1.5"
+      EXPECTED_LDID_VERSION: "2.1.5_2"
       EXPECTED_DPKG_VERSION: "1.23.12"
       EXPECTED_MAKE_VERSION: "4.4.1"
       EXPECTED_RIPGREP_VERSION: "16.0.0"
