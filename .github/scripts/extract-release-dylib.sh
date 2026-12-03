@@ -78,7 +78,7 @@ if ! command -v lipo >/dev/null 2>&1; then
 fi
 
 for required_arch in arm64 arm64e; do
-    if ! lipo -verify_arch "$required_arch" "${dylib_paths[0]}"; then
+    if ! lipo "${dylib_paths[0]}" -verify_arch "$required_arch"; then
         echo "Extracted dylib does not contain required architecture: ${required_arch}" >&2
         exit 1
     fi

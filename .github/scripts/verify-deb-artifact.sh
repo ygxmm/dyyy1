@@ -59,7 +59,7 @@ if (( ${#dylib_paths[@]} != 1 )); then
 fi
 
 for arch in arm64 arm64e; do
-  if ! lipo -verify_arch "$arch" "${dylib_paths[0]}"; then
+  if ! lipo "${dylib_paths[0]}" -verify_arch "$arch"; then
     printf 'Packaged dylib is missing required architecture: %s\n' "$arch" >&2
     exit 1
   fi

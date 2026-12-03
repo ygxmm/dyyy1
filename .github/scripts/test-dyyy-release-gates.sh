@@ -44,7 +44,7 @@ require_pattern "$workflow" 'EXPECTED_RIPGREP_VERSION:[[:space:]]*"?16\.0\.0' 'r
 require_pattern "$workflow" 'macos-15' 'runner image must avoid floating macos-latest'
 
 require_pattern .github/scripts/extract-release-dylib.sh 'command -v lipo' 'release extraction must fail when lipo is unavailable'
-require_pattern .github/scripts/extract-release-dylib.sh 'lipo -verify_arch' 'release extraction must verify architecture slices'
+require_pattern .github/scripts/extract-release-dylib.sh 'lipo "\$\{dylib_paths\[0\]\}" -verify_arch "\$required_arch"' 'release architecture verification must pass the input file before architecture flags'
 require_pattern .github/scripts/extract-release-dylib.sh 'arm64e' 'release extraction must require arm64e'
 require_pattern .github/scripts/extract-release-dylib.sh 'arm64' 'release extraction must require arm64'
 reject_pattern .github/scripts/extract-release-dylib.sh 'if command -v lipo' 'architecture validation must not be silently skipped'
@@ -64,7 +64,7 @@ require_pattern .github/scripts/verify-deb-artifact.sh 'firmware' 'DEB validator
 require_pattern .github/scripts/verify-deb-artifact.sh '14\.0' 'DEB validator must enforce iOS 14 minimum'
 require_pattern .github/scripts/verify-deb-artifact.sh 'command -v lipo' 'DEB validator must fail if lipo is missing'
 require_pattern .github/scripts/verify-deb-artifact.sh 'rg --files' 'DEB validator must locate the packaged dylib'
-require_pattern .github/scripts/verify-deb-artifact.sh 'lipo -verify_arch' 'DEB validator must verify binary slices'
+require_pattern .github/scripts/verify-deb-artifact.sh 'lipo "\$\{dylib_paths\[0\]\}" -verify_arch "\$arch"' 'DEB architecture verification must pass the input file before architecture flags'
 require_pattern control 'firmware \(>= 14\.0\)' 'package minimum firmware must match deployment target'
 require_pattern Makefile '^TARGET = iphone:clang:latest:14\.0$' 'test contract expects iOS 14 deployment target'
 
