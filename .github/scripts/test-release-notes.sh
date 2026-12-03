@@ -38,23 +38,19 @@ assert_contains() {
     fi
 }
 
-find_commit_touching() {
-    local pattern=$1
-    shift
+# 历史回归使用不可变提交，避免当前 HEAD 的重构或回滚再次命中相同源码符号。
+# Sources/<Domain> 是真实构建输入；发布脚本本身不应触发业务 Release。
+hide_ai_commit=2419be887bcf9bac7c8ad21fc8f88340a74f108c
+image_speed_commit=7b0befb74ae32e975cc9738171822ceb3fcf1782
+release_automation_commit=f12c1573129d53559c3458e3fa122c8f49700bbe
+generic_commit=ff80c90b83c3146abdcf5738ac2f71999b014670
 
-    git log -n 1 HEAD -G "$pattern" --format='%H' -- "$@"
-}
-
-# Sources/<Domain> 是 DYYY 的真实构建输入；发布脚本自身不应触发业务 Release。
-# 此处验证历史 #19 功能，不能把后来触碰同类名的维护提交误当成原始样本。
-hide_ai_commit=$(git log -n 1 HEAD --format='%H' --fixed-strings --grep='feat: 隐藏综合搜索 AI 浮钮入口')
-image_speed_commit=$(find_commit_touching 'DYYYApplySpeedToVisibleAFDSlidesViews' DYYY.xm)
-release_automation_commit=$(git log -n 1 HEAD --format='%H' --grep='发布日志生成')
-
-if [[ -z "$hide_ai_commit" || -z "$image_speed_commit" || -z "$release_automation_commit" ]]; then
-    printf 'unable to locate release-note regression fixtures in Git history\n' >&2
-    exit 1
-fi
+for fixture in "$hide_ai_commit" "$image_speed_commit" "$release_automation_commit" "$generic_commit"; do
+    if ! git cat-file -e "${fixture}^{commit}" 2>/dev/null; then
+        printf 'missing pinned release-note fixture: %s; checkout full history\n' "$fixture" >&2
+        exit 1
+    fi
+done
 
 assert_build_relevant "$hide_ai_commit"
 assert_build_relevant "$image_speed_commit"
@@ -82,11 +78,6 @@ fi
 
 # 没有显式正文且没有专用差异证据时，用户可见的 feat/fix/perf 仍需得到
 # 一句可读说明，同时在 CI 中提示维护者补充更精确的 Release-Note。
-generic_commit=$(git log -n 1 HEAD --format='%H' --fixed-strings --grep='feat: 新增主页关注确认弹窗与提示优化')
-if [[ -z "$generic_commit" ]]; then
-    printf 'unable to locate generic release-note fallback fixture in current HEAD history\n' >&2
-    exit 1
-fi
 generic_parent=$(git rev-parse "${generic_commit}^")
 RELEASE_PREVIOUS_TAG="$generic_parent" \
 RELEASE_HEAD_SHA="$generic_commit" \
