@@ -3,7 +3,6 @@
 #import "AwemeHeaders.h"
 
 #import <UIKit/UIKit.h>
-#import <mach-o/dyld.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 
@@ -19,26 +18,7 @@ typedef struct {
     BOOL required;
 } DYYYHideMusicLayoutHookSpec;
 
-typedef NS_OPTIONS(NSUInteger, DYYYMusicVisibilityReason) {
-    DYYYMusicVisibilityReasonMusic = 1 << 0,
-    DYYYMusicVisibilityReasonCancelMute = 1 << 1,
-};
-
-@interface DYYYMusicVisibilityState : NSObject
-@property(nonatomic, assign) BOOL originalHidden;
-@property(nonatomic, assign) BOOL pluginAppliedHidden;
-@property(nonatomic, assign) NSUInteger reasons;
-@end
-
-@implementation DYYYMusicVisibilityState
-@end
-
-static NSMapTable<UIView *, DYYYMusicVisibilityState *> *gDYYYMusicVisibilityStates;
-static NSUInteger gDYYYMusicVisibilityMutationDepth = 0;
-static atomic_bool gDYYYMusicButtonAttemptScheduled = false;
-static atomic_bool gDYYYMusicButtonMissingTargetClasses = false;
-static atomic_bool gDYYYMusicButtonInstallInProgress = false;
-static atomic_bool gDYYYMusicButtonRetryObserversRegistered = false;
+static atomic_bool gDYYYHideMusicButtonHooksStarted = false;
 
 static DYYYVoidLayoutIMP gOrigMusicCoverButtonLayout = NULL;
 static DYYYVoidLayoutIMP gOrigListenFeedViewLayout = NULL;
@@ -57,88 +37,12 @@ static BOOL DYYYShouldHideCancelMuteChrome(void) {
     return DYYYHideMusicButtonEnabled() || DYYYGetBool(kDYYYHideCancelMuteKey);
 }
 
-static BOOL DYYYMusicVisibilityStateShouldHide(DYYYMusicVisibilityState *state) {
-    return ((state.reasons & DYYYMusicVisibilityReasonMusic) != 0 && DYYYHideMusicButtonEnabled()) ||
-           ((state.reasons & DYYYMusicVisibilityReasonCancelMute) != 0 && DYYYShouldHideCancelMuteChrome());
-}
-
-static void DYYYApplyMusicVisibilityState(UIView *view, DYYYMusicVisibilityState *state) {
-    if (DYYYMusicVisibilityStateShouldHide(state)) {
-        gDYYYMusicVisibilityMutationDepth++;
-        view.hidden = YES;
-        gDYYYMusicVisibilityMutationDepth--;
-        state.pluginAppliedHidden = YES;
-    } else if (state.pluginAppliedHidden) {
-        gDYYYMusicVisibilityMutationDepth++;
-        view.hidden = state.originalHidden;
-        gDYYYMusicVisibilityMutationDepth--;
-        state.pluginAppliedHidden = NO;
-    } else {
-        // Keep the host's current state as the restoration value while our change is inactive.
-        state.originalHidden = view.hidden;
-    }
-}
-
-static void DYYYSetMusicVisibilityReason(UIView *view, DYYYMusicVisibilityReason reason) {
+static void DYYYRemoveMusicChromeView(UIView *view) {
     if (![view isKindOfClass:[UIView class]]) {
         return;
     }
-    if (!NSThread.isMainThread) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          DYYYSetMusicVisibilityReason(view, reason);
-        });
-        return;
-    }
-
-    if (!gDYYYMusicVisibilityStates) {
-        gDYYYMusicVisibilityStates = [NSMapTable weakToStrongObjectsMapTable];
-    }
-    DYYYMusicVisibilityState *state = [gDYYYMusicVisibilityStates objectForKey:view];
-    if (!state) {
-        state = [DYYYMusicVisibilityState new];
-        state.originalHidden = view.hidden;
-        [gDYYYMusicVisibilityStates setObject:state forKey:view];
-    }
-    state.reasons |= reason;
-    DYYYApplyMusicVisibilityState(view, state);
-}
-
-static void DYYYRefreshMusicButtonVisibilityOnMainThread(void) {
-    if (!gDYYYMusicVisibilityStates) {
-        return;
-    }
-    NSArray<UIView *> *views = [[gDYYYMusicVisibilityStates keyEnumerator] allObjects];
-    for (UIView *view in views) {
-        DYYYMusicVisibilityState *state = [gDYYYMusicVisibilityStates objectForKey:view];
-        if (state) {
-            DYYYApplyMusicVisibilityState(view, state);
-        }
-    }
-}
-
-void DYYYRefreshMusicButtonVisibilityForCurrentViews(void) {
-    if (NSThread.isMainThread) {
-        DYYYRefreshMusicButtonVisibilityOnMainThread();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          DYYYRefreshMusicButtonVisibilityOnMainThread();
-        });
-    }
-}
-
-// Called by the shared UIView.setHidden hook to preserve host visibility intent
-// while this module temporarily masks the same registered instance.
-BOOL DYYYMusicButtonApplyHostHiddenIntent(UIView *view, BOOL hidden) {
-    if (!view || !NSThread.isMainThread || gDYYYMusicVisibilityMutationDepth > 0 ||
-        !gDYYYMusicVisibilityStates) {
-        return NO;
-    }
-    DYYYMusicVisibilityState *state = [gDYYYMusicVisibilityStates objectForKey:view];
-    if (!state || !state.pluginAppliedHidden) {
-        return NO;
-    }
-    state.originalHidden = hidden;
-    return DYYYMusicVisibilityStateShouldHide(state);
+    view.hidden = YES;
+    [view removeFromSuperview];
 }
 
 static BOOL DYYYClassNameMatchesMusicContainer(NSString *className) {
@@ -178,13 +82,13 @@ static BOOL DYYYMusicCoverAccessibilityShouldHide(NSString *accessibilityLabel) 
 }
 
 static void DYYYHideMusicCoverButtonIfNeeded(UIView *button) {
-    if (![button isKindOfClass:[UIView class]]) {
+    if (!DYYYHideMusicButtonEnabled() || ![button isKindOfClass:[UIView class]]) {
         return;
     }
 
     UIView *container = DYYYNearestMusicContainerView(button);
     if (container) {
-        DYYYSetMusicVisibilityReason(container, DYYYMusicVisibilityReasonMusic);
+        DYYYRemoveMusicChromeView(container);
         return;
     }
 
@@ -197,15 +101,25 @@ static void DYYYHideMusicCoverButtonIfNeeded(UIView *button) {
     }
 
     UIView *parent = button.superview;
-    DYYYSetMusicVisibilityReason(parent ?: button, DYYYMusicVisibilityReasonMusic);
+    if (parent) {
+        DYYYRemoveMusicChromeView(parent);
+    } else {
+        DYYYRemoveMusicChromeView(button);
+    }
 }
 
 static void DYYYHideMusicContainerIfNeeded(UIView *view) {
-    DYYYSetMusicVisibilityReason(view, DYYYMusicVisibilityReasonMusic);
+    if (!DYYYHideMusicButtonEnabled()) {
+        return;
+    }
+    DYYYRemoveMusicChromeView(view);
 }
 
 static void DYYYHideCancelMuteViewIfNeeded(UIView *view) {
-    DYYYSetMusicVisibilityReason(view, DYYYMusicVisibilityReasonCancelMute);
+    if (!DYYYShouldHideCancelMuteChrome()) {
+        return;
+    }
+    DYYYRemoveMusicChromeView(view);
 }
 
 #pragma mark - Replacements
@@ -326,68 +240,9 @@ static BOOL DYYYInstallLayoutSubviewsHook(Class cls, DYYYVoidLayoutIMP replaceme
     return YES;
 }
 
-static void DYYYAttemptInstallHideMusicButtonHooks(void);
-
-static void DYYYPerformQueuedMusicHookAttempt(__unused void *context) {
-    DYYYAttemptInstallHideMusicButtonHooks();
-    atomic_store_explicit(&gDYYYMusicButtonAttemptScheduled, false, memory_order_release);
-}
-
-static void DYYYQueueMusicHookAttempt(void) {
+void DYYYStartHideMusicButtonHooks(void) {
     bool expected = false;
-    if (atomic_compare_exchange_strong_explicit(&gDYYYMusicButtonAttemptScheduled,
-                                               &expected,
-                                               true,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
-        dispatch_async_f(dispatch_get_main_queue(), NULL, DYYYPerformQueuedMusicHookAttempt);
-    }
-}
-
-static void DYYYMusicButtonImageAdded(__unused const struct mach_header *header,
-                                      __unused intptr_t slide) {
-    if (atomic_load_explicit(&gDYYYMusicButtonMissingTargetClasses, memory_order_acquire) ||
-        atomic_load_explicit(&gDYYYMusicButtonInstallInProgress, memory_order_acquire)) {
-        DYYYQueueMusicHookAttempt();
-    }
-}
-
-static void DYYYRegisterMusicHookRetryObservers(void) {
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYMusicButtonRetryObserversRegistered,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
-        return;
-    }
-
-    [NSNotificationCenter.defaultCenter
-        addObserverForName:UIApplicationDidBecomeActiveNotification
-                    object:nil
-                     queue:NSOperationQueue.mainQueue
-                usingBlock:^(__unused NSNotification *notification) {
-                  if (atomic_load_explicit(&gDYYYMusicButtonMissingTargetClasses, memory_order_acquire) ||
-                      atomic_load_explicit(&gDYYYMusicButtonInstallInProgress, memory_order_acquire)) {
-                      DYYYQueueMusicHookAttempt();
-                  }
-                }];
-    // dyld callbacks only enqueue a main-thread retry; they never inspect ObjC classes.
-    _dyld_register_func_for_add_image(DYYYMusicButtonImageAdded);
-}
-
-static void DYYYAttemptInstallHideMusicButtonHooks(void) {
-    if (!NSThread.isMainThread) {
-        DYYYQueueMusicHookAttempt();
-        return;
-    }
-
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYMusicButtonInstallInProgress,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
+    if (!atomic_compare_exchange_strong(&gDYYYHideMusicButtonHooksStarted, &expected, true)) {
         return;
     }
 
@@ -401,12 +256,10 @@ static void DYYYAttemptInstallHideMusicButtonHooks(void) {
         {"AWELiveCancelMuteAwemeView", &gOrigLiveCancelMuteAwemeViewLayout, DYYYLiveCancelMuteAwemeViewLayoutSubviews, NO},
     };
 
-    atomic_store_explicit(&gDYYYMusicButtonMissingTargetClasses, false, memory_order_release);
     NSUInteger installed = 0;
     for (size_t i = 0; i < sizeof(specs) / sizeof(specs[0]); i++) {
         Class cls = objc_getClass(specs[i].className);
         if (!cls) {
-            atomic_store_explicit(&gDYYYMusicButtonMissingTargetClasses, true, memory_order_release);
             if (specs[i].required) {
                 NSLog(@"[DYYY][RuntimeHook][HideMusicButton] 类未加载：%s", specs[i].className);
             }
@@ -417,20 +270,5 @@ static void DYYYAttemptInstallHideMusicButtonHooks(void) {
         }
     }
 
-    BOOL retryNeeded = atomic_load_explicit(&gDYYYMusicButtonMissingTargetClasses, memory_order_acquire);
-    atomic_store_explicit(&gDYYYMusicButtonInstallInProgress, false, memory_order_release);
-    NSLog(@"[DYYY][RuntimeHook][HideMusicButton] 安装尝试完成，成功 %lu 个目标，待类加载重试=%@",
-          (unsigned long)installed,
-          retryNeeded ? @"YES" : @"NO");
-    if (retryNeeded) {
-        DYYYRegisterMusicHookRetryObservers();
-    }
-}
-
-void DYYYStartHideMusicButtonHooks(void) {
-    if (NSThread.isMainThread) {
-        DYYYAttemptInstallHideMusicButtonHooks();
-    } else {
-        DYYYQueueMusicHookAttempt();
-    }
+    NSLog(@"[DYYY][RuntimeHook][HideMusicButton] 安装完成，成功 %lu 个目标", (unsigned long)installed);
 }

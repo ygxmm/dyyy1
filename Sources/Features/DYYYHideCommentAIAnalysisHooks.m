@@ -5,7 +5,6 @@
 #import "DYYYUtils.h"
 
 #import <UIKit/UIKit.h>
-#import <mach-o/dyld.h>
 #import <mach/mach_time.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -67,10 +66,7 @@ static const char *const kDYYYDoubleNoArgEncodings[] = { "d16@0:8" };
 
 #define DYYY_ENCODING_COUNT(encodings) (sizeof(encodings) / sizeof((encodings)[0]))
 
-static atomic_bool gDYYYCommentAttemptScheduled = false;
-static atomic_bool gDYYYCommentMissingTargetClasses = false;
-static atomic_bool gDYYYCommentInstallInProgress = false;
-static atomic_bool gDYYYCommentRetryObserversRegistered = false;
+static atomic_bool gDYYYHideCommentAIAnalysisHooksStarted = false;
 static NSMutableSet<NSNumber *> *gHiddenCommentTabTypes = nil;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigCommentTabSetNeedsUpdateIMPs = nil;
 
@@ -175,9 +171,6 @@ static Class DYYYResolveCommentHookClass(NSString *primaryName,
     if (!cls && fallbackName) {
         cls = DYYYLookupCommentHookClass(fallbackName, "class-fallback", identifier);
     }
-    if (!cls) {
-        atomic_store_explicit(&gDYYYCommentMissingTargetClasses, true, memory_order_release);
-    }
     return cls;
 }
 
@@ -187,9 +180,6 @@ static Class DYYYResolveCommentHookClassFallbackFirst(NSString *primaryName,
     Class cls = DYYYLookupCommentHookClass(fallbackName, "class-fallback", identifier);
     if (!cls) {
         cls = DYYYLookupCommentHookClass(primaryName.UTF8String, "class-primary", identifier);
-    }
-    if (!cls) {
-        atomic_store_explicit(&gDYYYCommentMissingTargetClasses, true, memory_order_release);
     }
     return cls;
 }
@@ -899,7 +889,6 @@ static BOOL DYYYInstallCommentTabModelHooks(void) {
                                    "class-capability",
                                    "tab-model-path");
     if (!containerTabModelClass) {
-        atomic_store_explicit(&gDYYYCommentMissingTargetClasses, true, memory_order_release);
         return NO;
     }
 
@@ -931,72 +920,12 @@ static BOOL DYYYInstallCommentTabModelHooks(void) {
     return installed;
 }
 
-static void DYYYAttemptInstallCommentHooks(void);
-
-static void DYYYPerformQueuedCommentHookAttempt(__unused void *context) {
-    DYYYAttemptInstallCommentHooks();
-    atomic_store_explicit(&gDYYYCommentAttemptScheduled, false, memory_order_release);
-}
-
-static void DYYYQueueCommentHookAttempt(void) {
+void DYYYStartHideCommentAIAnalysisHooks(void) {
     bool expected = false;
-    if (atomic_compare_exchange_strong_explicit(&gDYYYCommentAttemptScheduled,
-                                               &expected,
-                                               true,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
-        dispatch_async_f(dispatch_get_main_queue(), NULL, DYYYPerformQueuedCommentHookAttempt);
-    }
-}
-
-static void DYYYCommentImageAdded(__unused const struct mach_header *header,
-                                  __unused intptr_t slide) {
-    if (atomic_load_explicit(&gDYYYCommentMissingTargetClasses, memory_order_acquire) ||
-        atomic_load_explicit(&gDYYYCommentInstallInProgress, memory_order_acquire)) {
-        DYYYQueueCommentHookAttempt();
-    }
-}
-
-static void DYYYRegisterCommentRetryObservers(void) {
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYCommentRetryObserversRegistered,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
+    if (!atomic_compare_exchange_strong(&gDYYYHideCommentAIAnalysisHooksStarted, &expected, true)) {
         return;
     }
 
-    [NSNotificationCenter.defaultCenter
-        addObserverForName:UIApplicationDidBecomeActiveNotification
-                    object:nil
-                     queue:NSOperationQueue.mainQueue
-                usingBlock:^(__unused NSNotification *notification) {
-                  if (atomic_load_explicit(&gDYYYCommentMissingTargetClasses, memory_order_acquire) ||
-                      atomic_load_explicit(&gDYYYCommentInstallInProgress, memory_order_acquire)) {
-                      DYYYQueueCommentHookAttempt();
-                  }
-                }];
-    // The dyld callback itself does no runtime lookup or UIKit work.
-    _dyld_register_func_for_add_image(DYYYCommentImageAdded);
-}
-
-static void DYYYAttemptInstallCommentHooks(void) {
-    if (!NSThread.isMainThread) {
-        DYYYQueueCommentHookAttempt();
-        return;
-    }
-
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYCommentInstallInProgress,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
-        return;
-    }
-
-    atomic_store_explicit(&gDYYYCommentMissingTargetClasses, false, memory_order_release);
     BOOL utilHooked =
         DYYYRunMeasuredCommentInstaller("feed-ai-util", DYYYInstallFeedDoubleColumnAITabUtilHooks);
     BOOL localLifeHooked =
@@ -1016,9 +945,7 @@ static void DYYYAttemptInstallCommentHooks(void) {
 
     DYYYLogCommentInstallMetrics();
 
-    BOOL retryNeeded = atomic_load_explicit(&gDYYYCommentMissingTargetClasses, memory_order_acquire);
-    atomic_store_explicit(&gDYYYCommentInstallInProgress, false, memory_order_release);
-    NSLog(@"[DYYY][RuntimeHook][HideCommentExtraTabs] 安装尝试完成 util=%@ localLife=%@ ecom=%@ basicParams=%@ container=%@ service=%@ manager=%@ component=%@ model=%@ 缺类重试=%@",
+    NSLog(@"[DYYY][RuntimeHook][HideCommentExtraTabs] 安装完成 util=%@ localLife=%@ ecom=%@ basicParams=%@ container=%@ service=%@ manager=%@ component=%@ model=%@",
           utilHooked ? @"YES" : @"NO",
           localLifeHooked ? @"YES" : @"NO",
           ecomHooked ? @"YES" : @"NO",
@@ -1027,17 +954,5 @@ static void DYYYAttemptInstallCommentHooks(void) {
           serviceHooked ? @"YES" : @"NO",
           managerHooked ? @"YES" : @"NO",
           componentHooked ? @"YES" : @"NO",
-          modelHooked ? @"YES" : @"NO",
-          retryNeeded ? @"YES" : @"NO");
-    if (retryNeeded) {
-        DYYYRegisterCommentRetryObservers();
-    }
-}
-
-void DYYYStartHideCommentAIAnalysisHooks(void) {
-    if (NSThread.isMainThread) {
-        DYYYAttemptInstallCommentHooks();
-    } else {
-        DYYYQueueCommentHookAttempt();
-    }
+          modelHooked ? @"YES" : @"NO");
 }

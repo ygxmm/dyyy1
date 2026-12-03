@@ -16,8 +16,6 @@ static NSString *const kDYYYABTestTabBarHeightConfigKey = @"hp_tab_bar_custom_he
 
 static BOOL s_localConfigLoaded = NO;
 static NSUInteger s_remoteRequestGeneration = 0;
-@class DYYYABRemoteConfigRequest;
-static DYYYABRemoteConfigRequest *s_remoteRequestTask;
 static dispatch_queue_t s_abTestHookQueue;
 static dispatch_once_t s_queueOnceToken;
 static void *s_queueSpecificKey = &s_queueSpecificKey;
@@ -153,154 +151,6 @@ static void DYYYApplyTabBarHeightToCurrentABTestDataIfNeeded(void) {
     NSLog(@"[DYYY] 已通过 ABTest 注入底栏高度: %@", contentHeight);
 }
 
-@interface DYYYABRemoteConfigRequest : NSObject <NSURLSessionDataDelegate>
-@property (nonatomic, assign) NSUInteger generation;
-@property (nonatomic, assign) BOOL notify;
-@property (nonatomic, assign) BOOL responseAccepted;
-@property (nonatomic, assign) BOOL cancelled;
-@property (nonatomic, assign) BOOL completed;
-@property (nonatomic, strong) NSMutableData *receivedData;
-@property (nonatomic, strong) NSURLSession *session;
-@property (nonatomic, strong) NSURLSessionDataTask *task;
-@property (nonatomic, strong) NSOperationQueue *delegateQueue;
-@property (nonatomic, copy) NSString *failureMessage;
-- (instancetype)initWithGeneration:(NSUInteger)generation notify:(BOOL)notify;
-- (void)startWithURL:(NSURL *)url;
-- (void)cancel;
-@end
-
-@implementation DYYYABRemoteConfigRequest
-
-- (instancetype)initWithGeneration:(NSUInteger)generation notify:(BOOL)notify {
-    self = [super init];
-    if (self) {
-        _generation = generation;
-        _notify = notify;
-        _receivedData = [NSMutableData data];
-    }
-    return self;
-}
-
-- (void)startWithURL:(NSURL *)url {
-    self.delegateQueue = [[NSOperationQueue alloc] init];
-    self.delegateQueue.maxConcurrentOperationCount = 1;
-    self.session = [NSURLSession sessionWithConfiguration:[NSURLSessionConfiguration defaultSessionConfiguration]
-                                                  delegate:self
-                                             delegateQueue:self.delegateQueue];
-    self.task = [self.session dataTaskWithURL:url];
-    [self.task resume];
-}
-
-- (BOOL)isCurrentTask:(NSURLSessionDataTask *)task {
-    return !self.completed && !self.cancelled && self.task == task &&
-        self.generation == s_remoteRequestGeneration && s_remoteRequestTask == self;
-}
-
-- (void)cancel {
-    self.cancelled = YES;
-    [self.task cancel];
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
-willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
- completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
-    completionHandler(DYYYABConfigHTTPSURL(request.URL.absoluteString) ? request : nil);
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask
- didReceiveResponse:(NSURLResponse *)response
-  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
-    __block BOOL accept = NO;
-    DYYYQueueSync(^{
-      if ([self isCurrentTask:dataTask]) {
-          accept = DYYYABConfigAcceptsResponse(response);
-          self.responseAccepted = accept;
-          if (!accept) self.failureMessage = @"配置更新失败";
-      }
-    });
-    completionHandler(accept ? NSURLSessionResponseAllow : NSURLSessionResponseCancel);
-    if (!accept) [dataTask cancel];
-}
-
-- (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)dataTask didReceiveData:(NSData *)data {
-    __block BOOL keepReceiving = NO;
-    DYYYQueueSync(^{
-      if (![self isCurrentTask:dataTask] || !self.responseAccepted) {
-          self.cancelled = YES;
-      } else if (!DYYYABConfigCanAppendBytes(self.receivedData.length, data.length)) {
-          self.cancelled = YES;
-          self.failureMessage = @"配置超过八 MiB 限制";
-      } else {
-          // 每个 delegate chunk 先过长度闸门；接收缓冲永远不超过远程上限。
-          [self.receivedData appendData:data];
-          keepReceiving = YES;
-      }
-    });
-    if (!keepReceiving) [dataTask cancel];
-}
-
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
-    DYYYQueueSync(^{
-      if (self.completed) return;
-      BOOL current = self.generation == s_remoteRequestGeneration && s_remoteRequestTask == self;
-      self.completed = YES;
-      if (!current) {
-          [self.session finishTasksAndInvalidate];
-          return;
-      }
-      s_remoteRequestTask = nil;
-
-      if (error || self.cancelled || !self.responseAccepted || self.receivedData.length == 0) {
-          if (self.notify) DYYYABConfigShowResult(YES, self.failureMessage ?: @"配置更新失败");
-          [self.session finishTasksAndInvalidate];
-          return;
-      }
-
-      NSError *commitError = nil;
-      NSDictionary *config = nil;
-      DYYYABConfigMode mode = DYYYABConfigModeUnspecified;
-      BOOL updated = NO;
-      if (!DYYYABConfigPersistJSON(self.receivedData, DYYYABConfigFilePath(), &config, &mode, &updated, &commitError)) {
-          NSLog(@"[DYYY] ABTest远程配置校验或保存失败: %@", commitError.localizedDescription);
-          if (self.notify) DYYYABConfigShowResult(YES, @"配置校验或保存失败");
-          [self.session finishTasksAndInvalidate];
-          return;
-      }
-      // 磁盘成功后一次发布配置，不清空旧状态，不排入二次异步加载。
-      s_localABTestData = config;
-      s_fileMode = mode;
-      s_localConfigLoaded = YES;
-      [DYYYABTestHook applyFixedABTestData];
-      BOOL remoteMode = [DYYYABTestHook isRemoteMode];
-      if (remoteMode) {
-          [[NSUserDefaults standardUserDefaults] setBool:YES forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-      }
-      NSUInteger completedGeneration = self.generation;
-      BOOL shouldNotify = self.notify;
-      [self.session finishTasksAndInvalidate];
-      // 观察者会同步读取本队列，通知必须在队列退出后从主线程发送。
-      dispatch_async(dispatch_get_main_queue(), ^{
-        __block BOOL current = NO;
-        DYYYQueueSync(^{ current = (completedGeneration == s_remoteRequestGeneration); });
-        if (!current) return;
-        if (remoteMode && [DYYYABTestHook isRemoteMode]) {
-            [[NSNotificationCenter defaultCenter] postNotificationName:DYYY_REMOTE_CONFIG_CHANGED_NOTIFICATION object:nil];
-        }
-        if (shouldNotify) [DYYYUtils showToast:updated ? @"配置已更新" : @"已是最新配置"];
-      });
-    });
-}
-
-@end
-
-static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
-    ++s_remoteRequestGeneration;
-    DYYYABRemoteConfigRequest *request = s_remoteRequestTask;
-    s_remoteRequestTask = nil;
-    [request cancel];
-    return s_remoteRequestGeneration;
-}
-
 @implementation DYYYABTestHook
 
 /** 依据 DYYYABTestModeString 判断模式：YES 覆写，NO 替换。 */
@@ -326,11 +176,7 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
 
 /** 当前是否处于远程模式。 */
 + (BOOL)isRemoteMode {
-    __block BOOL remote = NO;
-    DYYYQueueSync(^{
-      remote = DYYYABConfigModeForPreference([[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYABTestModeString"]) == DYYYABConfigModeRemote;
-    });
-    return remote;
+    return DYYYABConfigModeForPreference([[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYABTestModeString"]) == DYYYABConfigModeRemote;
 }
 
 /** 禁止下发配置是否开启。 */
@@ -352,7 +198,7 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
 /** 清除内存配置，并使清除前启动的远程请求失效。 */
 + (void)cleanLocalABTestData {
     DYYYQueueAsync(^{
-      DYYYABConfigCancelRemoteRequestAndAdvanceGeneration();
+      ++s_remoteRequestGeneration;
       s_localABTestData = nil;
       s_fileMode = DYYYABConfigModeUnspecified;
       s_localConfigLoaded = NO;
@@ -382,7 +228,7 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
 /** 导入和远程提交共用队列及持久化校验，失败不触碰旧状态。 */
 + (void)importLocalABTestConfigFromURL:(NSURL *)url completion:(void (^)(BOOL, NSError *))completion {
     DYYYQueueAsync(^{
-      DYYYABConfigCancelRemoteRequestAndAdvanceGeneration();
+      ++s_remoteRequestGeneration;
       NSError *error = nil;
       NSData *jsonData = DYYYABConfigReadLocalFileURL(url, &error);
       NSDictionary *config = nil;
@@ -403,7 +249,7 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
 /** 删除与导入、网络提交互斥，只有磁盘已删除才清除内存和远程标记。 */
 + (void)deleteLocalABTestConfigWithCompletion:(void (^)(BOOL, NSError *))completion {
     DYYYQueueAsync(^{
-      DYYYABConfigCancelRemoteRequestAndAdvanceGeneration();
+      ++s_remoteRequestGeneration;
       NSError *error = nil;
       if (!DYYYABConfigDeleteFile(DYYYABConfigFilePath(), &error)) {
           DYYYABConfigFinishLocalOperation(NO, error, completion);
@@ -471,10 +317,10 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
     return manager ? [manager abTestData] : nil;
 }
 
-/** 网络下载由 delegate 逐块接收； generation 同时阻止旧任务提交。 */
+/** 网络回调统一回到串行队列，最后发起的请求才有提交资格。 */
 + (void)checkForRemoteConfigUpdate:(BOOL)notify {
     DYYYQueueAsync(^{
-      NSUInteger generation = DYYYABConfigCancelRemoteRequestAndAdvanceGeneration();
+      NSUInteger generation = ++s_remoteRequestGeneration;
       id value = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYRemoteConfigURL"];
       if (!value || ([value isKindOfClass:[NSString class]] && [value length] == 0)) value = kDefaultRemoteConfigURL;
       NSURL *url = DYYYABConfigHTTPSURL(value);
@@ -482,29 +328,45 @@ static NSUInteger DYYYABConfigCancelRemoteRequestAndAdvanceGeneration(void) {
           DYYYABConfigShowResult(notify, @"配置地址无效");
           return;
       }
-      DYYYABRemoteConfigRequest *request = [[DYYYABRemoteConfigRequest alloc] initWithGeneration:generation notify:notify];
-      s_remoteRequestTask = request;
-      [request startWithURL:url];
-    });
-}
-
-/** 模式选择在 AB 串行队列内一次提交偏好、远程标记并按真实旧/新状态重应用。 */
-+ (void)selectABTestModePreference:(NSString *)preference {
-    DYYYABConfigMode selectedMode = DYYYABConfigModeForPreference(preference);
-    if (selectedMode != DYYYABConfigModePatch && selectedMode != DYYYABConfigModeReplace &&
-        selectedMode != DYYYABConfigModeRemote) return;
-    DYYYQueueSync(^{
-      BOOL wasRemote = [self isRemoteMode];
-      BOOL wasPatch = [self isPatchMode];
-      BOOL newRemote = selectedMode == DYYYABConfigModeRemote;
-      NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-      [defaults setObject:preference forKey:@"DYYYABTestModeString"];
-      [defaults setBool:newRemote forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-
-      // 模式切换与请求失效在同一串行事务内，旧响应不能越过新模式提交。
-      if (wasRemote != newRemote) DYYYABConfigCancelRemoteRequestAndAdvanceGeneration();
-      BOOL isPatch = [self isPatchMode];
-      if (wasRemote != newRemote || wasPatch != isPatch) [self applyFixedABTestData];
+      NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:url
+          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        DYYYQueueAsync(^{
+          if (generation != s_remoteRequestGeneration) return;
+          if (error || !DYYYABConfigAcceptsResponse(response) || !data || !DYYYABConfigCanAppendBytes(0, data.length)) {
+              DYYYABConfigShowResult(notify, @"配置更新失败");
+              return;
+          }
+          NSError *commitError = nil;
+          NSDictionary *config = nil;
+          DYYYABConfigMode mode = DYYYABConfigModeUnspecified;
+          BOOL updated = NO;
+          if (!DYYYABConfigPersistJSON(data, DYYYABConfigFilePath(), &config, &mode, &updated, &commitError)) {
+              NSLog(@"[DYYY] ABTest远程配置校验或保存失败: %@", commitError.localizedDescription);
+              DYYYABConfigShowResult(notify, @"配置校验或保存失败");
+              return;
+          }
+          // 磁盘成功后一次发布配置，不清空旧状态，不排入二次异步加载。
+          s_localABTestData = config;
+          s_fileMode = mode;
+          s_localConfigLoaded = YES;
+          [self applyFixedABTestData];
+          BOOL remoteMode = [self isRemoteMode];
+          if (remoteMode) {
+              [[NSUserDefaults standardUserDefaults] setBool:YES forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
+          }
+          // 观察者会同步读取本队列，通知必须在队列退出后从主线程发送。
+          dispatch_async(dispatch_get_main_queue(), ^{
+            __block BOOL current = NO;
+            DYYYQueueSync(^{ current = (generation == s_remoteRequestGeneration); });
+            if (!current) return;
+            if (remoteMode && [self isRemoteMode]) {
+                [[NSNotificationCenter defaultCenter] postNotificationName:DYYY_REMOTE_CONFIG_CHANGED_NOTIFICATION object:nil];
+            }
+            if (notify) [DYYYUtils showToast:updated ? @"配置已更新" : @"已是最新配置"];
+          });
+        });
+      }];
+      [task resume];
     });
 }
 

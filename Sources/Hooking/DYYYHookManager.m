@@ -30,24 +30,23 @@ typedef struct {
     const char *identifier;
     DYYYHookPhase phase;
     DYYYHookInstaller installer;
-    BOOL retryOnRepeatedPhaseStart;
 } DYYYHookDescriptor;
 
 static const DYYYHookDescriptor kDYYYHookDescriptors[] = {
-    { "media.now-playing-privacy", DYYYHookPhaseLoaderSafe, DYYYStartNowPlayingPrivacy, NO },
-    { "feed.tags", DYYYHookPhaseLoaderSafe, DYYYStartFeedTagHooks, NO },
-    { "share.prompt", DYYYHookPhaseLoaderSafe, DYYYStartHideShareContentViewHooks, NO },
-    { "login.repair", DYYYHookPhaseAfterLoginCore, DYYYLoginRepairInstallHooks, NO },
-    { "mini-program.reward", DYYYHookPhaseAfterAgreement, DYYYStartMiniProgramRewardBypassInstaller, YES },
-    { "feed.music-button", DYYYHookPhaseAfterAgreement, DYYYStartHideMusicButtonHooks, YES },
-    { "tabs.message-mine", DYYYHookPhaseAfterAgreement, DYYYStartHideMessageAndMinePageHooks, YES },
-    { "comment.extra-tabs", DYYYHookPhaseAfterAgreement, DYYYStartHideCommentAIAnalysisHooks, YES },
-    { "feed.template", DYYYHookPhaseAfterAgreement, DYYYStartHideTemplateCollectionHooks, YES },
-    { "search.keyboard-voice", DYYYHookPhaseAfterAgreement, DYYYStartSearchKeyboardVoiceHooks, NO },
-    { "performance.high-fps", DYYYHookPhaseAfterAgreement, DYYYStartHighFPSHooks, NO },
-    { "performance.fps-overlay", DYYYHookPhaseAfterAgreement, DYYYStartFPSOverlay, NO },
-    { "interaction-counts.exact", DYYYHookPhaseAfterAgreement, DYYYStartExactInteractionCountHooks, YES },
-    { "like.long-press-save", DYYYHookPhaseAfterAgreement, DYYYStartLikeLongPressSave, NO },
+    { "media.now-playing-privacy", DYYYHookPhaseLoaderSafe, DYYYStartNowPlayingPrivacy },
+    { "feed.tags", DYYYHookPhaseLoaderSafe, DYYYStartFeedTagHooks },
+    { "share.prompt", DYYYHookPhaseLoaderSafe, DYYYStartHideShareContentViewHooks },
+    { "login.repair", DYYYHookPhaseAfterLoginCore, DYYYLoginRepairInstallHooks },
+    { "mini-program.reward", DYYYHookPhaseAfterAgreement, DYYYStartMiniProgramRewardBypassInstaller },
+    { "feed.music-button", DYYYHookPhaseAfterAgreement, DYYYStartHideMusicButtonHooks },
+    { "tabs.message-mine", DYYYHookPhaseAfterAgreement, DYYYStartHideMessageAndMinePageHooks },
+    { "comment.extra-tabs", DYYYHookPhaseAfterAgreement, DYYYStartHideCommentAIAnalysisHooks },
+    { "feed.template", DYYYHookPhaseAfterAgreement, DYYYStartHideTemplateCollectionHooks },
+    { "search.keyboard-voice", DYYYHookPhaseAfterAgreement, DYYYStartSearchKeyboardVoiceHooks },
+    { "performance.high-fps", DYYYHookPhaseAfterAgreement, DYYYStartHighFPSHooks },
+    { "performance.fps-overlay", DYYYHookPhaseAfterAgreement, DYYYStartFPSOverlay },
+    { "interaction-counts.exact", DYYYHookPhaseAfterAgreement, DYYYStartExactInteractionCountHooks },
+    { "like.long-press-save", DYYYHookPhaseAfterAgreement, DYYYStartLikeLongPressSave },
 };
 
 static atomic_bool gDYYYLoaderSafePhaseStarted = false;
@@ -65,12 +64,11 @@ static double DYYYMillisecondsBetween(uint64_t start, uint64_t end) {
 
 static void DYYYStartHookPhase(DYYYHookPhase phase, atomic_bool *started) {
     bool expected = false;
-    BOOL firstPhaseStart = atomic_compare_exchange_strong_explicit(started,
-                                                                   &expected,
-                                                                   true,
-                                                                   memory_order_acq_rel,
-                                                                   memory_order_acquire);
-    if (!firstPhaseStart && phase != DYYYHookPhaseAfterAgreement) {
+    if (!atomic_compare_exchange_strong_explicit(started,
+                                                  &expected,
+                                                  true,
+                                                  memory_order_acq_rel,
+                                                  memory_order_acquire)) {
         return;
     }
 
@@ -78,8 +76,7 @@ static void DYYYStartHookPhase(DYYYHookPhase phase, atomic_bool *started) {
     NSUInteger installedCount = 0;
     for (NSUInteger index = 0; index < sizeof(kDYYYHookDescriptors) / sizeof(kDYYYHookDescriptors[0]); index++) {
         const DYYYHookDescriptor descriptor = kDYYYHookDescriptors[index];
-        if (descriptor.phase != phase || !descriptor.installer ||
-            (!firstPhaseStart && !descriptor.retryOnRepeatedPhaseStart)) {
+        if (descriptor.phase != phase || !descriptor.installer) {
             continue;
         }
         uint64_t installStart = mach_continuous_time();
@@ -93,11 +90,10 @@ static void DYYYStartHookPhase(DYYYHookPhase phase, atomic_bool *started) {
                   duration);
         }
     }
-    NSLog(@"[DYYY][HookManager] phase=%lu installers=%lu duration_ms=%.2f first=%@",
+    NSLog(@"[DYYY][HookManager] phase=%lu installers=%lu duration_ms=%.2f",
           (unsigned long)phase,
           (unsigned long)installedCount,
-          DYYYMillisecondsBetween(phaseStart, mach_continuous_time()),
-          firstPhaseStart ? @"YES" : @"NO");
+          DYYYMillisecondsBetween(phaseStart, mach_continuous_time()));
 }
 
 void DYYYHookManagerStartLoaderSafePhase(void) {

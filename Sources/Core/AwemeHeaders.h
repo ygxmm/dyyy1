@@ -588,14 +588,11 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)applyTableViewLayoutForAllPlatform;
 @end
 
-// 41.3.0 AWEFeedPageInfo declaration used by the local accessors below.
+// 41.3：AWEFeedLayoutContainer 继承的两个页面来源访问器。
 @interface AWEFeedPageInfo : NSObject
 @property(nonatomic, readonly, copy) NSString *referString;
 @end
 
-// 41.3.0 uses AWEFeedBaseContainer as the real superclass, but that interface
-// is not part of this compiled umbrella. Keep the compilable parent rather than
-// introducing an incomplete superclass stub; retain the active selectors here.
 @interface AWEFeedLayoutContainer : NSObject
 - (id)hostAbility;
 - (AWEFeedPageInfo *)pageInfo;
@@ -620,9 +617,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWEFeedViewCell : UITableViewCell
 @end
 
-@class AWEAwemeDetailTableViewController;
-@interface AWEAwemeDetailTableView : AWEFeedDataSafeTableView
-@property (nonatomic, weak) AWEAwemeDetailTableViewController *containerVC;
+@interface AWEAwemeDetailTableView : UITableView
+@property (nonatomic, weak) UIViewController *containerVC;
 - (void)setFrame:(CGRect)frame;
 @end
 
@@ -708,7 +704,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AFDRecommendToFriendEntranceLabel : UILabel
 @end
 
-@interface AWEStoryContainerCollectionView : UICollectionView
+@interface AWEStoryContainerCollectionView : UIView
 @end
 
 @interface AWELiveNewPreStreamViewController : UIViewController
@@ -1662,8 +1658,6 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @property(nonatomic, strong) id roomAisle;
 - (BOOL)prefersStatusBarHidden;
 @end
-// 41.3.0 dump uses AWEShellViewController, whose interface is not in this
-// umbrella. Preserve the compilable parent rather than inventing a stub.
 @interface AWEAwemeDetailTableViewController : UIViewController
 @property (nonatomic) BOOL disableBlurView;
 - (void)addBlurView;
@@ -1676,7 +1670,6 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (double)contentOffsetYForCellAtIndex:(long long)index;
 @property (nonatomic) long long currentPlayIndex;
 @property (nonatomic) long long currentIndex;
-@property (nonatomic, readonly, assign) double tableViewBottomMargin;
 @end
 @interface AWEAwemeDetailTableViewController (DYYYFullscreen)
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath;
@@ -2531,7 +2524,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (struct CGRect)currentContentRect;
 @end
 
-// AWEStoryContainerCollectionView 已在上文按 41.3.0 声明为 UICollectionView。
+// 注意：AWEStoryContainerCollectionView 在 662 行已经声明过了（类型是 UIView，先不动）
 
 
 @interface AWEAwemeDetailTableViewCell : UITableViewCell

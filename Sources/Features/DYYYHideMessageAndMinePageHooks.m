@@ -3,7 +3,6 @@
 #import "AwemeHeaders.h"
 
 #import <UIKit/UIKit.h>
-#import <mach-o/dyld.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 
@@ -19,10 +18,7 @@ typedef void (*DYYYVoidLayoutIMP)(id, SEL);
 typedef id (*DYYYIdDataIMP)(id, SEL, id);
 typedef void (*DYYYVoidDataIMP)(id, SEL, id);
 
-static atomic_bool gDYYYMessageMineAttemptScheduled = false;
-static atomic_bool gDYYYMessageMineMissingTargetClasses = false;
-static atomic_bool gDYYYMessageMineInstallInProgress = false;
-static atomic_bool gDYYYMessageMineRetryObserversRegistered = false;
+static atomic_bool gDYYYHideMessageAndMinePageHooksStarted = false;
 
 static DYYYBoolIMP gOrigMessageTabResourceSlotCanShow = NULL;
 static DYYYBoolIMP gOrigMessageTabResourceSlotV2CanShow = NULL;
@@ -43,82 +39,14 @@ static BOOL DYYYHideMineAICreationEnabled(void) {
     return DYYYGetBool(kDYYYHideMineAICreationKey);
 }
 
-typedef NS_OPTIONS(NSUInteger, DYYYMineChromeReason) {
-    DYYYMineChromeReasonAvatarPlus = 1 << 0,
-    DYYYMineChromeReasonAICreation = 1 << 1,
-};
-
-@interface DYYYMineChromeState : NSObject
-@property(nonatomic, assign) BOOL originalHidden;
-@property(nonatomic, assign) BOOL pluginApplied;
-@property(nonatomic, assign) NSUInteger reasons;
-@end
-@implementation DYYYMineChromeState
-@end
-
-static NSMapTable<UIView *, DYYYMineChromeState *> *gDYYYMineChromeStates;
-static NSUInteger gDYYYMineChromeMutationDepth = 0;
-
-static BOOL DYYYMineChromeStateShouldHide(DYYYMineChromeState *state) {
-    return ((state.reasons & DYYYMineChromeReasonAvatarPlus) && DYYYHideMineAvatarPlusEnabled()) ||
-           ((state.reasons & DYYYMineChromeReasonAICreation) && DYYYHideMineAICreationEnabled());
-}
-
-static void DYYYApplyMineChromeState(UIView *view, DYYYMineChromeState *state) {
-    if (DYYYMineChromeStateShouldHide(state)) {
-        gDYYYMineChromeMutationDepth++;
-        view.hidden = YES;
-        gDYYYMineChromeMutationDepth--;
-        state.pluginApplied = YES;
+static void DYYYHideChromeView(UIView *view) {
+    if (![view isKindOfClass:[UIView class]]) {
         return;
     }
-    if (!state.pluginApplied) return;
-    gDYYYMineChromeMutationDepth++;
-    if (view.hidden) view.hidden = state.originalHidden;
-    gDYYYMineChromeMutationDepth--;
-    state.pluginApplied = NO;
-}
-
-static void DYYYHideChromeView(UIView *view, DYYYMineChromeReason reason) {
-    if (![view isKindOfClass:[UIView class]]) return;
-    if (!NSThread.isMainThread) {
-        __weak UIView *weakView = view;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          UIView *strongView = weakView;
-          if (strongView) DYYYHideChromeView(strongView, reason);
-        });
-        return;
-    }
-    if (!gDYYYMineChromeStates) gDYYYMineChromeStates = [NSMapTable weakToStrongObjectsMapTable];
-    DYYYMineChromeState *state = [gDYYYMineChromeStates objectForKey:view];
-    if (!state) {
-        state = [DYYYMineChromeState new];
-        state.originalHidden = view.hidden;
-        [gDYYYMineChromeStates setObject:state forKey:view];
-    }
-    state.reasons |= reason;
-    DYYYApplyMineChromeState(view, state);
-}
-
-static void DYYYRefreshMineChromeOnMainThread(void) {
-    if (!gDYYYMineChromeStates) return;
-    for (UIView *view in [[gDYYYMineChromeStates keyEnumerator] allObjects]) {
-        DYYYMineChromeState *state = [gDYYYMineChromeStates objectForKey:view];
-        if (state) DYYYApplyMineChromeState(view, state);
-    }
-}
-
-void DYYYRefreshMinePageChromeForCurrentViews(void) {
-    if (NSThread.isMainThread) DYYYRefreshMineChromeOnMainThread();
-    else dispatch_async(dispatch_get_main_queue(), ^{ DYYYRefreshMineChromeOnMainThread(); });
-}
-
-BOOL DYYYMineChromeApplyHostHiddenIntent(UIView *view, BOOL hidden) {
-    if (!view || !NSThread.isMainThread || gDYYYMineChromeMutationDepth > 0 || !gDYYYMineChromeStates) return NO;
-    DYYYMineChromeState *state = [gDYYYMineChromeStates objectForKey:view];
-    if (!state || !state.pluginApplied) return NO;
-    state.originalHidden = hidden;
-    return DYYYMineChromeStateShouldHide(state);
+    view.hidden = YES;
+    view.alpha = 0.0;
+    view.userInteractionEnabled = NO;
+    view.accessibilityElementsHidden = YES;
 }
 
 static void DYYYHideProfileStoryPublishButton(id owner) {
@@ -134,7 +62,7 @@ static void DYYYHideProfileStoryPublishButton(id owner) {
     } @catch (__unused NSException *exception) {
     }
     if (publishButton) {
-        DYYYHideChromeView(publishButton, DYYYMineChromeReasonAvatarPlus);
+        DYYYHideChromeView(publishButton);
     }
 }
 
@@ -145,7 +73,7 @@ static void DYYYHideGenericOperationComponentChrome(id owner) {
     @try {
         id containerNode = [owner valueForKey:@"containerNode"];
         if ([containerNode isKindOfClass:[UIView class]]) {
-            DYYYHideChromeView((UIView *)containerNode, DYYYMineChromeReasonAICreation);
+            DYYYHideChromeView((UIView *)containerNode);
         } else if (containerNode && [containerNode respondsToSelector:@selector(setHidden:)]) {
             [containerNode setValue:@YES forKey:@"hidden"];
         }
@@ -567,102 +495,38 @@ static BOOL DYYYInstallLayoutSubviewsHook(Class cls,
     return YES;
 }
 
-static void DYYYAttemptInstallMessageMineHooks(void);
-
-static void DYYYPerformQueuedMessageMineAttempt(__unused void *context) {
-    DYYYAttemptInstallMessageMineHooks();
-    atomic_store_explicit(&gDYYYMessageMineAttemptScheduled, false, memory_order_release);
-}
-
-static void DYYYQueueMessageMineAttempt(void) {
+void DYYYStartHideMessageAndMinePageHooks(void) {
     bool expected = false;
-    if (atomic_compare_exchange_strong_explicit(&gDYYYMessageMineAttemptScheduled,
-                                               &expected,
-                                               true,
-                                               memory_order_acq_rel,
-                                               memory_order_acquire)) {
-        dispatch_async_f(dispatch_get_main_queue(), NULL, DYYYPerformQueuedMessageMineAttempt);
-    }
-}
-
-static void DYYYMessageMineImageAdded(__unused const struct mach_header *header,
-                                      __unused intptr_t slide) {
-    if (atomic_load_explicit(&gDYYYMessageMineMissingTargetClasses, memory_order_acquire) ||
-        atomic_load_explicit(&gDYYYMessageMineInstallInProgress, memory_order_acquire)) {
-        DYYYQueueMessageMineAttempt();
-    }
-}
-
-static void DYYYRegisterMessageMineRetryObservers(void) {
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYMessageMineRetryObserversRegistered,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
+    if (!atomic_compare_exchange_strong(&gDYYYHideMessageAndMinePageHooksStarted, &expected, true)) {
         return;
     }
 
-    [NSNotificationCenter.defaultCenter
-        addObserverForName:UIApplicationDidBecomeActiveNotification
-                    object:nil
-                     queue:NSOperationQueue.mainQueue
-                usingBlock:^(__unused NSNotification *notification) {
-                  if (atomic_load_explicit(&gDYYYMessageMineMissingTargetClasses, memory_order_acquire) ||
-                      atomic_load_explicit(&gDYYYMessageMineInstallInProgress, memory_order_acquire)) {
-                      DYYYQueueMessageMineAttempt();
-                  }
-                }];
-    // dyld callback only coalesces a deferred main-thread retry.
-    _dyld_register_func_for_add_image(DYYYMessageMineImageAdded);
-}
-
-static void DYYYAttemptInstallMessageMineHooks(void) {
-    if (!NSThread.isMainThread) {
-        DYYYQueueMessageMineAttempt();
-        return;
-    }
-
-    bool expected = false;
-    if (!atomic_compare_exchange_strong_explicit(&gDYYYMessageMineInstallInProgress,
-                                                 &expected,
-                                                 true,
-                                                 memory_order_acq_rel,
-                                                 memory_order_acquire)) {
-        return;
-    }
-
-    atomic_store_explicit(&gDYYYMessageMineMissingTargetClasses, false, memory_order_release);
     NSUInteger installed = 0;
 
     Class resourceSlotClass = objc_getClass("AWEIMMessageTabNavBarResourceSlotComponent");
-    if (!resourceSlotClass) {
-        atomic_store_explicit(&gDYYYMessageMineMissingTargetClasses, true, memory_order_release);
-    } else if (DYYYInstallInstanceBOOLHook(resourceSlotClass,
-                                           @selector(canShowInNaviBar),
-                                           (IMP)DYYYMessageTabResourceSlotCanShowInNaviBar,
-                                           &gOrigMessageTabResourceSlotCanShow,
-                                           NO,
-                                           "MessageTabStarMall")) {
+    if (resourceSlotClass &&
+        DYYYInstallInstanceBOOLHook(resourceSlotClass,
+                                    @selector(canShowInNaviBar),
+                                    (IMP)DYYYMessageTabResourceSlotCanShowInNaviBar,
+                                    &gOrigMessageTabResourceSlotCanShow,
+                                    NO,
+                                    "MessageTabStarMall")) {
         installed += 1;
     }
 
     Class resourceSlotV2Class = objc_getClass("AWEIMMessageTabNavBarResourceSlotComponentV2");
-    if (!resourceSlotV2Class) {
-        atomic_store_explicit(&gDYYYMessageMineMissingTargetClasses, true, memory_order_release);
-    } else if (DYYYInstallInstanceBOOLHook(resourceSlotV2Class,
-                                           @selector(canShowInNaviBar),
-                                           (IMP)DYYYMessageTabResourceSlotV2CanShowInNaviBar,
-                                           &gOrigMessageTabResourceSlotV2CanShow,
-                                           YES,
-                                           "MessageTabStarMall")) {
+    if (resourceSlotV2Class &&
+        DYYYInstallInstanceBOOLHook(resourceSlotV2Class,
+                                    @selector(canShowInNaviBar),
+                                    (IMP)DYYYMessageTabResourceSlotV2CanShowInNaviBar,
+                                    &gOrigMessageTabResourceSlotV2CanShow,
+                                    YES,
+                                    "MessageTabStarMall")) {
         installed += 1;
     }
 
     Class storyPublishClass = objc_getClass("AWEProfileAvatarStoryPublishController");
-    if (!storyPublishClass) {
-        atomic_store_explicit(&gDYYYMessageMineMissingTargetClasses, true, memory_order_release);
-    } else {
+    if (storyPublishClass) {
         if (DYYYInstallInstanceBOOLHook(storyPublishClass,
                                         @selector(canShow),
                                         (IMP)DYYYProfileStoryPublishCanShow,
@@ -682,9 +546,7 @@ static void DYYYAttemptInstallMessageMineHooks(void) {
     }
 
     Class genericOperationClass = objc_getClass("AWEProfileHeaderGenericOperationComponent");
-    if (!genericOperationClass) {
-        atomic_store_explicit(&gDYYYMessageMineMissingTargetClasses, true, memory_order_release);
-    } else {
+    if (genericOperationClass) {
         if (DYYYInstallInstanceIMPHook(genericOperationClass,
                                        @selector(buildVirtualView:),
                                        (IMP)DYYYGenericOperationBuildVirtualView,
@@ -703,20 +565,5 @@ static void DYYYAttemptInstallMessageMineHooks(void) {
         }
     }
 
-    BOOL retryNeeded = atomic_load_explicit(&gDYYYMessageMineMissingTargetClasses, memory_order_acquire);
-    atomic_store_explicit(&gDYYYMessageMineInstallInProgress, false, memory_order_release);
-    NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] 安装尝试完成，成功 %lu 个目标，待类加载重试=%@",
-          (unsigned long)installed,
-          retryNeeded ? @"YES" : @"NO");
-    if (retryNeeded) {
-        DYYYRegisterMessageMineRetryObservers();
-    }
-}
-
-void DYYYStartHideMessageAndMinePageHooks(void) {
-    if (NSThread.isMainThread) {
-        DYYYAttemptInstallMessageMineHooks();
-    } else {
-        DYYYQueueMessageMineAttempt();
-    }
+    NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] 安装完成，成功 %lu 个目标", (unsigned long)installed);
 }

@@ -16,40 +16,6 @@ static void DYYYDownloadOnMain(dispatch_block_t block) {
     if ([NSThread isMainThread]) block(); else dispatch_async(dispatch_get_main_queue(), block);
 }
 
-static NSString *DYYYMediaNonEmptyString(id value) {
-    if (![value isKindOfClass:[NSString class]]) return nil;
-    NSString *string = (NSString *)value;
-    return string.length > 0 ? string : nil;
-}
-
-static void DYYYAppendValidMediaStrings(NSMutableArray<NSString *> *destination, id values) {
-    if (![values isKindOfClass:[NSArray class]]) return;
-    for (id value in (NSArray *)values) {
-        NSString *string = DYYYMediaNonEmptyString(value);
-        if (string) [destination addObject:string];
-    }
-}
-
-static BOOL DYYYResolvePhotoLibraryAccessLevel(PHAccessLevel *accessLevel) {
-    if (!accessLevel) return NO;
-    id addOnlyDescription = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
-    id readWriteDescription = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"NSPhotoLibraryUsageDescription"];
-    if (DYYYMediaNonEmptyString(addOnlyDescription)) {
-        *accessLevel = PHAccessLevelAddOnly;
-        return YES;
-    }
-    if (DYYYMediaNonEmptyString(readWriteDescription)) {
-        *accessLevel = PHAccessLevelReadWrite;
-        return YES;
-    }
-    return NO;
-}
-
-static BOOL DYYYPhotoLibraryCanAddAssets(PHAccessLevel accessLevel, PHAuthorizationStatus status) {
-    return status == PHAuthorizationStatusAuthorized ||
-           (accessLevel == PHAccessLevelReadWrite && status == PHAuthorizationStatusLimited);
-}
-
 static NSString *DYYYAuthorProfileURL(AWEUserModel *author) {
     if (!author) {
         return nil;
@@ -310,18 +276,8 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     };
     if (!mediaURL || mediaType == MediaTypeAudio) { reportResult(NO); return; }
     albumDescription = [albumDescription copy];
-    PHAccessLevel accessLevel;
-    if (!DYYYResolvePhotoLibraryAccessLevel(&accessLevel)) {
-        [[NSFileManager defaultManager] removeItemAtURL:mediaURL error:nil];
-        DYYYDownloadOnMain(^{
-            if (DYYYDownloadStateIsActive(state)) [DYYYUtils showToast:@"应用未声明相册用途，无法安全请求权限"];
-            reportResult(NO);
-        });
-        return;
-    }
-    [PHPhotoLibrary requestAuthorizationForAccessLevel:accessLevel handler:^(PHAuthorizationStatus status) {
-        BOOL canAddAssets = DYYYPhotoLibraryCanAddAssets(accessLevel, status);
-        if (!DYYYDownloadStateIsActive(state) || !canAddAssets) {
+    [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+        if (!DYYYDownloadStateIsActive(state) || status != PHAuthorizationStatusAuthorized) {
             [[NSFileManager defaultManager] removeItemAtURL:mediaURL error:nil];
             DYYYDownloadOnMain(^{
                 if (DYYYDownloadStateIsActive(state)) [DYYYUtils showToast:@"请允许访问相册权限后重试"];
@@ -1164,15 +1120,8 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         if (!available) {
             return;
         }
-        PHAccessLevel accessLevel;
-        if (!DYYYResolvePhotoLibraryAccessLevel(&accessLevel)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [DYYYUtils showToast:@"应用未声明相册用途，无法安全请求权限"];
-            });
-            return;
-        }
-        [PHPhotoLibrary requestAuthorizationForAccessLevel:accessLevel handler:^(PHAuthorizationStatus status) {
-          if (!DYYYPhotoLibraryCanAddAssets(accessLevel, status)) {
+        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+          if (status != PHAuthorizationStatusAuthorized) {
               return;
           }
           NSString *identifier = [NSUUID UUID].UUIDString;
@@ -1402,13 +1351,13 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         return;
     }
 
-    // -1 唯一表示全部；非法索引表示操作失败，不能扩展为批量保存。
-    if (currentIndex < -1 || currentIndex >= (NSInteger)imageModels.count) {
-        if (completion) completion(0, 0, 1);
-        return;
+    // 确定要保存的图片
+    NSArray *imagesToSave = nil;
+    if (currentIndex >= 0 && currentIndex < (NSInteger)imageModels.count) {
+        imagesToSave = @[imageModels[currentIndex]];
+    } else {
+        imagesToSave = imageModels;
     }
-
-    NSArray *imagesToSave = (currentIndex == -1) ? imageModels : @[imageModels[currentIndex]];
 
     // 分离普通图片和实况照片
     NSMutableArray *normalImages = [NSMutableArray array];
@@ -1633,19 +1582,9 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         }
         __block NSInteger successCount = 0;
 
-        // 实况照片与单媒体/评论图片共用同一访问级别策略。
-        PHAccessLevel accessLevel;
-        if (!DYYYResolvePhotoLibraryAccessLevel(&accessLevel)) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                progressView.allowSuccessAnimation = NO;
-                if (DYYYDownloadStateIsActive(state)) [DYYYUtils showToast:@"应用未声明相册用途，无法安全请求权限"];
-                [fileManager removeItemAtPath:livePhotoPath error:nil];
-                finish(0, livePhotos.count);
-            });
-            return;
-        }
-        [PHPhotoLibrary requestAuthorizationForAccessLevel:accessLevel handler:^(PHAuthorizationStatus status) {
-          if (DYYYPhotoLibraryCanAddAssets(accessLevel, status) && DYYYDownloadStateIsActive(state)) {
+        // 请求相册权限
+        [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
+          if (status == PHAuthorizationStatusAuthorized && DYYYDownloadStateIsActive(state)) {
               dispatch_queue_t processQueue = dispatch_queue_create("com.dyyy.livephoto.process", DISPATCH_QUEUE_SERIAL);
               dispatch_group_t saveGroup = dispatch_group_create();
 
@@ -2052,34 +1991,23 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                                                     }
 
                                                     NSError *jsonError;
-                                                    id jsonObject = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
-                                                    if (jsonError || ![jsonObject isKindOfClass:[NSDictionary class]]) {
+                                                    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+                                                    if (jsonError) {
                                                         [DYYYUtils showToast:@"解析接口返回数据失败"];
                                                         return;
                                                     }
-                                                    NSDictionary *json = (NSDictionary *)jsonObject;
 
-                                                    id codeValue = json[@"code"];
-                                                    NSInteger code = 0;
-                                                    if ([codeValue isKindOfClass:[NSNumber class]]) {
-                                                        code = [codeValue integerValue];
-                                                    } else if ([codeValue isKindOfClass:[NSString class]]) {
-                                                        code = [codeValue integerValue];
-                                                    } else if (codeValue) {
-                                                        [DYYYUtils showToast:@"解析接口返回数据失败"];
-                                                        return;
-                                                    }
+                                                    NSInteger code = [json[@"code"] integerValue];
                                                     if (code != 0 && code != 200) {
                                                         [DYYYUtils showToast:[NSString stringWithFormat:@"接口返回错误: %@", json[@"msg"] ?: @"未知错误"]];
                                                         return;
                                                     }
 
-                                                    id dataValue = json[@"data"];
-                                                    if (![dataValue isKindOfClass:[NSDictionary class]]) {
+                                                    NSDictionary *dataDict = json[@"data"];
+                                                    if (!dataDict) {
                                                         [DYYYUtils showToast:@"接口返回数据为空"];
                                                         return;
                                                     }
-                                                    NSDictionary *dataDict = (NSDictionary *)dataValue;
 
                                                     // 交给handleVideoData处理数据
                                                     [self handleVideoData:dataDict albumDescription:albumDescription];
@@ -2128,37 +2056,33 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
 + (void)downloadParsedVideos:(NSArray *)videos images:(NSArray *)images albumDescription:(NSString *)albumDescription {
     for (id value in videos) {
-        id candidate = [value isKindOfClass:[NSString class]] ? value : ([value isKindOfClass:[NSDictionary class]] ? value[@"url"] : nil);
-        NSString *url = DYYYMediaNonEmptyString(candidate);
-        if (url) [self downloadMedia:[NSURL URLWithString:url] mediaType:MediaTypeVideo audio:nil albumDescription:albumDescription completion:nil];
+        NSString *url = [value isKindOfClass:NSString.class] ? value : ([value isKindOfClass:NSDictionary.class] ? value[@"url"] : nil);
+        if (url.length) [self downloadMedia:[NSURL URLWithString:url] mediaType:MediaTypeVideo audio:nil albumDescription:albumDescription completion:nil];
     }
-    NSMutableArray<NSString *> *validImages = [NSMutableArray array];
-    DYYYAppendValidMediaStrings(validImages, images);
-    if (validImages.count) [self downloadAllImagesWithProgress:[validImages mutableCopy] albumDescription:albumDescription progress:nil completion:nil];
+    if (images.count) [self downloadAllImagesWithProgress:[images mutableCopy] albumDescription:albumDescription progress:nil completion:nil];
 }
 
 + (void)handleVideoData:(NSDictionary *)dataDict albumDescription:(NSString *)albumDescription {
-    if (![dataDict isKindOfClass:[NSDictionary class]]) {
-        [DYYYUtils showToast:@"接口返回数据为空"];
-        return;
-    }
-
     // 首先检查videos和images数组
     NSArray *videoList = dataDict[@"video_list"];
     NSArray *videos = dataDict[@"videos"];
     NSArray *images = dataDict[@"images"];
     NSArray *imgArray = dataDict[@"img"];
 
-    // 获取封面URL；错误类型按原优先级继续尝试后备字段。
-    NSString *coverURL = DYYYMediaNonEmptyString(dataDict[@"cover"]);
-    if (!coverURL) {
-        coverURL = DYYYMediaNonEmptyString(dataDict[@"pics"]);
+    // 获取封面URL
+    NSString *coverURL = nil;
+    if (dataDict[@"cover"] && [dataDict[@"cover"] length] > 0) {
+        coverURL = dataDict[@"cover"];
+    } else if (dataDict[@"pics"] && [dataDict[@"pics"] length] > 0) {
+        coverURL = dataDict[@"pics"];
     }
 
     // 尝试获取音乐URL（供后续下载视频时合并音频使用）
-    NSString *musicURL = DYYYMediaNonEmptyString(dataDict[@"music"]);
-    if (!musicURL) {
-        musicURL = DYYYMediaNonEmptyString(dataDict[@"music_url"]);
+    NSString *musicURL = nil;
+    if (dataDict[@"music"] && [dataDict[@"music"] length] > 0) {
+        musicURL = dataDict[@"music"];
+    } else if (dataDict[@"music_url"] && [dataDict[@"music_url"] length] > 0) {
+        musicURL = dataDict[@"music_url"];
     }
 
     // 检查是否有视频列表(优先处理)
@@ -2180,8 +2104,8 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
             if (![videoDict isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            NSString *url = DYYYMediaNonEmptyString(videoDict[@"url"]);
-            if (!url) {
+            NSString *url = videoDict[@"url"];
+            if (![url isKindOfClass:[NSString class]] || url.length == 0) {
                 continue;
             }
             NSUInteger liveIndex = [rowLiveVideos indexOfObject:url];
@@ -2196,9 +2120,12 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
             if (![videoDict isKindOfClass:[NSDictionary class]]) {
                 continue;
             }
-            NSString *url = DYYYMediaNonEmptyString(videoDict[@"url"]);
-            NSString *level = DYYYMediaNonEmptyString(videoDict[@"level"]);
-            if (!url || !level) {
+            NSString *url = videoDict[@"url"];
+            NSString *level = videoDict[@"level"];
+            if (![url isKindOfClass:[NSString class]] || ![level isKindOfClass:[NSString class]]) {
+                continue;
+            }
+            if (url.length == 0 || level.length == 0) {
                 continue;
             }
 
@@ -2213,7 +2140,10 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
             NSString *pairedImageURL = nil;
             if (isLiveRow && liveIndex < rowImages.count) {
-                pairedImageURL = DYYYMediaNonEmptyString(rowImages[liveIndex]);
+                NSString *candidate = rowImages[liveIndex];
+                if ([candidate isKindOfClass:[NSString class]] && candidate.length > 0) {
+                    pairedImageURL = candidate;
+                }
             }
 
             MediaType rowMediaType = isImageRow ? MediaTypeImage : MediaTypeVideo;
@@ -2237,30 +2167,16 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         // 「保存全部」按帖子的实际构成走：纯静图存图片，纯实况存实况，混合则每张各存自己的形态。
         NSMutableArray<NSString *> *staticImages = [NSMutableArray array];
         NSMutableArray<NSDictionary *> *livePhotoPairs = [NSMutableArray array];
-        NSMutableSet<NSString *> *livePhotoImageURLs = [NSMutableSet set];
         for (NSUInteger i = 0; i < rowImages.count; i++) {
-            NSString *imageURLString = DYYYMediaNonEmptyString(rowImages[i]);
-            if (!imageURLString) {
+            NSString *imageURLString = rowImages[i];
+            if (![imageURLString isKindOfClass:[NSString class]] || imageURLString.length == 0) {
                 continue;
             }
-            id liveCandidate = (i < rowLiveVideos.count) ? rowLiveVideos[i] : nil;
-            NSString *liveURLString = DYYYMediaNonEmptyString(liveCandidate);
-            if (liveURLString) {
+            NSString *liveURLString = (i < rowLiveVideos.count) ? rowLiveVideos[i] : nil;
+            if ([liveURLString isKindOfClass:[NSString class]] && liveURLString.length > 0) {
                 [livePhotoPairs addObject:@{@"imageURL" : imageURLString, @"videoURL" : liveURLString}];
-                [livePhotoImageURLs addObject:imageURLString];
-                [staticImages removeObject:imageURLString];
-            } else if (![livePhotoImageURLs containsObject:imageURLString] && ![staticImages containsObject:imageURLString]) {
+            } else {
                 [staticImages addObject:imageURLString];
-            }
-        }
-        // img[] 是 images[] 的兼容别名之一；加入静图前去重，并排除已与 live_videos[] 配对的图片。
-        for (id candidate in rowImgArray) {
-            NSString *imgURLString = DYYYMediaNonEmptyString(candidate);
-            if (!imgURLString || [livePhotoImageURLs containsObject:imgURLString]) {
-                continue;
-            }
-            if (![staticImages containsObject:imgURLString]) {
-                [staticImages addObject:imgURLString];
             }
         }
 
@@ -2285,13 +2201,14 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         }
     }
 
-    // 尝试获取视频URL；无效的优先字段不会阻断后备字段。
-    NSString *singleVideoURL = DYYYMediaNonEmptyString(dataDict[@"url"]);
-    if (!singleVideoURL) {
-        singleVideoURL = DYYYMediaNonEmptyString(dataDict[@"video"]);
-    }
-    if (!singleVideoURL) {
-        singleVideoURL = DYYYMediaNonEmptyString(dataDict[@"video_url"]);
+    // 尝试获取视频URL
+    NSString *singleVideoURL = nil;
+    if (dataDict[@"url"] && [dataDict[@"url"] length] > 0) {
+        singleVideoURL = dataDict[@"url"];
+    } else if (dataDict[@"video"] && [dataDict[@"video"] length] > 0) {
+        singleVideoURL = dataDict[@"video"];
+    } else if (dataDict[@"video_url"] && [dataDict[@"video_url"] length] > 0) {
+        singleVideoURL = dataDict[@"video_url"];
     }
 
     // 确保处理空的videos数组
@@ -2303,10 +2220,12 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
     // 如果只有图片没有视频，直接处理图片下载
     if (!hasVideos && singleVideoURL == nil && (hasImages || hasImgArray || coverURL != nil)) {
-        NSMutableArray<NSString *> *allImages = [NSMutableArray array];
-        DYYYAppendValidMediaStrings(allImages, images);
-        DYYYAppendValidMediaStrings(allImages, imgArray);
-        if (coverURL && ![allImages containsObject:coverURL]) {
+        NSMutableArray *allImages = [NSMutableArray array];
+        if (hasImages)
+            [allImages addObjectsFromArray:images];
+        if (hasImgArray)
+            [allImages addObjectsFromArray:imgArray];
+        if (coverURL && coverURL.length > 0 && ![allImages containsObject:coverURL]) {
             [allImages addObject:coverURL];
         }
 
@@ -2359,10 +2278,12 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         }
 
         // 添加批量下载选项
-        NSMutableArray<NSString *> *allImages = [NSMutableArray array];
-        DYYYAppendValidMediaStrings(allImages, images);
-        DYYYAppendValidMediaStrings(allImages, imgArray);
-        if (coverURL && ![allImages containsObject:coverURL]) {
+        NSMutableArray *allImages = [NSMutableArray array];
+        if (hasImages)
+            [allImages addObjectsFromArray:images];
+        if (hasImgArray)
+            [allImages addObjectsFromArray:imgArray];
+        if (coverURL && coverURL.length > 0 && ![allImages containsObject:coverURL]) {
             [allImages addObject:coverURL];
         }
 
@@ -3224,14 +3145,9 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         return;
     }
 
-    PHAccessLevel accessLevel;
-    if (!DYYYResolvePhotoLibraryAccessLevel(&accessLevel)) {
-        [DYYYUtils showToast:@"应用未声明相册用途，无法安全请求权限"];
-        return;
-    }
-    [PHPhotoLibrary requestAuthorizationForAccessLevel:accessLevel handler:^(PHAuthorizationStatus status) {
+    [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus status) {
       dispatch_async(dispatch_get_main_queue(), ^{
-        if (!DYYYPhotoLibraryCanAddAssets(accessLevel, status)) {
+        if (status != PHAuthorizationStatusAuthorized) {
             [DYYYUtils showToast:@"需要相册权限才能保存"];
             return;
         }

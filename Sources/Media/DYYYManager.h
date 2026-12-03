@@ -67,7 +67,7 @@
 /**
  * 保存评论区图片（支持普通图片和实况照片）。
  * @param imageModels AWECommentImageModel 数组
- * @param currentIndex 当前图片索引，-1 表示保存全部；其他越界值安全失败
+ * @param currentIndex 当前图片索引，-1 表示保存全部
  */
 + (void)saveCommentImages:(NSArray *)imageModels
              currentIndex:(NSInteger)currentIndex

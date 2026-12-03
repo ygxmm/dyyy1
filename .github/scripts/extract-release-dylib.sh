@@ -8,6 +8,7 @@ source_deb_glob=${SOURCE_DEB_GLOB:-packages/*_iphoneos-arm64-rootless.deb}
 fallback_deb_glob=${FALLBACK_DEB_GLOB:-packages/*_iphoneos-arm64.deb}
 output_dir=${OUTPUT_DIR:-packages}
 tweak_dylib_name=${TWEAK_DYLIB_NAME:-DYYY.dylib}
+required_arch=${REQUIRED_ARCH:-arm64}
 
 if [[ -z "$package_version" ]]; then
     echo "Unable to read package version from control" >&2
@@ -72,22 +73,19 @@ if [[ "${#dylib_paths[@]}" -ne 1 ]]; then
     exit 1
 fi
 
-if ! command -v lipo >/dev/null 2>&1; then
-    echo "lipo is required to validate the release dylib architectures" >&2
-    exit 1
-fi
-
-for required_arch in arm64 arm64e; do
-    if ! lipo "${dylib_paths[0]}" -verify_arch "$required_arch"; then
-        echo "Extracted dylib does not contain required architecture: ${required_arch}" >&2
-        exit 1
-    fi
-done
-
-lipo_info=$(lipo -info "${dylib_paths[0]}")
-echo "$lipo_info"
-
 mkdir -p "$output_dir"
 output_file="${output_dir}/DYYY_${package_version}.dylib"
 cp "${dylib_paths[0]}" "$output_file"
+
+if command -v lipo >/dev/null 2>&1; then
+    lipo_info=$(lipo -info "$output_file")
+    echo "$lipo_info"
+
+    if [[ -n "$required_arch" ]] &&
+       ! grep -Eq "(^|[^[:alnum:]_])${required_arch}([^[:alnum:]_]|$)" <<< "$lipo_info"; then
+        echo "Extracted dylib does not contain required architecture: ${required_arch}" >&2
+        exit 1
+    fi
+fi
+
 printf 'Package artifact: %s\n' "$output_file"

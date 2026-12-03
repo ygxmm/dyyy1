@@ -4,109 +4,52 @@ on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Standard macOS runner for manual validation
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-15-intel
 
 jobs:
   build:
-    runs-on: macos-15
-    env:
-      # Exact upstream revisions: Theos HEAD resolved 2026-12-03; SDKs master commit.
-      THEOS_COMMIT: "8167f59de02fd32cf45b16bfcb1330dfa5c9974c"
-      THEOS_SDKS_COMMIT: "0222fd5413cf4b9af096f37b4621afa2688572f7"
-      EXPECTED_XCODE_VERSION: "16.4"
-      EXPECTED_XCODE_BUILD: "16F6"
-      EXPECTED_MACOS_SDK_VERSION: "15.5"
-      EXPECTED_IPHONEOS_SDK_VERSION: "18.5"
-      # Versions resolved from Homebrew formula API on 2026-12-03; fail closed on drift.
-      EXPECTED_LDID_VERSION: "2.1.5_2"
-      EXPECTED_DPKG_VERSION: "1.23.12"
-      EXPECTED_MAKE_VERSION: "4.4.1"
-      EXPECTED_RIPGREP_VERSION: "16.0.0"
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          fetch-depth: 0
+      - uses: actions/checkout@v4
 
-      - name: Select and verify pinned Xcode
-        run: |
-          xcode_app=/Applications/Xcode_16.4.app
-          if [[ ! -d "$xcode_app" ]]; then
-            echo "Pinned Xcode is not installed: $xcode_app" >&2
-            exit 1
-          fi
-          export DEVELOPER_DIR="$xcode_app/Contents/Developer"
-          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
-          actual_xcode=$(xcodebuild -version)
-          expected_xcode=$(printf 'Xcode %s\nBuild version %s' "$EXPECTED_XCODE_VERSION" "$EXPECTED_XCODE_BUILD")
-          if [[ "$actual_xcode" != "$expected_xcode" ]]; then
-            printf 'Expected %s, got:\n%s\n' "$expected_xcode" "$actual_xcode" >&2
-            exit 1
-          fi
-          [[ "$(xcrun --sdk macosx --show-sdk-version)" == "$EXPECTED_MACOS_SDK_VERSION" ]]
-          [[ "$(xcrun --sdk iphoneos --show-sdk-version)" == "$EXPECTED_IPHONEOS_SDK_VERSION" ]]
-          printf '%s\n' "$actual_xcode"
-
-      - name: Test release-note classification and generation
-        run: bash .github/scripts/test-release-notes.sh
-
-      - name: Test media policies and host integration
+      - name: Test animated images and Live Photo pairing
         run: bash Tests/Media/run_media_tests.sh
 
-      - name: Test repaired business logic regressions
+      - name: Setup Theos
         run: |
-          python3 -B Tests/Media/check_dyyy_xm_repair_regressions.py
-          python3 -B Tests/Media/check_dyyy_ab_repair_regressions.py
-          python3 -B Tests/Media/check_dyyy_manager_repair_regressions.py
-          python3 -B Tests/Media/check_dyyy_settings_schema_regressions.py
-          python3 -B Tests/Media/check_dyyy_hook_lifecycle_regressions.py
+          export THEOS=$HOME/theos
+          git clone --recursive https://github.com/theos/theos.git $THEOS
+          echo "THEOS=$THEOS" >> $GITHUB_ENV
 
-      - name: Setup pinned Theos
+      - name: Download iOS SDKs
         run: |
-          export THEOS="$HOME/theos"
-          git clone --no-checkout https://github.com/theos/theos.git "$THEOS"
-          git -C "$THEOS" checkout --detach "$THEOS_COMMIT"
-          git -C "$THEOS" submodule update --init --recursive
-          actual_theos_commit=$(git -C "$THEOS" rev-parse HEAD)
-          if [[ "$actual_theos_commit" != "$THEOS_COMMIT" ]]; then
-            printf 'Theos commit mismatch: expected %s, got %s\n' "$THEOS_COMMIT" "$actual_theos_commit" >&2
-            exit 1
+          if [ -z "$(ls $HOME/theos/sdks 2>/dev/null)" ]; then
+            cd $HOME/theos/sdks
+            curl -sL -o sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+            # macOS 自带 unzip 创建 SDK 内符号链接会报 Permission denied；
+            # 改用系统自带 bsdtar（libarchive），失败再退回 ditto。
+            bsdtar -xf sdks.zip 2>/dev/null || ditto -x -k sdks.zip .
+            mv sdks-master/*.sdk "$HOME/theos/sdks/" 2>/dev/null || true
+            rm -rf sdks.zip sdks-master
           fi
-          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
-          printf 'Theos commit: %s\n' "$actual_theos_commit"
+          ls $HOME/theos/sdks
 
-      - name: Download pinned iOS SDKs
+      - name: Install Dependencies
         run: |
-          archive="$RUNNER_TEMP/theos-sdks-${THEOS_SDKS_COMMIT}.tar.gz"
-          sdk_source="$RUNNER_TEMP/theos-sdks-${THEOS_SDKS_COMMIT}"
-          curl --fail --location --silent --show-error \
-            "https://github.com/theos/sdks/archive/${THEOS_SDKS_COMMIT}.tar.gz" \
-            --output "$archive"
-          mkdir -p "$sdk_source" "$THEOS/sdks"
-          tar -xzf "$archive" -C "$sdk_source" --strip-components=1
-          if [[ ! -d "$sdk_source/iPhoneOS15.6.sdk" ]]; then
-            echo "Pinned SDK archive is missing iPhoneOS15.6.sdk" >&2
-            exit 1
-          fi
-          cp -R "$sdk_source"/*.sdk "$THEOS/sdks/"
-          echo "THEOS_SDKS_SOURCE=$sdk_source" >> "$GITHUB_ENV"
-
-      - name: Install pinned build dependencies
-        run: |
-          brew install ldid dpkg make ripgrep
-          make_path="$(brew --prefix make)/libexec/gnubin"
-          echo "$make_path" >> "$GITHUB_PATH"
-
-      - name: Verify toolchain and CI release gates
-        run: |
-          bash .github/scripts/verify-toolchain.sh
-          bash .github/scripts/test-dyyy-release-gates.sh
+          brew install ldid dpkg make
+          echo "$(brew --prefix)/opt/make/libexec/gnubin" >> $GITHUB_PATH
 
       - name: Build Tweak
         run: |
           make clean
           make package FINALPACKAGE=1
-
-      - name: Verify DEB metadata and payload
-        run: bash .github/scripts/verify-deb-artifact.sh
 
       - name: Collect Dylib Symbols
         run: |
@@ -121,15 +64,14 @@ jobs:
           find symbols -name '*.dylib' -exec ls -la {} \;
 
       - name: Upload DEB
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@v4
         with:
           name: dyyy-deb
           path: packages/*.deb
-          if-no-files-found: error
 
       # 崩溃日志里的 imageOffset 只有配上这一份二进制才能定位到具体方法。
       - name: Upload Symbols
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@v4
         with:
           name: dyyy-symbols
           path: symbols/

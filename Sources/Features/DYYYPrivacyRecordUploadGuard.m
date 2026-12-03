@@ -167,10 +167,28 @@ static const void *kDYYYPrivacyRecordUploadBlockedTaskKey = &kDYYYPrivacyRecordU
         return DYYYPrivacyRecordUploadKindNone;
     }
 
-    // Classify only the parsed/raw path. Query parameters and fragments may contain
-    // endpoint-looking values that are unrelated to the request being sent.
+    BOOL mayBeProfileVisit = [URLString containsString:kDYYYProfileVisitRecordUploadMarker] ||
+                             [URLString containsString:kDYYYProfileVisitRecordUploadPath];
+    BOOL mayBeAwemeView = [URLString containsString:kDYYYAwemeViewRecordUploadMarker] ||
+                          [URLString containsString:kDYYYAwemeViewRecordUploadPath];
+    if (!mayBeProfileVisit && !mayBeAwemeView) {
+        return DYYYPrivacyRecordUploadKindNone;
+    }
+
     NSString *path = [self normalizedPathFromURLString:URLString];
-    return [self uploadKindForNormalizedPath:path];
+    DYYYPrivacyRecordUploadKind pathKind = [self uploadKindForNormalizedPath:path];
+    if (pathKind != DYYYPrivacyRecordUploadKindNone) {
+        return pathKind;
+    }
+
+    // 某些请求对象只暴露相对 path / 未带 scheme 的片段，退回 marker 匹配。
+    if (mayBeAwemeView && [URLString containsString:kDYYYAwemeViewRecordUploadMarker]) {
+        return DYYYPrivacyRecordUploadKindAwemeView;
+    }
+    if (mayBeProfileVisit && [URLString containsString:kDYYYProfileVisitRecordUploadMarker]) {
+        return DYYYPrivacyRecordUploadKindProfileVisit;
+    }
+    return DYYYPrivacyRecordUploadKindNone;
 }
 
 + (DYYYPrivacyRecordUploadKind)uploadKindForNormalizedPath:(NSString *)path {
@@ -221,24 +239,11 @@ static const void *kDYYYPrivacyRecordUploadBlockedTaskKey = &kDYYYPrivacyRecordU
     }
 
     NSURLComponents *components = [NSURLComponents componentsWithString:trimmedURLString];
-    BOOL hasScheme = components.scheme.length > 0;
-    BOOL hasAuthority = components.host.length > 0 || [trimmedURLString hasPrefix:@"//"];
     NSString *path = components.path;
-
-    if (hasScheme || hasAuthority) {
-        // An absolute URL with an empty/unparseable path is not a relative-path fallback.
-        if (path.length == 0) {
-            return nil;
-        }
-    } else if (path.length == 0) {
-        // Only a naked relative reference may use raw-string fallback. Never treat a
-        // malformed absolute URL or query/fragment value as a request path.
-        if ([trimmedURLString rangeOfString:@"://"].location != NSNotFound) {
-            return nil;
-        }
-        NSUInteger endIndex = trimmedURLString.length;
+    if (path.length == 0 && [trimmedURLString hasPrefix:@"/"]) {
         NSRange queryRange = [trimmedURLString rangeOfString:@"?"];
         NSRange fragmentRange = [trimmedURLString rangeOfString:@"#"];
+        NSUInteger endIndex = trimmedURLString.length;
         if (queryRange.location != NSNotFound) {
             endIndex = MIN(endIndex, queryRange.location);
         }
@@ -248,7 +253,7 @@ static const void *kDYYYPrivacyRecordUploadBlockedTaskKey = &kDYYYPrivacyRecordU
         path = [trimmedURLString substringToIndex:endIndex];
     }
 
-    if (path.length == 0) {
+    if (![path hasPrefix:@"/"]) {
         return nil;
     }
 
