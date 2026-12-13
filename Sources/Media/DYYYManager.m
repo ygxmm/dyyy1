@@ -1,11 +1,12 @@
 #import "DYYYManager.h"
-#import "DYYYDownloadLifecycle.h"
+#import "DYYYCompositionLifecycle.h"
 #import <CoreAudioTypes/CoreAudioTypes.h>
 #import <CoreMedia/CMMetadata.h>
 #import <ImageIO/ImageIO.h>
 #import <MobileCoreServices/MobileCoreServices.h>
 #import <MobileCoreServices/UTCoreTypes.h>
 #import <Photos/Photos.h>
+#include <unistd.h>
 
 #import "DYYYMediaChooserSheet.h"
 #import "DYYYConstants.h"
@@ -153,8 +154,9 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 + (void)downloadMediaWithProgress:(NSURL *)url mediaType:(MediaType)mediaType audio:(NSURL *)audioURL progress:(void (^)(float))progressBlock keepLifecycle:(BOOL)keepLifecycle showProgress:(BOOL)showProgress ownerID:(NSString *)ownerID completion:(void (^)(BOOL, NSURL *))completion;
 + (void)downloadAudioAndMergeVideo:(NSURL *)videoURL audioURL:(NSURL *)audioURL ownerID:(NSString *)ownerID state:(NSMutableDictionary *)state completion:(void (^)(BOOL, NSURL *))completion;
 + (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger, NSInteger))progressBlock completion:(void (^)(NSInteger, NSInteger))completion;
++ (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger, NSInteger))progressBlock completion:(void (^)(NSInteger, NSInteger))completion onCancellation:(dispatch_block_t)onCancellation;
 + (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger, NSInteger))progressBlock completion:(void (^)(NSInteger, NSInteger))completion;
-+ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription scopedCancellation:(BOOL)scopedCancellation progress:(void (^)(NSInteger, NSInteger))progressBlock completion:(void (^)(NSInteger, NSInteger))completion;
++ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger, NSInteger))progressBlock completion:(void (^)(NSInteger, NSInteger))completion onCancellation:(dispatch_block_t)onCancellation;
 + (void)downloadLivePhoto:(NSURL *)imageURL videoURL:(NSURL *)videoURL albumDescription:(NSString *)albumDescription completion:(void (^)(void))completion;
 + (void)downloadParsedVideos:(NSArray *)videos images:(NSArray *)images albumDescription:(NSString *)albumDescription;
 
@@ -269,7 +271,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     void (^reportResult)(BOOL) = ^(BOOL success) {
         DYYYDownloadOnMain(^{
             if (!DYYYDownloadTakeCallback(resultState)) return;
-            BOOL result = success && DYYYDownloadStateIsActive(state);
+            BOOL result = success && (isBatchDownload || DYYYDownloadStateIsActive(state));
             if (!isBatchDownload && downloadID) [manager finalizeDownloadWithID:downloadID success:result fileURL:mediaURL];
             if (completion) completion(result);
         });
@@ -352,14 +354,17 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         reportResult(NO);
         return;
     }
+    __block BOOL resourceAdded = NO;
     [[PHPhotoLibrary sharedPhotoLibrary]
         performChanges:^{
           // 创建请求与取消采用原子交接；已经创建的 PhotoKit 请求无法撤回。
           DYYYDownloadPerformIfActive(state, ^{
               // 按文件原样入库，保留说明元数据。
               PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+              if (!request) return;
               PHAssetResourceType resourceType = (mediaType == MediaTypeVideo) ? PHAssetResourceTypeVideo : PHAssetResourceTypePhoto;
               [request addResourceWithType:resourceType fileURL:assetURL options:nil];
+              resourceAdded = YES;
           });
         }
         completionHandler:^(BOOL success, NSError *_Nullable error) {
@@ -367,9 +372,12 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
               // 少数图片的实际编码与扩展名不符，按文件入库会被 PhotoKit 拒；退回解码后再存。
               UIImage *image = [UIImage imageWithContentsOfFile:assetURL.path];
               if (image) {
+                  __block BOOL retryAdded = NO;
                   [[PHPhotoLibrary sharedPhotoLibrary]
                       performChanges:^{
-                        DYYYDownloadPerformIfActive(state, ^{ [PHAssetChangeRequest creationRequestForAssetFromImage:image]; });
+                        DYYYDownloadPerformIfActive(state, ^{
+                            retryAdded = [PHAssetChangeRequest creationRequestForAssetFromImage:image] != nil;
+                        });
                       }
                       completionHandler:^(BOOL retrySuccess, NSError *_Nullable retryError) {
                         dispatch_async(dispatch_get_main_queue(), ^{
@@ -380,7 +388,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                               [[NSFileManager defaultManager] removeItemAtPath:temporaryURL.path error:nil];
                           }
                           [[NSFileManager defaultManager] removeItemAtPath:originalURL.path error:nil];
-                          reportResult(retrySuccess);
+                          reportResult(retrySuccess && retryAdded);
                         });
                       }];
                   return;
@@ -395,7 +403,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                 [[NSFileManager defaultManager] removeItemAtPath:temporaryURL.path error:nil];
             }
             [[NSFileManager defaultManager] removeItemAtPath:originalURL.path error:nil];
-            reportResult(success);
+            reportResult(success && resourceAdded);
           });
         }];
 }
@@ -547,8 +555,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 + (void)downloadLivePhoto:(NSURL *)imageURL videoURL:(NSURL *)videoURL albumDescription:(NSString *)albumDescription completion:(void (^)(void))completion {
     if (!imageURL || !videoURL) { if (completion) completion(); return; }
     [self downloadAllLivePhotosWithProgress:@[@{@"imageURL":imageURL.absoluteString, @"videoURL":videoURL.absoluteString}]
-                            albumDescription:[albumDescription copy] scopedCancellation:YES progress:nil
-                                  completion:^(NSInteger successCount, NSInteger totalCount) { if (completion) completion(); }];
+                            albumDescription:[albumDescription copy] progress:nil completion:^(NSInteger successCount, NSInteger totalCount) { if (completion) completion(); }];
 }
 
 + (void)downloadMedia:(NSURL *)url mediaType:(MediaType)mediaType audio:(NSURL *)audioURL completion:(void (^)(BOOL success))completion {
@@ -787,6 +794,10 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 }
 
 + (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion {
+    [self downloadAllImagesWithProgress:imageURLs albumDescription:albumDescription progress:progressBlock completion:completion onCancellation:nil];
+}
+
++ (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:(dispatch_block_t)onCancellation {
     imageURLs = [imageURLs mutableCopy];
     if (imageURLs.count == 0) {
         if (completion) {
@@ -803,14 +814,17 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
       CGRect screenBounds = [UIScreen mainScreen].bounds;
       DYYYToast *progressView = [[DYYYToast alloc] initWithFrame:screenBounds];
       NSString *batchID = [NSUUID UUID].UUIDString;
-      [[DYYYManager shared].progressViews setObject:progressView forKey:batchID];
+      NSMutableDictionary *batchState = DYYYDownloadCreateState();
+      if (onCancellation) batchState[@"cancelCompletion"] = [onCancellation copy];
+      manager.downloadStates[batchID] = batchState;
+      manager.progressViews[batchID] = progressView;
 
       [progressView show];
 
       NSInteger totalCount = imageURLs.count;
 
       progressView.cancelBlock = ^{
-        [self cancelAllDownloads];
+        [manager cancelDownloadWithID:batchID];
       };
 
       // 存储批量下载的相关信息
@@ -818,7 +832,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
       // 为每个URL创建下载任务
       for (id urlString in imageURLs) {
-          if (generation != [self downloadCancellationGeneration]) { [manager incrementCompletedAndUpdateProgressForBatch:batchID success:NO]; continue; }
+          if (generation != [self downloadCancellationGeneration] || !DYYYDownloadStateIsActive(batchState)) { [manager incrementCompletedAndUpdateProgressForBatch:batchID success:NO]; continue; }
           NSURL *url = [urlString isKindOfClass:[NSString class]] ? [NSURL URLWithString:urlString] : nil;
           if (!url) {
               [[DYYYManager shared] incrementCompletedAndUpdateProgressForBatch:batchID success:NO];
@@ -835,7 +849,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
           // 创建下载任务 - 使用代理方法
           NSURLSessionDownloadTask *downloadTask = [session downloadTaskWithURL:url];
           downloadTask.taskDescription = downloadID;
-          manager.downloadOwnerMap[downloadID] = downloadID;
+          manager.downloadOwnerMap[downloadID] = batchID;
           [[DYYYManager shared].downloadTasks setObject:downloadTask forKey:downloadID];
           [[DYYYManager shared].taskProgressMap setObject:@0.0 forKey:downloadID];
           [[DYYYManager shared] setMediaType:MediaTypeImage forDownloadID:downloadID];
@@ -872,59 +886,56 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
 // 批量下载完成计数并更新进度
 - (void)incrementCompletedAndUpdateProgressForBatch:(NSString *)batchID success:(BOOL)success {
+    NSInteger completedCount = 0;
+    NSInteger totalCount = 0;
+    NSInteger successCount = 0;
+    BOOL finished = NO;
+    DYYYToast *progressView = nil;
+    void (^progressBlock)(NSInteger, NSInteger) = nil;
+    void (^completionBlock)(NSInteger, NSInteger) = nil;
+
     @synchronized(self) {
         if (!self.batchTotalCountMap[batchID]) return;
-        NSNumber *completedCountNum = self.batchCompletedCountMap[batchID];
-        NSInteger completedCount = completedCountNum ? [completedCountNum integerValue] + 1 : 1;
-        [self.batchCompletedCountMap setObject:@(completedCount) forKey:batchID];
-
-        if (success) {
-            NSNumber *successCountNum = self.batchSuccessCountMap[batchID];
-            NSInteger successCount = successCountNum ? [successCountNum integerValue] + 1 : 1;
-            [self.batchSuccessCountMap setObject:@(successCount) forKey:batchID];
-        }
-
-        NSNumber *totalCountNum = self.batchTotalCountMap[batchID];
-        NSInteger totalCount = totalCountNum ? [totalCountNum integerValue] : 0;
-
-        DYYYToast *progressView = self.progressViews[batchID];
-        if (progressView && !progressView.isCancelled) {
-            float progress = totalCount > 0 ? (float)completedCount / totalCount : 0;
-            [progressView setProgress:progress];
-        }
-
-        void (^progressBlock)(NSInteger current, NSInteger total) = self.batchProgressBlocks[batchID];
-        if (progressBlock) {
-            progressBlock(completedCount, totalCount);
-        }
+        completedCount = [self.batchCompletedCountMap[batchID] integerValue] + 1;
+        self.batchCompletedCountMap[batchID] = @(completedCount);
+        if (success) self.batchSuccessCountMap[batchID] = @([self.batchSuccessCountMap[batchID] integerValue] + 1);
+        totalCount = [self.batchTotalCountMap[batchID] integerValue];
+        successCount = [self.batchSuccessCountMap[batchID] integerValue];
+        progressView = self.progressViews[batchID];
+        progressBlock = self.batchProgressBlocks[batchID];
 
         if (completedCount >= totalCount) {
-            NSInteger successCount = [self.batchSuccessCountMap[batchID] integerValue];
-
-            void (^completionBlock)(NSInteger successCount, NSInteger totalCount) = self.batchCompletionBlocks[batchID];
-            [self.batchCompletionBlocks removeObjectForKey:batchID];
-
-            if (progressView) {
-                progressView.allowSuccessAnimation = !progressView.isCancelled && (successCount == totalCount);
-                [progressView dismiss];
+            finished = YES;
+            NSMutableDictionary *batchState = self.downloadStates[batchID];
+            if (batchState) {
+                DYYYDownloadFinishState(batchState);
+                [self.downloadStates removeObjectForKey:batchID];
             }
             [self.progressViews removeObjectForKey:batchID];
-
-            // 清理批量下载相关信息
+            completionBlock = self.batchCompletionBlocks[batchID];
             [self.batchCompletedCountMap removeObjectForKey:batchID];
             [self.batchSuccessCountMap removeObjectForKey:batchID];
             [self.batchTotalCountMap removeObjectForKey:batchID];
             [self.batchProgressBlocks removeObjectForKey:batchID];
             [self.batchCompletionBlocks removeObjectForKey:batchID];
-
-            // 移除关联的下载ID
-            NSArray *downloadIDs = [self.downloadToBatchMap allKeysForObject:batchID];
-            for (NSString *downloadID in downloadIDs) {
+            for (NSString *downloadID in [self.downloadToBatchMap allKeysForObject:batchID]) {
                 [self.downloadToBatchMap removeObjectForKey:downloadID];
             }
-            if (completionBlock) completionBlock(successCount, totalCount);
         }
     }
+
+    if (finished) progressView.cancelBlock = nil;
+    if (progressView && !progressView.isCancelled) {
+        [progressView setProgress:totalCount > 0 ? (float)completedCount / totalCount : 0];
+    }
+    if (progressBlock) progressBlock(completedCount, totalCount);
+    if (!finished) return;
+
+    if (progressView) {
+        progressView.allowSuccessAnimation = !progressView.isCancelled && (successCount == totalCount);
+        [progressView dismiss];
+    }
+    if (completionBlock) completionBlock(successCount, totalCount);
 }
 
 // 保存完成回调
@@ -1049,7 +1060,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     NSMutableDictionary *state = self.downloadStates[downloadID];
     if (!state || !DYYYDownloadTakeCallback(state)) return;
     NSString *batchID = self.downloadToBatchMap[downloadID];
-    success = success && DYYYDownloadStateIsActive(state);
+    // success is the completed PhotoKit commit result; a later cancellation must not erase it.
     [self finalizeDownloadWithID:downloadID success:success fileURL:fileURL];
     if (batchID) [self incrementCompletedAndUpdateProgressForBatch:batchID success:success];
 }
@@ -1481,10 +1492,10 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 }
 
 + (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion {
-    [self downloadAllLivePhotosWithProgress:livePhotos albumDescription:albumDescription scopedCancellation:NO progress:progressBlock completion:completion];
+    [self downloadAllLivePhotosWithProgress:livePhotos albumDescription:albumDescription progress:progressBlock completion:completion onCancellation:nil];
 }
 
-+ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription scopedCancellation:(BOOL)scopedCancellation progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion {
++ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:(dispatch_block_t)onCancellation {
     livePhotos = [livePhotos copy];
     if (livePhotos.count == 0) {
         if (completion) {
@@ -1521,23 +1532,26 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
       DYYYManager *manager = [DYYYManager shared];
       NSString *batchID = NSUUID.UUID.UUIDString;
       NSMutableDictionary *state = DYYYDownloadCreateState();
+      if (onCancellation) state[@"cancelCompletion"] = [onCancellation copy];
       manager.downloadStates[batchID] = state;
       manager.progressViews[batchID] = progressView;
       void (^finish)(NSInteger, NSInteger) = ^(NSInteger successCount, NSInteger totalCount) {
           DYYYDownloadOnMain(^{
+              NSInteger savedCount = successCount;
               BOOL active = DYYYDownloadStateIsActive(state);
               if (!DYYYDownloadFinishState(state)) return;
-              progressView.allowSuccessAnimation = active && successCount > 0 && successCount == totalCount;
+              progressView.cancelBlock = nil;
+              progressView.allowSuccessAnimation = active && savedCount > 0 && savedCount == totalCount;
               [progressView dismiss];
 
               [manager.downloadStates removeObjectForKey:batchID];
               [manager.progressViews removeObjectForKey:batchID];
-              if (completion) completion(active ? successCount : 0, totalCount);
+              if (completion) completion(savedCount, totalCount);
           });
       };
 
       progressView.cancelBlock = ^{
-        if (scopedCancellation) [manager cancelDownloadWithID:batchID]; else [self cancelAllDownloads];
+        [manager cancelDownloadWithID:batchID];
       };
 
       NSMutableArray<NSDictionary *> *downloadedFiles = [NSMutableArray arrayWithCapacity:livePhotos.count];
@@ -1658,18 +1672,22 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                                                                        if (success && DYYYDownloadStateIsActive(state)) {
                                                                            NSURL *photo = [NSURL fileURLWithPath:photoFile];
                                                                            NSURL *video = [NSURL fileURLWithPath:videoFile];
+                                                                           __block BOOL resourceAdded = NO;
 
                                                                            [[PHPhotoLibrary sharedPhotoLibrary]
                                                                                performChanges:^{
                                                                                  DYYYDownloadPerformIfActive(state, ^{
                                                                                      PHAssetCreationRequest *request = [PHAssetCreationRequest creationRequestForAsset];
+                                                                                     if (!request) return;
                                                                                      request.creationDate = assetCreationDate;
                                                                                      [request addResourceWithType:PHAssetResourceTypePhoto fileURL:photo options:nil];
                                                                                      [request addResourceWithType:PHAssetResourceTypePairedVideo fileURL:video options:nil];
+                                                                                     resourceAdded = YES;
                                                                                  });
                                                                                }
                                                                                completionHandler:^(BOOL success, NSError *_Nullable error) {
-                                                                                 if (success && DYYYDownloadStateIsActive(state)) {
+                                                                                 // PhotoKit changes cannot be withdrawn after submission; count a late successful commit.
+                                                                                 if (success && resourceAdded) {
                                                                                      @synchronized (state) { successCount++; }
                                                                                  }
 
@@ -1702,9 +1720,6 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
               }
 
               dispatch_group_notify(saveGroup, dispatch_get_main_queue(), ^{
-                progressView.allowSuccessAnimation = DYYYDownloadStateIsActive(state) && (successCount > 0 && successCount == validFileCount);
-
-
                 [fileManager removeItemAtPath:livePhotoPath error:nil];
 
                 finish(successCount, livePhotos.count);
@@ -2035,18 +2050,24 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     }
 
     // 两类都有时先跑静图、完成后再跑实况。两批各自会起一个进度浮层，同时展示会叠在一起，
-    // 这里等前一批的收起动画走完再启动后一批。
+    // 这里等前一批的收起动画走完再启动后一批；批次取消只终止这条串联，不推进全局代次。
     NSUInteger generation = [self downloadCancellationGeneration];
+    __block BOOL batchCancelled = NO;
     [self downloadAllImagesWithProgress:[imageURLs mutableCopy]
                        albumDescription:albumDescription
                                progress:nil
                              completion:^(NSInteger successCount, NSInteger totalCount) {
-                               if (generation != [self downloadCancellationGeneration]) return;
+                               if (batchCancelled || generation != [self downloadCancellationGeneration]) return;
                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                                 if (generation != [self downloadCancellationGeneration]) return;
-                                 [self downloadAllLivePhotosWithProgress:livePhotos albumDescription:albumDescription progress:nil completion:nil];
+                                 if (batchCancelled || generation != [self downloadCancellationGeneration]) return;
+                                 [self downloadAllLivePhotosWithProgress:livePhotos
+                                                       albumDescription:albumDescription
+                                                               progress:nil
+                                                             completion:nil
+                                                         onCancellation:^{ batchCancelled = YES; }];
                                });
-                             }];
+                             }
+                         onCancellation:^{ batchCancelled = YES; }];
 }
 
 + (void)batchDownloadResources:(NSArray *)videos images:(NSArray *)images {
@@ -2339,6 +2360,78 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 }
 
 #define DYYYLogVideo(format, ...) NSLog((@"[DYYY视频合成] " format), ##__VA_ARGS__)
+static NSString *DYYYCompositionSlotError(NSUInteger slot, NSString *reason) {
+    return [NSString stringWithFormat:@"第 %lu 项%@，未保存视频", (unsigned long)(slot + 1), reason];
+}
+
+static NSURL *DYYYCompositionURL(NSString *value) {
+    return [value isKindOfClass:NSString.class] && value.length ? [NSURL URLWithString:value] : nil;
+}
+
+// 三个入口均按原序收集。没有封面但有有效实况视频时仍允许该位置入列。
++ (void)createVideoFromAlbumImages:(NSArray<AWEImageAlbumImageModel *> *)images music:(AWEMusicModel *)music {
+    NSMutableArray<NSString *> *imageURLs = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *livePhotos = [NSMutableArray array];
+    for (AWEImageAlbumImageModel *item in images) {
+        NSString *bestURL = nil;
+        NSArray *urls = [item respondsToSelector:@selector(urlList)] ? item.urlList : nil;
+        for (NSString *candidate in urls) {
+            if (![candidate isKindOfClass:NSString.class] || !candidate.length) continue;
+            NSURL *url = [NSURL URLWithString:candidate];
+            if (!url) continue;
+            if (!bestURL) bestURL = candidate;
+            if (![url.pathExtension.lowercaseString isEqualToString:@"image"]) {
+                bestURL = candidate;
+                break;
+            }
+        }
+        AWEURLModel *playURL = [item respondsToSelector:@selector(clipVideo)] ? item.clipVideo.playURL : nil;
+        NSURL *videoURL = [playURL respondsToSelector:@selector(getDYYYSrcURLDownload)] ? [playURL getDYYYSrcURLDownload] : nil;
+        NSUInteger index = imageURLs.count + livePhotos.count;
+        if (videoURL.absoluteString.length) {
+            [livePhotos addObject:@{@"imageURL": bestURL ?: @"", @"videoURL": videoURL.absoluteString, @"index": @(index)}];
+        } else if (bestURL) {
+            [imageURLs addObject:bestURL];
+        } else {
+            [DYYYUtils showToast:DYYYCompositionSlotError(index, @"缺少可用地址")];
+            return;
+        }
+    }
+    NSString *bgm = music.playURL.originURLList.firstObject;
+    [self createVideoFromMedia:[imageURLs copy] livePhotos:[livePhotos copy]
+                        bgmURL:([bgm isKindOfClass:NSString.class] ? bgm : nil) progress:nil
+                    completion:^(BOOL success, NSString *message) {
+        if (!success) [DYYYUtils showToast:[NSString stringWithFormat:@"视频制作失败: %@", message]];
+    }];
+}
+
+// 实况声明位置，静图按输入顺序填空。未提供位置时保持旧接口先静图后实况的行为。
+static NSArray<NSNumber *> *DYYYCompositionSlots(NSUInteger imageCount, NSArray<NSDictionary *> *livePhotos) {
+    NSUInteger count = imageCount + livePhotos.count;
+    NSMutableArray<NSNumber *> *slots = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) [slots addObject:@(NSNotFound)];
+    NSMutableIndexSet *freeSlots = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, count)];
+    for (NSUInteger i = 0; i < livePhotos.count; i++) {
+        if (![livePhotos[i] isKindOfClass:NSDictionary.class]) return nil;
+        id value = livePhotos[i][@"index"];
+        if (!value) continue;
+        if (![value isKindOfClass:NSNumber.class]) return nil;
+        double position = [value doubleValue];
+        if (!(position >= 0 && position < count)) return nil;
+        NSUInteger slot = (NSUInteger)position;
+        if (position != slot || ![freeSlots containsIndex:slot]) return nil;
+        slots[imageCount + i] = @(slot);
+        [freeSlots removeIndex:slot];
+    }
+    for (NSUInteger i = 0; i < count; i++) {
+        if (slots[i].unsignedIntegerValue != NSNotFound) continue;
+        NSUInteger slot = freeSlots.firstIndex;
+        slots[i] = @(slot);
+        [freeSlots removeIndex:slot];
+    }
+    return [slots copy];
+}
+
 // 创建视频合成器从多种媒体源
 + (void)createVideoFromMedia:(NSArray<NSString *> *)imageURLs
                   livePhotos:(NSArray<NSDictionary *> *)livePhotos
@@ -2347,7 +2440,14 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                   completion:(void (^)(BOOL success, NSString *message))completion {
     DYYYLogVideo(@"开始创建视频 - 图片数量: %lu, 实况照片数量: %lu, 背景音乐: %@", (unsigned long)imageURLs.count, (unsigned long)livePhotos.count, bgmURL.length > 0 ? @"有" : @"无");
 
-    if ((imageURLs.count == 0 && livePhotos.count == 0) || (imageURLs == nil && livePhotos == nil)) {
+    imageURLs = [imageURLs copy];
+    livePhotos = [[NSArray alloc] initWithArray:livePhotos ?: @[] copyItems:YES];
+    NSArray<NSNumber *> *sourceSlots = DYYYCompositionSlots(imageURLs.count, livePhotos);
+    if (!sourceSlots) {
+        if (completion) completion(NO, @"实况素材编号重复或无效");
+        return;
+    }
+    if (imageURLs.count == 0 && livePhotos.count == 0) {
         DYYYLogVideo(@"错误: 没有提供媒体资源");
         if (completion) {
             completion(NO, @"没有提供媒体资源");
@@ -2374,6 +2474,10 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
           if (!DYYYDownloadCancelState(state)) return;
           [session invalidateAndCancel];
           report(NO, @"用户取消了操作");
+          AVAssetExportSession *exporter = nil;
+          @synchronized (state) { exporter = state[@"compositionExport"]; }
+          [exporter cancelExport];
+          DYYYCompositionCancelWriters(state);
       };
       void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
           BOOL active = DYYYDownloadStateIsActive(state);
@@ -2410,9 +2514,12 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
       NSInteger totalSteps = totalImages + totalLivePhotos + hasBGM + 2;
       __block NSInteger completedSteps = 0;
 
-      // 储存下载的媒体文件路径
-      NSMutableArray *imageFilePaths = [NSMutableArray array];
-      NSMutableArray<NSDictionary *> *livePhotoFilePaths = [NSMutableArray array];
+      // 每项按输入槽位预留，回调线程只写自己的原始索引，不依赖完成顺序。
+      NSMutableArray *imageFilePaths = [NSMutableArray arrayWithCapacity:imageURLs.count];
+      for (NSUInteger i = 0; i < imageURLs.count; i++) [imageFilePaths addObject:[NSNull null]];
+      NSMutableArray *livePhotoFilePaths = [NSMutableArray arrayWithCapacity:livePhotos.count];
+      for (NSUInteger i = 0; i < livePhotos.count; i++) [livePhotoFilePaths addObject:[NSNull null]];
+      NSMutableIndexSet *usableLiveVideos = [NSMutableIndexSet indexSet];
       __block NSString *bgmFilePath = nil;
 
       void (^updateProgress)(NSInteger, NSString *) = ^(NSInteger advance, NSString *status) {
@@ -2434,7 +2541,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
       for (NSInteger i = 0; i < imageURLs.count; i++) {
           NSString *imageURLString = imageURLs[i];
-          NSURL *imageURL = [NSURL URLWithString:imageURLString];
+          NSURL *imageURL = DYYYCompositionURL(imageURLString);
 
           if (!imageURL) {
               DYYYLogVideo(@"图片URL无效: %@", imageURLString);
@@ -2455,13 +2562,14 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
                                                      if (!DYYYDownloadStateIsActive(state)) { dispatch_group_leave(imageDownloadGroup); return; }
                                                      if (error) {
                                                          DYYYLogVideo(@"下载图片失败 %ld/%ld: %@", (long)(i + 1), (long)imageURLs.count, error);
-                                                     } else if (!data) {
-                                                         DYYYLogVideo(@"下载图片数据为空 %ld/%ld", (long)(i + 1), (long)imageURLs.count);
+                                                     } else if (!data.length || ([response isKindOfClass:NSHTTPURLResponse.class] &&
+                                                                ((NSHTTPURLResponse *)response).statusCode / 100 != 2)) {
+                                                         DYYYLogVideo(@"图片响应无效 %ld/%ld", (long)(i + 1), (long)imageURLs.count);
                                                      } else {
                                                          NSInteger dataSize = data.length;
                                                          if ([data writeToFile:imagePath atomically:YES]) {
                                                              DYYYLogVideo(@"成功下载并保存图片 %ld/%ld: %@ (大小: %.2f KB)", (long)(i + 1), (long)imageURLs.count, imagePath, dataSize / 1024.0);
-                                                             [imageFilePaths addObject:imagePath];
+                                                             @synchronized(imageFilePaths) { imageFilePaths[i] = imagePath; }
                                                          } else {
                                                              DYYYLogVideo(@"保存图片文件失败 %ld/%ld: %@", (long)(i + 1), (long)imageURLs.count, imagePath);
                                                          }
@@ -2479,7 +2587,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
       dispatch_group_notify(imageDownloadGroup, dispatch_get_main_queue(), ^{
         if (stopIfCancelled()) return;
-        DYYYLogVideo(@"第一阶段完成，已下载 %ld 张图片", (long)imageFilePaths.count);
+        DYYYLogVideo(@"第一阶段完成，已处理 %ld 个图片槽位", (long)imageFilePaths.count);
         updateProgress(0, @"正在下载实况照片...");
         DYYYLogVideo(@"开始第二阶段: 下载实况照片 (%ld 项)", (long)livePhotos.count);
 
@@ -2487,69 +2595,63 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
             NSDictionary *livePhoto = livePhotos[i];
             NSString *imageURLString = livePhoto[@"imageURL"];
             NSString *videoURLString = livePhoto[@"videoURL"];
-            NSURL *imageURL = [NSURL URLWithString:imageURLString];
-            NSURL *videoURL = [NSURL URLWithString:videoURLString];
-
-            if (!imageURL || !videoURL) {
-                DYYYLogVideo(@"实况照片URL无效: 图片=%@, 视频=%@", imageURLString, videoURLString);
-                updateProgress(2, @"实况照片URL无效");
-                continue;
-            }
+            NSURL *imageURL = DYYYCompositionURL(imageURLString);
+            NSURL *videoURL = DYYYCompositionURL(videoURLString);
 
             NSString *uniqueID = [NSUUID UUID].UUIDString;
             NSString *imagePath = [mediaPath stringByAppendingPathComponent:[NSString stringWithFormat:@"livephoto_img_%@.jpg", uniqueID]];
             NSString *videoPath = [mediaPath stringByAppendingPathComponent:[NSString stringWithFormat:@"livephoto_vid_%@.mp4", uniqueID]];
+            livePhotoFilePaths[i] = @{ @"image" : imagePath, @"video" : videoPath };
 
-            // 下载图片部分
-            dispatch_group_enter(livePhotoDownloadGroup);
+            // 图片和视频各自独立，任一可用即可保留本项。
+            if (imageURL) {
+                dispatch_group_enter(livePhotoDownloadGroup);
+                NSURLSessionDataTask *imageTask = [session dataTaskWithURL:imageURL
+                                                        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                    if (!DYYYDownloadStateIsActive(state)) { dispatch_group_leave(livePhotoDownloadGroup); return; }
+                    BOOL valid = !error && data.length && (![response isKindOfClass:NSHTTPURLResponse.class] ||
+                                                           ((NSHTTPURLResponse *)response).statusCode / 100 == 2);
+                    if (!valid || ![data writeToFile:imagePath atomically:YES]) {
+                        DYYYLogVideo(@"实况图片不可用 %ld/%ld", (long)(i + 1), (long)livePhotos.count);
+                    }
+                    updateProgress(1, @"已处理实况图片");
+                    dispatch_group_leave(livePhotoDownloadGroup);
+                }];
+                [imageTask resume];
+            } else {
+                updateProgress(1, @"实况照片没有静图地址");
+            }
 
-            DYYYLogVideo(@"开始下载实况照片图片部分 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, imageURLString);
-            NSURLSessionDataTask *imageTask =
-                [session dataTaskWithURL:imageURL
-                          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                            if (!DYYYDownloadStateIsActive(state)) { dispatch_group_leave(livePhotoDownloadGroup); return; }
-                            if (error) {
-                                DYYYLogVideo(@"下载实况照片图片部分失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, error);
-                            } else if (!data) {
-                                DYYYLogVideo(@"下载实况照片图片数据为空 %ld/%ld", (long)(i + 1), (long)livePhotos.count);
-                            } else if ([data writeToFile:imagePath atomically:YES]) {
-                                DYYYLogVideo(@"成功保存实况照片图片部分 %ld/%ld: %@ (大小: %.2f KB)", (long)(i + 1), (long)livePhotos.count, imagePath, data.length / 1024.0);
-                            } else {
-                                DYYYLogVideo(@"保存实况照片图片文件失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, imagePath);
-                            }
-
-                            updateProgress(1, [NSString stringWithFormat:@"已下载实况照片(图片) %ld/%ld", (long)(i + 1), (long)livePhotos.count]);
-                            dispatch_group_leave(livePhotoDownloadGroup);
-                          }];
-
-            // 下载视频部分
-            dispatch_group_enter(livePhotoDownloadGroup);
-
-            DYYYLogVideo(@"开始下载实况照片视频部分 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, videoURLString);
-            NSURLSessionDataTask *videoTask =
-                [session dataTaskWithURL:videoURL
-                          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-                            if (!DYYYDownloadStateIsActive(state)) { dispatch_group_leave(livePhotoDownloadGroup); return; }
-                            if (error) {
-                                DYYYLogVideo(@"下载实况照片视频部分失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, error);
-                            } else if (!data) {
-                                DYYYLogVideo(@"下载实况照片视频数据为空 %ld/%ld", (long)(i + 1), (long)livePhotos.count);
-                            } else if ([data writeToFile:videoPath atomically:YES]) {
-                                DYYYLogVideo(@"成功保存实况照片视频部分 %ld/%ld: %@ (大小: %.2f MB)", (long)(i + 1), (long)livePhotos.count, videoPath, data.length / (1024.0 * 1024.0));
-                                @synchronized(livePhotoFilePaths) {
-                                    [livePhotoFilePaths addObject:@{@"image" : imagePath, @"video" : videoPath}];
-                                    DYYYLogVideo(@"成功记录实况照片对: 图片=%@, 视频=%@", imagePath, videoPath);
-                                }
-                            } else {
-                                DYYYLogVideo(@"保存实况照片视频文件失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, videoPath);
-                            }
-
-                            updateProgress(1, [NSString stringWithFormat:@"已下载实况照片(视频) %ld/%ld", (long)(i + 1), (long)livePhotos.count]);
-                            dispatch_group_leave(livePhotoDownloadGroup);
-                          }];
-
-            [imageTask resume];
-            [videoTask resume];
+            // 下载视频部分；缺少视频 URL 时仍保留图片下载作为原槽回退。
+            if (videoURL) {
+                dispatch_group_enter(livePhotoDownloadGroup);
+                DYYYLogVideo(@"开始下载实况照片视频部分 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, videoURLString);
+                NSURLSessionDataTask *videoTask = [session dataTaskWithURL:videoURL
+                                                          completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+                    if (!DYYYDownloadStateIsActive(state)) { dispatch_group_leave(livePhotoDownloadGroup); return; }
+                    if (error) {
+                        DYYYLogVideo(@"下载实况照片视频部分失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, error);
+                    } else if (!data.length || ([response isKindOfClass:NSHTTPURLResponse.class] &&
+                               ((NSHTTPURLResponse *)response).statusCode / 100 != 2)) {
+                        DYYYLogVideo(@"实况视频下载响应无效，将使用静图");
+                    } else if ([data writeToFile:videoPath atomically:YES]) {
+                        // 在下载队列核对视频轨道，错误响应或损坏的文件不能挤掉可用的静图。
+                        AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:videoPath]];
+                        CMTime duration = asset.duration;
+                        AVAssetTrack *track = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+                        if (track && CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(duration, track.timeRange))) {
+                            @synchronized (usableLiveVideos) { [usableLiveVideos addIndex:i]; }
+                        }
+                    } else {
+                        DYYYLogVideo(@"保存实况照片视频文件失败 %ld/%ld: %@", (long)(i + 1), (long)livePhotos.count, videoPath);
+                    }
+                    updateProgress(1, [NSString stringWithFormat:@"已下载实况照片(视频) %ld/%ld", (long)(i + 1), (long)livePhotos.count]);
+                    dispatch_group_leave(livePhotoDownloadGroup);
+                }];
+                [videoTask resume];
+            } else {
+                updateProgress(1, @"实况视频 URL 缺失，将使用静图");
+            }
         }
 
         // 第三阶段：下载背景音乐
@@ -2557,7 +2659,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
         dispatch_group_notify(livePhotoDownloadGroup, dispatch_get_main_queue(), ^{
           if (stopIfCancelled()) return;
-          DYYYLogVideo(@"第二阶段完成，已下载 %ld 组实况照片", (long)livePhotoFilePaths.count);
+          DYYYLogVideo(@"第二阶段完成，已处理 %ld 个实况槽位", (long)livePhotoFilePaths.count);
 
           if (bgmURL.length > 0) {
               DYYYLogVideo(@"开始第三阶段: 下载背景音乐 %@", bgmURL);
@@ -2603,51 +2705,81 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
             DYYYLogVideo(@"开始第四阶段: 合成视频");
             updateProgress(0, @"正在合成视频...");
 
-            // 如果没有成功下载任何媒体，则退出
-            if (imageFilePaths.count == 0 && livePhotoFilePaths.count == 0) {
-                DYYYLogVideo(@"错误: 没有成功下载任何媒体文件，取消合成");
-                finish(NO, @"没有成功下载任何媒体文件");
+            // 合并两个类型数组时按随实况输入传入的原始 index 归槽；旧的无 index 调用继续图片优先。
+            NSMutableArray<NSDictionary *> *orderedMediaFiles = [NSMutableArray array];
+            for (NSUInteger i = 0; i < imageFilePaths.count; i++) {
+                id path = imageFilePaths[i];
+                if (path != [NSNull null] && [fileManager fileExistsAtPath:path]) {
+                    [orderedMediaFiles addObject:@{ @"index" : sourceSlots[i], @"type" : @"image", @"path" : path }];
+                }
+            }
+            for (NSUInteger i = 0; i < livePhotoFilePaths.count; i++) {
+                id value = livePhotoFilePaths[i];
+                if (![value isKindOfClass:[NSDictionary class]]) continue;
+                NSDictionary *live = value;
+                NSString *videoPath = live[@"video"];
+                NSString *imagePath = live[@"image"];
+                BOOL hasVideo = [usableLiveVideos containsIndex:i] && [fileManager fileExistsAtPath:videoPath];
+                NSString *path = hasVideo ? videoPath : imagePath;
+                if ([fileManager fileExistsAtPath:path]) {
+                    [orderedMediaFiles addObject:@{ @"index" : sourceSlots[imageURLs.count + i], @"type" : hasVideo ? @"video" : @"image", @"path" : path }];
+                }
+            }
+            [orderedMediaFiles sortUsingComparator:^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+                return [left[@"index"] compare:right[@"index"]];
+            }];
+
+            NSUInteger missing = DYYYCompositionFirstMissingSlot(orderedMediaFiles, imageURLs.count + livePhotos.count);
+            if (missing != NSNotFound) {
+                finish(NO, DYYYCompositionSlotError(missing, @"下载失败"));
                 return;
             }
 
-            DYYYLogVideo(@"媒体文件统计: %ld张图片, %ld组实况照片, 背景音乐: %@", (long)imageFilePaths.count, (long)livePhotoFilePaths.count, bgmFilePath ? @"有" : @"无");
+            NSUInteger downloadedImages = 0, downloadedLivePhotos = 0;
+            for (NSDictionary *item in orderedMediaFiles) {
+                if ([item[@"type"] isEqualToString:@"video"]) downloadedLivePhotos++;
+                else downloadedImages++;
+            }
+            DYYYLogVideo(@"媒体文件统计: %lu张图片, %lu组实况照片, 背景音乐: %@", (unsigned long)downloadedImages, (unsigned long)downloadedLivePhotos, bgmFilePath ? @"有" : @"无");
 
             NSString *outputPath = [mediaPath stringByAppendingPathComponent:[NSString stringWithFormat:@"final_%@.mp4", [NSUUID UUID].UUIDString]];
             DYYYLogVideo(@"视频输出路径: %@", outputPath);
 
-            // 使用AVFoundation合成视频
-            [self composeVideo:imageFilePaths
-                    livePhotos:livePhotoFilePaths
-                       bgmPath:bgmFilePath
-                    outputPath:outputPath
-                    completion:^(BOOL success) {
-                      // composeVideo 的所有出口都回到主队列，PhotoKit 的变更块则异步执行。
-                      if (stopIfCancelled()) return;
-                      if (!success) {
-                          finish(NO, @"视频合成失败");
-                          return;
-                      }
-                      updateProgress(1, @"视频合成完成");
-                      // 主队列交给 PhotoKit 前关闭取消入口，之后只报告真实保存结果。
-                      submitting = YES;
-                      progressView.userInteractionEnabled = NO;
-                      progressView.cancelBlock = nil;
-                      __block BOOL requested = NO;
-                      [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
-                          DYYYDownloadPerformIfActive(state, ^{
-                              requested = [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:[NSURL fileURLWithPath:outputPath]] != nil;
-                          });
-                      } completionHandler:^(BOOL saved, NSError *error) {
-                          DYYYDownloadOnMain(^{
-                              if (stopIfCancelled()) return;
-                              if (saved && requested) {
-                                  finish(YES, @"视频已成功保存到相册");
-                              } else {
-                                  finish(NO, [NSString stringWithFormat:@"保存视频到相册失败: %@", error.localizedDescription ?: @"未创建视频资源"]);
-                              }
-                          });
-                      }];
-                    }];
+            // 解码图片和初始化写入器也可能阻塞。所有完成出口都回主队列提交或清理。
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [self composeVideo:orderedMediaFiles
+                             state:state
+                           bgmPath:bgmFilePath
+                        outputPath:outputPath
+                        completion:^(BOOL success, NSString *reason) {
+                          // composeVideo 的所有出口都回到主队列，PhotoKit 的变更块则异步执行。
+                          if (stopIfCancelled()) return;
+                          if (!success) {
+                              finish(NO, reason ?: @"视频合成失败");
+                              return;
+                          }
+                          updateProgress(1, @"视频合成完成");
+                          // 主队列交给 PhotoKit 前关闭取消入口，之后只报告真实保存结果。
+                          submitting = YES;
+                          progressView.userInteractionEnabled = NO;
+                          progressView.cancelBlock = nil;
+                          __block BOOL requested = NO;
+                          [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+                              DYYYDownloadPerformIfActive(state, ^{
+                                  requested = [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:[NSURL fileURLWithPath:outputPath]] != nil;
+                              });
+                          } completionHandler:^(BOOL saved, NSError *error) {
+                              DYYYDownloadOnMain(^{
+                                  if (stopIfCancelled()) return;
+                                  if (saved && requested) {
+                                      finish(YES, @"视频已成功保存到相册");
+                                  } else {
+                                      finish(NO, [NSString stringWithFormat:@"保存视频到相册失败: %@", error.localizedDescription ?: @"未创建视频资源"]);
+                                  }
+                              });
+                          }];
+                        }];
+            });
           });
         });
       });
@@ -2655,24 +2787,35 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 }
 
 // 视频合成核心方法
-+ (void)composeVideo:(NSArray<NSString *> *)imageFiles
-          livePhotos:(NSArray<NSDictionary *> *)livePhotoFiles
++ (void)composeVideo:(NSArray<NSDictionary *> *)mediaFiles
+               state:(NSMutableDictionary *)state
              bgmPath:(NSString *)bgmPath
           outputPath:(NSString *)outputPath
-          completion:(void (^)(BOOL success))completion {
+          completion:(void (^)(BOOL success, NSString *reason))completion {
+    void (^respond)(BOOL, NSString *) = ^(BOOL success, NSString *reason) {
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(success, reason); });
+    };
     // 视频尺寸（标准1080p）
     CGSize videoSize = CGSizeMake(1080, 1920);
     DYYYLogVideo(@"开始合成视频 - 目标尺寸: %.0fx%.0f", videoSize.width, videoSize.height);
-    DYYYLogVideo(@"媒体源: %ld张图片, %ld组实况照片, 背景音乐: %@", (long)imageFiles.count, (long)livePhotoFiles.count, bgmPath ? @"有" : @"无");
+    DYYYLogVideo(@"媒体源: %ld 个有序图集槽, 背景音乐: %@", (long)mediaFiles.count, bgmPath ? @"有" : @"无");
 
     dispatch_group_t processingGroup = dispatch_group_create();
 
-    // 存储所有媒体片段信息
-    NSMutableArray *mediaSegments = [NSMutableArray array];
+    // 并发写自己的原始位置。全部回调结束后逐项核验，缺一项就拒绝导出。
+    NSMutableDictionary<NSNumber *, NSDictionary *> *segmentsBySlot = [NSMutableDictionary dictionaryWithCapacity:mediaFiles.count];
 
-    // 处理静态图片 - 先将所有图片转换为临时视频片段
-    for (NSInteger i = 0; i < imageFiles.count; i++) {
-        NSString *imagePath = imageFiles[i];
+    // 已核验的视频直接入槽，静图在异步转换完成后写入对应位置。
+    for (NSUInteger i = 0; i < mediaFiles.count; i++) {
+        if (!DYYYDownloadStateIsActive(state)) break;
+        NSDictionary *media = mediaFiles[i];
+        NSString *imagePath = media[@"path"];
+        if ([media[@"type"] isEqualToString:@"video"]) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:imagePath]) {
+                @synchronized(segmentsBySlot) { segmentsBySlot[@(i)] = @{ @"type" : @"video", @"path" : imagePath }; }
+            }
+            continue;
+        }
         if (![[NSFileManager defaultManager] fileExistsAtPath:imagePath]) {
             DYYYLogVideo(@"错误: 图片文件不存在: %@", imagePath);
             continue;
@@ -2683,60 +2826,44 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
             DYYYLogVideo(@"错误: 无法加载图片: %@", imagePath);
             continue;
         }
-        DYYYLogVideo(@"处理图片 %ld/%ld: 尺寸 %.0fx%.0f", (long)(i + 1), (long)imageFiles.count, image.size.width, image.size.height);
+        DYYYLogVideo(@"处理图片 %ld/%ld: 尺寸 %.0fx%.0f", (long)(i + 1), (long)mediaFiles.count, image.size.width, image.size.height);
 
         // 创建临时视频文件路径
         NSString *tempVideoPath = [outputPath.stringByDeletingLastPathComponent stringByAppendingPathComponent:[NSString stringWithFormat:@"temp_img_%@.mp4", [NSUUID UUID].UUIDString]];
 
         dispatch_group_enter(processingGroup);
 
-        // 使用Core Animation创建静态图片视频
+        // 每张静图单独编码为视频片段
         [self createVideoFromImage:image
+                             state:state
                           duration:5.0
                         outputPath:tempVideoPath
                         completion:^(BOOL success) {
                           if (success) {
-                              @synchronized(mediaSegments) {
-                                  [mediaSegments addObject:@{@"type" : @"image", @"path" : tempVideoPath, @"duration" : @5.0}];
-                                  DYYYLogVideo(@"成功创建图片视频片段 %ld/%ld: %@", (long)(i + 1), (long)imageFiles.count, tempVideoPath);
+                              @synchronized(segmentsBySlot) {
+                                  segmentsBySlot[@(i)] = @{@"type" : @"image", @"path" : tempVideoPath};
+                                  DYYYLogVideo(@"成功创建图片视频片段 %ld/%ld: %@", (long)(i + 1), (long)mediaFiles.count, tempVideoPath);
                               }
                           } else {
-                              DYYYLogVideo(@"错误: 创建图片视频片段失败 %ld/%ld", (long)(i + 1), (long)imageFiles.count);
+                              DYYYLogVideo(@"错误: 创建图片视频片段失败 %ld/%ld", (long)(i + 1), (long)mediaFiles.count);
                           }
                           dispatch_group_leave(processingGroup);
                         }];
     }
 
-    // 处理实况照片 - 收集所有视频路径信息
-    for (NSInteger i = 0; i < livePhotoFiles.count; i++) {
-        NSDictionary *livePhoto = livePhotoFiles[i];
-        NSString *imagePath = livePhoto[@"image"];
-        NSString *videoPath = livePhoto[@"video"];
-
-        DYYYLogVideo(@"处理实况照片 %ld/%ld: 图片=%@, 视频=%@", (long)(i + 1), (long)livePhotoFiles.count, imagePath, videoPath);
-
-        if (![[NSFileManager defaultManager] fileExistsAtPath:videoPath]) {
-            DYYYLogVideo(@"错误: 实况照片视频不存在: %@", videoPath);
-            continue;
-        }
-
-        [mediaSegments addObject:@{@"type" : @"video", @"path" : videoPath}];
-        DYYYLogVideo(@"成功添加实况照片视频片段 %ld/%ld", (long)(i + 1), (long)livePhotoFiles.count);
-    }
-
     // 等待所有临时视频处理完成
     dispatch_group_notify(processingGroup, dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-      DYYYLogVideo(@"所有媒体处理完成，共有 %ld 个可用片段", (long)mediaSegments.count);
-
-      if (mediaSegments.count == 0) {
-          DYYYLogVideo(@"错误: 没有有效的媒体片段可以合成");
-          if (completion) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO);
-              });
+      if (!DYYYDownloadStateIsActive(state)) { respond(NO, nil); return; }
+      NSMutableArray<NSDictionary *> *orderedSegments = [NSMutableArray arrayWithCapacity:mediaFiles.count];
+      for (NSUInteger slot = 0; slot < mediaFiles.count; slot++) {
+          NSDictionary *segment = segmentsBySlot[@(slot)];
+          if (!segment) {
+              respond(NO, DYYYCompositionSlotError(slot, @"读取或编码失败"));
+              return;
           }
-          return;
+          [orderedSegments addObject:segment];
       }
+      NSArray<NSDictionary *> *mediaSegments = [orderedSegments copy];
 
       // 创建AVMutableComposition作为容器
       DYYYLogVideo(@"开始创建视频合成容器");
@@ -2747,97 +2874,14 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
       // 创建视频轨道
       AVMutableCompositionTrack *videoTrack = [composition addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
-      if (!videoTrack) {
-          DYYYLogVideo(@"错误: 无法创建视频轨道");
-          if (completion) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO);
-              });
-          }
-          return;
-      }
-
-      // 创建音频轨道
-      AVMutableCompositionTrack *audioTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
-      if (!audioTrack) {
-          DYYYLogVideo(@"错误: 无法创建音频轨道");
-          if (completion) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO);
-              });
-          }
-          return;
-      }
-
-      // 添加背景音乐
-      __block CMTime currentTime = kCMTimeZero;
-      if (bgmPath && [[NSFileManager defaultManager] fileExistsAtPath:bgmPath]) {
-          DYYYLogVideo(@"添加背景音乐: %@", bgmPath);
-          AVAsset *audioAsset = [AVAsset assetWithURL:[NSURL fileURLWithPath:bgmPath]];
-          AVAssetTrack *audioAssetTrack = [[audioAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
-
-          if (audioAssetTrack) {
-              // 先处理所有视频片段以确定总时长
-              CMTime totalDuration = kCMTimeZero;
-              for (NSDictionary *segment in mediaSegments) {
-                  NSString *segmentPath = segment[@"path"];
-                  AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:segmentPath]];
-                  totalDuration = CMTimeAdd(totalDuration, asset.duration);
-              }
-
-              // 循环播放背景音乐直到覆盖整个视频时长
-              CMTime audioDuration = audioAsset.duration;
-              CMTime currentAudioTime = kCMTimeZero;
-
-              if (CMTimeCompare(audioDuration, totalDuration) < 0) {
-                  DYYYLogVideo(@"背景音乐时长(%.2f秒)小于视频时长(%.2f秒)，将循环播放", CMTimeGetSeconds(audioDuration), CMTimeGetSeconds(totalDuration));
-
-                  while (CMTimeCompare(currentAudioTime, totalDuration) < 0) {
-                      // 确定当前片段的时长（如果到达视频末尾则截断）
-                      CMTime remainingTime = CMTimeSubtract(totalDuration, currentAudioTime);
-                      CMTime segmentDuration = audioDuration;
-
-                      if (CMTimeCompare(remainingTime, audioDuration) < 0) {
-                          segmentDuration = remainingTime;
-                      }
-
-                      // 插入音频片段
-                      NSError *audioError = nil;
-                      [audioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, segmentDuration) ofTrack:audioAssetTrack atTime:currentAudioTime error:&audioError];
-
-                      if (audioError) {
-                          DYYYLogVideo(@"添加背景音乐循环片段失败: %@", audioError);
-                          break;
-                      }
-
-                      DYYYLogVideo(@"添加背景音乐循环片段 - 位置: %.2f秒, 时长: %.2f秒", CMTimeGetSeconds(currentAudioTime), CMTimeGetSeconds(segmentDuration));
-
-                      // 更新当前音频时间点
-                      currentAudioTime = CMTimeAdd(currentAudioTime, segmentDuration);
-                  }
-
-                  DYYYLogVideo(@"成功添加循环背景音乐，总时长: %.2f秒", CMTimeGetSeconds(currentAudioTime));
-              } else {
-                  // 音乐长度足够，直接添加
-                  NSError *audioError = nil;
-                  [audioTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, totalDuration) ofTrack:audioAssetTrack atTime:kCMTimeZero error:&audioError];
-
-                  if (audioError) {
-                      DYYYLogVideo(@"添加背景音乐失败: %@", audioError);
-                  } else {
-                      DYYYLogVideo(@"成功添加背景音乐，时长: %.2f秒", CMTimeGetSeconds(totalDuration));
-                  }
-              }
-          } else {
-              DYYYLogVideo(@"错误: 背景音乐没有有效的音轨");
-          }
-      }
-
+      if (!videoTrack) { respond(NO, @"无法创建视频轨道"); return; }
+      CMTime currentTime = kCMTimeZero;
       NSMutableArray *instructions = [NSMutableArray array];
 
       // 处理所有媒体片段（按顺序）
       DYYYLogVideo(@"开始按顺序处理 %ld 个媒体片段", (long)mediaSegments.count);
       for (NSInteger i = 0; i < mediaSegments.count; i++) {
+          if (!DYYYDownloadStateIsActive(state)) { respond(NO, nil); return; }
           NSDictionary *segment = mediaSegments[i];
           NSString *segmentType = segment[@"type"];
           NSString *segmentPath = segment[@"path"];
@@ -2845,27 +2889,24 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
           DYYYLogVideo(@"处理片段 %ld/%ld: 类型=%@, 路径=%@", (long)(i + 1), (long)mediaSegments.count, segmentType, segmentPath);
 
           AVAsset *asset = [AVAsset assetWithURL:[NSURL fileURLWithPath:segmentPath]];
-          NSArray<AVAssetTrack *> *videoTracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-
-          if (videoTracks.count == 0) {
-              DYYYLogVideo(@"错误: 媒体片段没有视频轨道: %@", segmentPath);
-              continue;
+          AVAssetTrack *assetVideoTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
+          CMTimeRange sourceRange = assetVideoTrack ? DYYYCompositionVideoRange(asset.duration, assetVideoTrack.timeRange) : kCMTimeRangeInvalid;
+          if (!CMTIMERANGE_IS_VALID(sourceRange)) {
+              respond(NO, DYYYCompositionSlotError(i, @"没有有效视频轨道"));
+              return;
           }
-
-          AVAssetTrack *assetVideoTrack = videoTracks.firstObject;
-          CMTime assetDuration = asset.duration;
-          DYYYLogVideo(@"片段 %ld/%ld: 时长=%.2f秒, 尺寸=%.0fx%.0f", (long)(i + 1), (long)mediaSegments.count, CMTimeGetSeconds(assetDuration), assetVideoTrack.naturalSize.width,
-                       assetVideoTrack.naturalSize.height);
-
-          // 插入视频片段
+          CMTime assetDuration = sourceRange.duration;
+          CMTime nextTime = CMTimeAdd(currentTime, assetDuration);
+          if (!CMTIME_IS_NUMERIC(nextTime) || CMTimeCompare(nextTime, currentTime) <= 0) {
+              respond(NO, DYYYCompositionSlotError(i, @"视频时长无效"));
+              return;
+          }
           NSError *insertError = nil;
-          [videoTrack insertTimeRange:CMTimeRangeMake(kCMTimeZero, assetDuration) ofTrack:assetVideoTrack atTime:currentTime error:&insertError];
-
-          if (insertError) {
+          BOOL inserted = [videoTrack insertTimeRange:sourceRange ofTrack:assetVideoTrack atTime:currentTime error:&insertError];
+          if (!inserted || insertError) {
               DYYYLogVideo(@"插入视频片段失败: %@", insertError);
-              continue;
-          } else {
-              DYYYLogVideo(@"成功插入视频片段 %ld/%ld 到位置 %.2f秒", (long)(i + 1), (long)mediaSegments.count, CMTimeGetSeconds(currentTime));
+              respond(NO, DYYYCompositionSlotError(i, @"拼接失败"));
+              return;
           }
 
           // 创建视频合成指令
@@ -2882,44 +2923,42 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
           [instructions addObject:instruction];
           DYYYLogVideo(@"添加合成指令: 时间范围=%.2f到%.2f秒", CMTimeGetSeconds(currentTime), CMTimeGetSeconds(CMTimeAdd(currentTime, assetDuration)));
 
-          // 更新时间点
-          currentTime = CMTimeAdd(currentTime, assetDuration);
+          currentTime = nextTime;
       }
 
-      // 设置合成指令
+      if (!DYYYDownloadStateIsActive(state) || instructions.count != mediaFiles.count ||
+          instructions.count == 0 || CMTimeGetSeconds(currentTime) < 0.1) {
+          respond(NO, @"片段不完整或视频时长不足");
+          return;
+      }
       videoComposition.instructions = instructions;
-      DYYYLogVideo(@"设置了 %ld 个视频合成指令，总时长: %.2f秒", (long)instructions.count, CMTimeGetSeconds(currentTime));
 
-      // 检查是否有内容需要导出
-      if (instructions.count == 0 || CMTimeGetSeconds(currentTime) < 0.1) {
-          DYYYLogVideo(@"错误: 没有足够的内容可以导出");
-          if (completion) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO);
-              });
-          }
-
-          for (NSDictionary *segment in mediaSegments) {
-              if ([segment[@"type"] isEqualToString:@"image"]) {
-                  [[NSFileManager defaultManager] removeItemAtPath:segment[@"path"] error:nil];
-                  DYYYLogVideo(@"清理临时图片视频文件: %@", segment[@"path"]);
+      // 背景音乐可选，只覆盖已插入的视频区间。无需再次解析每个片段的容器时长。
+      if (bgmPath && [[NSFileManager defaultManager] fileExistsAtPath:bgmPath]) {
+          AVAsset *audioAsset = [AVAsset assetWithURL:[NSURL fileURLWithPath:bgmPath]];
+          AVAssetTrack *music = [audioAsset tracksWithMediaType:AVMediaTypeAudio].firstObject;
+          if (music && CMTIME_IS_NUMERIC(music.timeRange.start) && CMTIME_IS_NUMERIC(music.timeRange.duration) &&
+              CMTimeCompare(music.timeRange.duration, kCMTimeZero) > 0) {
+              AVMutableCompositionTrack *audioTrack = [composition addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+              CMTime cursor = kCMTimeZero;
+              while (audioTrack && DYYYDownloadStateIsActive(state) && CMTimeCompare(cursor, currentTime) < 0) {
+                  CMTime length = CMTimeMinimum(music.timeRange.duration, CMTimeSubtract(currentTime, cursor));
+                  CMTime next = CMTimeAdd(cursor, length);
+                  if (!CMTIME_IS_NUMERIC(next) || CMTimeCompare(next, cursor) <= 0) break;
+                  NSError *error = nil;
+                  if (![audioTrack insertTimeRange:CMTimeRangeMake(music.timeRange.start, length) ofTrack:music atTime:cursor error:&error]) {
+                      DYYYLogVideo(@"添加背景音乐失败: %@", error);
+                      break;
+                  }
+                  cursor = next;
               }
           }
-          return;
       }
 
       // 设置导出会话
       DYYYLogVideo(@"创建视频导出会话，使用最高质量编码");
       AVAssetExportSession *exportSession = [[AVAssetExportSession alloc] initWithAsset:composition presetName:AVAssetExportPresetHighestQuality];
-      if (!exportSession) {
-          DYYYLogVideo(@"错误: 创建导出会话失败");
-          if (completion) {
-              dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO);
-              });
-          }
-          return;
-      }
+      if (!exportSession) { respond(NO, @"创建导出会话失败"); return; }
 
       exportSession.videoComposition = videoComposition;
       exportSession.outputURL = [NSURL fileURLWithPath:outputPath];
@@ -2928,72 +2967,23 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 
       // 导出视频
       DYYYLogVideo(@"开始导出视频到: %@", outputPath);
-      [exportSession exportAsynchronouslyWithCompletionHandler:^{
-        for (NSDictionary *segment in mediaSegments) {
-            if ([segment[@"type"] isEqualToString:@"image"]) {
-                NSError *removeError = nil;
-                [[NSFileManager defaultManager] removeItemAtPath:segment[@"path"] error:&removeError];
-                if (removeError) {
-                    DYYYLogVideo(@"清理临时文件失败: %@, 错误: %@", segment[@"path"], removeError);
-                } else {
-                    DYYYLogVideo(@"清理临时图片视频文件: %@", segment[@"path"]);
-                }
-            }
-        }
-        switch (exportSession.status) {
-            case AVAssetExportSessionStatusCompleted: {
-                DYYYLogVideo(@"视频导出成功: %@", outputPath);
-
-                NSDictionary *fileAttrs = [[NSFileManager defaultManager] attributesOfItemAtPath:outputPath error:nil];
-                if (fileAttrs) {
-                    unsigned long long fileSize = [fileAttrs fileSize];
-                    DYYYLogVideo(@"导出视频大小: %.2f MB", fileSize / (1024.0 * 1024.0));
-                }
-
-                if (completion) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                      completion(YES);
-                    });
-                }
-                break;
-            }
-
-            case AVAssetExportSessionStatusFailed: {
-                DYYYLogVideo(@"导出视频失败: %@", exportSession.error);
-                if (completion) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                      completion(NO);
-                    });
-                }
-                break;
-            }
-
-            case AVAssetExportSessionStatusCancelled: {
-                DYYYLogVideo(@"导出视频被取消");
-                if (completion) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                      completion(NO);
-                    });
-                }
-                break;
-            }
-
-            default: {
-                DYYYLogVideo(@"导出视频结束，状态码: %ld", (long)exportSession.status);
-                if (completion) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                      completion(NO);
-                    });
-                }
-                break;
-            }
-        }
-      }];
+      // 发布和启动与取消共用状态锁。清理由外层 finish 在唯一完成回调后统一处理。
+      void (^exportFinished)(void) = ^{
+          @synchronized (state) { [state removeObjectForKey:@"compositionExport"]; }
+          BOOL exported = exportSession.status == AVAssetExportSessionStatusCompleted;
+          if (!exported) DYYYLogVideo(@"导出结束，状态 %ld，错误 %@", (long)exportSession.status, exportSession.error);
+          respond(exported, exported ? nil : @"视频导出失败");
+      };
+      BOOL started = DYYYDownloadPerformIfActive(state, ^{
+          state[@"compositionExport"] = exportSession;
+          [exportSession exportAsynchronouslyWithCompletionHandler:exportFinished];
+      });
+      if (!started) respond(NO, nil);
     });
 }
 
 // 创建从静态图片生成的视频片段
-+ (void)createVideoFromImage:(UIImage *)image duration:(float)duration outputPath:(NSString *)outputPath completion:(void (^)(BOOL success))completion {
++ (void)createVideoFromImage:(UIImage *)image state:(NSMutableDictionary *)state duration:(float)duration outputPath:(NSString *)outputPath completion:(void (^)(BOOL success))completion {
     // 视频尺寸和参数
     CGSize videoSize = CGSizeMake(1080, 1920);
     NSInteger frameRate = 30;
@@ -3001,7 +2991,7 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     NSError *error = nil;
     // 设置视频写入器
     AVAssetWriter *videoWriter = [[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:outputPath] fileType:AVFileTypeMPEG4 error:&error];
-    if (error) {
+    if (error || !videoWriter) {
         NSLog(@"创建视频写入器失败: %@", error);
         if (completion)
             completion(NO);
@@ -3029,15 +3019,22 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:writerInput
                                                                                                                      sourcePixelBufferAttributes:sourcePixelBufferAttributes];
 
+    if (!adaptor || ![videoWriter canAddInput:writerInput] || !DYYYDownloadStateIsActive(state)) {
+        if (completion) completion(NO);
+        return;
+    }
     [videoWriter addInput:writerInput];
-    [videoWriter startWriting];
+    if (![videoWriter startWriting]) {
+        if (completion) completion(NO);
+        return;
+    }
     [videoWriter startSessionAtSourceTime:kCMTimeZero];
 
     // 不再统一缩放图片，只在需要时适配
 
     // 创建上下文并绘制图像
     CVPixelBufferRef pixelBuffer = NULL;
-    CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pixelBuffer);
+    if (adaptor.pixelBufferPool) CVPixelBufferPoolCreatePixelBuffer(NULL, adaptor.pixelBufferPool, &pixelBuffer);
 
     if (pixelBuffer == NULL) {
         // 如果池创建失败，手动创建像素缓冲区
@@ -3050,11 +3047,24 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
         CVPixelBufferCreate(kCFAllocatorDefault, videoSize.width, videoSize.height, kCVPixelFormatType_32ARGB, (__bridge CFDictionaryRef)pixelBufferAttributes, &pixelBuffer);
     }
 
-    CVPixelBufferLockBaseAddress(pixelBuffer, 0);
+    if (!pixelBuffer || CVPixelBufferLockBaseAddress(pixelBuffer, 0) != kCVReturnSuccess) {
+        if (pixelBuffer) CVPixelBufferRelease(pixelBuffer);
+        [videoWriter cancelWriting];
+        if (completion) completion(NO);
+        return;
+    }
     void *pxdata = CVPixelBufferGetBaseAddress(pixelBuffer);
 
     CGColorSpaceRef rgbColorSpace = CGColorSpaceCreateDeviceRGB();
-    CGContextRef context = CGBitmapContextCreate(pxdata, videoSize.width, videoSize.height, 8, CVPixelBufferGetBytesPerRow(pixelBuffer), rgbColorSpace, kCGImageAlphaPremultipliedFirst);
+    CGContextRef context = (pxdata && rgbColorSpace && image.CGImage) ? CGBitmapContextCreate(pxdata, videoSize.width, videoSize.height, 8, CVPixelBufferGetBytesPerRow(pixelBuffer), rgbColorSpace, kCGImageAlphaPremultipliedFirst) : NULL;
+    if (!context) {
+        if (rgbColorSpace) CGColorSpaceRelease(rgbColorSpace);
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, 0);
+        CVPixelBufferRelease(pixelBuffer);
+        [videoWriter cancelWriting];
+        if (completion) completion(NO);
+        return;
+    }
 
     // 填充背景
     CGContextSetFillColorWithColor(context, [UIColor blackColor].CGColor);
@@ -3074,38 +3084,30 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
     // 写入每一帧
     dispatch_queue_t queue = dispatch_queue_create("com.dyyy.videoframe", DISPATCH_QUEUE_SERIAL);
     dispatch_async(queue, ^{
-      BOOL success = YES;
-      for (int i = 0; i < totalFrames; i++) {
-          if (writerInput.readyForMoreMediaData) {
-              CMTime frameTime = CMTimeMake(i, frameRate);
-              success = [adaptor appendPixelBuffer:pixelBuffer withPresentationTime:frameTime];
-              if (!success) {
-                  NSLog(@"无法写入像素缓冲区");
-                  break;
-              }
-          } else {
-              // 如果写入器未准备好，等待
+      // 写入、撤销与释放由这一条队列负责。只在连续无进展时超时，正常长任务不受影响。
+      NSInteger frame = 0;
+      NSProcessInfo *clock = NSProcessInfo.processInfo;
+      NSTimeInterval lastAdvance = clock.systemUptime;
+      while (frame < totalFrames && DYYYDownloadStateIsActive(state) && videoWriter.status == AVAssetWriterStatusWriting) {
+          if (!writerInput.readyForMoreMediaData) {
+              if (clock.systemUptime - lastAdvance >= 30.0) break;
               usleep(10000);
-              i--;
+              continue;
           }
+          if (![adaptor appendPixelBuffer:pixelBuffer withPresentationTime:CMTimeMake(frame, frameRate)]) break;
+          frame++;
+          lastAdvance = clock.systemUptime;
       }
-
-      // 完成视频写入
+      if (frame != totalFrames || !DYYYDownloadStateIsActive(state) || videoWriter.status != AVAssetWriterStatusWriting) {
+          if (videoWriter.status == AVAssetWriterStatusWriting) [videoWriter cancelWriting];
+          CVPixelBufferRelease(pixelBuffer);
+          if (completion) completion(NO);
+          return;
+      }
       [writerInput markAsFinished];
-      [videoWriter finishWritingWithCompletionHandler:^{
-        if (pixelBuffer) {
-            CVPixelBufferRelease(pixelBuffer);
-        }
-
-        if (videoWriter.status == AVAssetWriterStatusCompleted) {
-            if (completion)
-                completion(YES);
-        } else {
-            NSLog(@"写入视频失败: %@", videoWriter.error);
-            if (completion)
-                completion(NO);
-        }
-      }];
+      // 最后一次 append 已返回，释放调用方持有的引用。后续两个出口都不再访问缓冲区。
+      CVPixelBufferRelease(pixelBuffer);
+      DYYYCompositionFinishWriter(state, queue, videoWriter, completion);
     });
 }
 

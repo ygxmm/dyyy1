@@ -20,6 +20,12 @@ for file in \
   "$TESTS/DYYYNowPlayingPolicyTests.m" \
   "$TESTS/check_fullscreen_frame_stability.py" \
   "$TESTS/check_comment_media_paging.py" \
+  "$TESTS/check_r2_cancel.py" \
+  "$TESTS/check_r2_icons.py" \
+  "$TESTS/check_r2_order.py" \
+  "$TESTS/check_r2_log_format.py" \
+  "$TESTS/check_r3_composition.py" \
+  "$ROOT/Sources/Media/DYYYCompositionLifecycle.h" \
   "$ROOT/Sources/Features/DYYYFullscreenGeometry.h" \
   "$ROOT/Sources/Features/DYYYFullscreenGeometry.m" \
   "$FEATURES/DYYYNowPlayingPrivacy.h" \
@@ -55,6 +61,12 @@ python3 "$TESTS/check_fix_ui.py"
 python3 "$TESTS/check_fix_icons.py"
 python3 "$TESTS/check_fix_chrome.py"
 python3 "$TESTS/check_fix_media.py"
+python3 "$TESTS/check_r2_cancel.py"
+python3 "$TESTS/check_r2_icons.py"
+python3 "$TESTS/check_r2_order.py"
+python3 "$TESTS/check_r2_log_format.py"
+python3 "$TESTS/check_r3_batch.py"
+python3 "$TESTS/check_r3_composition.py"
 
 if ! command -v xcrun >/dev/null 2>&1; then
   echo "FAIL xcrun is required; run this test on macOS (e.g. GitHub Actions macos-latest)." >&2

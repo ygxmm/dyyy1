@@ -56,7 +56,8 @@ class MediaContracts(unittest.TestCase):
         self.assertGreater(compose.count('completion('), 0)
         self.assertEqual(compose.count('completion('),
                          compose.count('dispatch_async(dispatch_get_main_queue(), ^{ completion('))
-        self.assertIn('completion:^(BOOL success) { if (stopIfCancelled()) return;', video)
+        self.assertIn('completion:^(BOOL success, NSString *reason) { if (stopIfCancelled()) return; '
+                      'if (!success) { finish(NO, reason ?: @"视频合成失败"); return; }', video)
         self.assertEqual(video.count('creationRequestForAsset'), 1)
         self.assertIn('performChanges:^{ DYYYDownloadPerformIfActive(state, ^{ requested = '
                       '[PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:', video)

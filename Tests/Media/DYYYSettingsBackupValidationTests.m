@@ -193,6 +193,28 @@ int DYYYRunSettingsBackupTransactionTests(void) {
             failures += DYYYBackupCheck(!DYYYCommitSettingsBackup(@{@"DYYYTest": @"new"}, icons, [NSSet set], defaults, identifier, documents, &error), "拒绝单个白名单文件符号链接");
             failures += DYYYBackupCheck(DYYYReadSettingsBackupIcons(documents, &error) == nil, "导出拒绝白名单文件符号链接");
             unlink(target.fileSystemRepresentation);
+            // 6 MiB 的合法私有辅助块插在 IEND 之前，CRC32 覆盖 dyYy 和 6 MiB 的零。
+            // 任意三个文件仍小于 24 MiB，四个连同 PNG 内容超过 24 MiB。
+            if (png.length < 12) return DYYYBackupCheck(NO, "测试 PNG 缺少 IEND");
+            NSMutableData *large = [png mutableCopy];
+            const uint8_t chunk[] = {0, 0x60, 0, 0, 'd', 'y', 'Y', 'y'};
+            const uint8_t crc[] = {0xd8, 0x2b, 0x72, 0x7d};
+            NSMutableData *padding = [NSMutableData dataWithBytes:chunk length:sizeof(chunk)];
+            [padding increaseLengthBy:6 * 1024 * 1024];
+            [padding appendBytes:crc length:sizeof(crc)];
+            [large replaceBytesInRange:NSMakeRange(png.length - 12, 0) withBytes:padding.bytes length:padding.length];
+            NSString *retained = [folder stringByAppendingPathComponent:@"comment.png"];
+            NSString *extra = [folder stringByAppendingPathComponent:@"favorite.png"];
+            NSString *missing = [folder stringByAppendingPathComponent:@"unfavorite.png"];
+            failures += DYYYBackupCheck([large writeToFile:retained atomically:YES] && [large writeToFile:target atomically:YES] &&
+                DYYYReadSettingsBackupIcons(documents, &error).count == 2, "设备两张大图可独立通过校验");
+            failures += DYYYBackupCheck(!DYYYCommitSettingsBackup(@{@"DYYYTest": @"unexpected"}, @{@"favorite.png":large, @"unfavorite.png":large}, [NSSet set], defaults, identifier, documents, &error) && [error.localizedDescription containsString:@"24 MiB"], "保留两张加恢复两张必须拒绝合并超限");
+            failures += DYYYBackupCheck(![fm fileExistsAtPath:extra] && ![fm fileExistsAtPath:missing] && [[NSData dataWithContentsOfFile:target] isEqual:large] && [[NSData dataWithContentsOfFile:retained] isEqual:large] && [[defaults objectForKey:@"DYYYTest"] isEqual:@"old"], "超限时偏好和全部图标不变");
+            failures += DYYYBackupCheck(DYYYCommitSettingsBackup(@{}, @{@"share.png":large, @"favorite.png":large}, [NSSet set], defaults, identifier, documents, &error) && DYYYReadSettingsBackupIcons(documents, &error).count == 3, "同名替换只计一次并可导出");
+            [fm removeItemAtPath:extra error:nil];
+            [@"invalid" writeToFile:retained atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            failures += DYYYBackupCheck(DYYYCommitSettingsBackup(@{@"DYYYTest": @"old"}, @{}, [NSSet set], defaults, identifier, documents, &error) && !error, "仅偏好恢复不校验本地图标");
+            [fm removeItemAtPath:retained error:nil];
             [oldPNG writeToFile:target atomically:YES];
             defaults.failNextSynchronize = YES;
             failures += DYYYBackupCheck(!DYYYCommitSettingsBackup(@{@"DYYYTest": @"new"}, icons, [NSSet setWithObject:@"DYYYHDRModeMigratedV1"], defaults, identifier, documents, &error), "偏好同步失败必须拒绝成功");

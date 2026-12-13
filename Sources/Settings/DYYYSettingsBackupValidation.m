@@ -247,6 +247,47 @@ static BOOL DYYYWriteStagedIcon(int folderFD, const char *name, NSData *data) {
     return valid;
 }
 
+// 导出、选图、整组恢复共用同一套预算。被覆盖的槽只查文件类型，不再计入旧图片。
+static BOOL DYYYScanSettingsIcons(int folderFD, NSDictionary<NSString *, NSData *> *replacements,
+                                  NSMutableDictionary *icons, NSError **error) {
+    NSUInteger total = 0, pixels = 0;
+    for (NSString *name in replacements) {
+        NSData *replacement = replacements[name];
+        if (![replacement isKindOfClass:NSData.class] || !DYYYBackupValidateIcon(replacement, &total, &pixels, error)) return NO;
+    }
+    BOOL valid = YES;
+    NSError *iconError = nil;
+    for (NSString *name in DYYYSettingsBackupIconFileNames()) {
+        @autoreleasepool {
+            struct stat info;
+            if (fstatat(folderFD, name.fileSystemRepresentation, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+                if (errno == ENOENT) continue;
+                return NO;
+            }
+            if (!S_ISREG(info.st_mode)) return NO;
+            if (replacements[name]) continue;
+            int fileFD = openat(folderFD, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (fileFD < 0) return NO;
+            NSMutableData *data = nil;
+            @try {
+                if (fstat(fileFD, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 1 || info.st_size > (off_t)DYYYSettingsBackupMaximumIconBytes) return NO;
+                data = [NSMutableData data];
+                uint8_t buffer[16384];
+                ssize_t count;
+                while ((count = read(fileFD, buffer, sizeof(buffer))) != 0) {
+                    if (count < 0 && errno == EINTR) continue;
+                    if (count < 0 || data.length + (NSUInteger)count > DYYYSettingsBackupMaximumIconBytes) return NO;
+                    [data appendBytes:buffer length:(NSUInteger)count];
+                }
+            } @finally { close(fileFD); }
+            if (!DYYYBackupValidateIcon(data, &total, &pixels, &iconError)) { valid = NO; break; }
+            if (icons) icons[name] = data;
+        }
+    }
+    if (!valid && error) *error = iconError;
+    return valid;
+}
+
 static BOOL DYYYCommitSettingsBackupLocked(NSDictionary<NSString *, id> *settings, NSDictionary<NSString *, NSData *> *icons,
     NSSet<NSString *> *keysToRemove, NSUserDefaults *defaults, NSString *domain, NSURL *documentsURL, NSError **error) {
     if (error) *error = nil;
@@ -293,7 +334,15 @@ static BOOL DYYYCommitSettingsBackupLocked(NSDictionary<NSString *, id> *setting
                     createdFolder = YES;
                     folderFD = openat(documentsFD, "DYYY", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 }
-                if (folderFD < 0 || mkdirat(folderFD, stageFileName, 0700) != 0) break;
+                if (folderFD < 0) break;
+                icons = [[NSDictionary alloc] initWithDictionary:icons copyItems:YES];
+                NSError *mergeError = nil;
+                if (!DYYYScanSettingsIcons(folderFD, icons, nil, &mergeError)) {
+                    NSString *reason = mergeError.localizedDescription ?: @"已有图标无法读取或超出限制";
+                    DYYYBackupFail(error, [@"合并图标失败，未恢复设置或图标：" stringByAppendingString:reason]);
+                    break;
+                }
+                if (mkdirat(folderFD, stageFileName, 0700) != 0) break;
                 stageFD = openat(folderFD, stageFileName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (stageFD < 0) break;
                 // 全部新图片先写入同一文件系统中的专属暂存目录，尚不移动用户图标。
@@ -385,7 +434,7 @@ static BOOL DYYYCommitSettingsBackupLocked(NSDictionary<NSString *, id> *setting
         NSString *message = rollbackOK ? @"恢复失败，已回退本次更改" : (stageFD >= 0 ?
             [NSString stringWithFormat:@"恢复失败且回退不完整，未删除并发用户文件；恢复暂存保留于 DYYY/%@", stageName] :
             @"恢复失败且偏好回退不完整，请检查插件设置");
-        DYYYBackupFail(error, message);
+        if (!rollbackOK || !error || !*error) DYYYBackupFail(error, message);
     }
     return success;
 }
@@ -395,43 +444,6 @@ BOOL DYYYCommitSettingsBackup(NSDictionary<NSString *, id> *settings, NSDictiona
     @synchronized (DYYYValidatedSettingsBackup.class) {
         return DYYYCommitSettingsBackupLocked(settings, icons, keysToRemove, defaults, domain, documentsURL, error);
     }
-}
-
-// 导出检查所有槽。选图先计入待写字节，只检查同名旧文件的类型，避免重复计费或旧图超限无法修复。
-static BOOL DYYYScanSettingsIcons(int folderFD, NSString *target, NSData *replacement, NSMutableDictionary *icons, NSError **error) {
-    NSUInteger total = 0, pixels = 0;
-    if (target && !DYYYBackupValidateIcon(replacement, &total, &pixels, error)) return NO;
-    BOOL valid = YES;
-    NSError *iconError = nil;
-    for (NSString *name in DYYYSettingsBackupIconFileNames()) {
-        @autoreleasepool {
-            struct stat info;
-            if (fstatat(folderFD, name.fileSystemRepresentation, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-                if (errno == ENOENT) continue;
-                return NO;
-            }
-            if (!S_ISREG(info.st_mode)) return NO;
-            if ([name isEqualToString:target]) continue;
-            int fileFD = openat(folderFD, name.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-            if (fileFD < 0) return NO;
-            NSMutableData *data = nil;
-            @try {
-                if (fstat(fileFD, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 1 || info.st_size > (off_t)DYYYSettingsBackupMaximumIconBytes) return NO;
-                data = [NSMutableData data];
-                uint8_t buffer[16384];
-                ssize_t count;
-                while ((count = read(fileFD, buffer, sizeof(buffer))) != 0) {
-                    if (count < 0 && errno == EINTR) continue;
-                    if (count < 0 || data.length + (NSUInteger)count > DYYYSettingsBackupMaximumIconBytes) return NO;
-                    [data appendBytes:buffer length:(NSUInteger)count];
-                }
-            } @finally { close(fileFD); }
-            if (!DYYYBackupValidateIcon(data, &total, &pixels, &iconError)) { valid = NO; break; }
-            if (icons) icons[name] = data;
-        }
-    }
-    if (!valid && error) *error = iconError;
-    return valid;
 }
 
 NSDictionary<NSString *, NSData *> *DYYYReadSettingsBackupIcons(NSURL *documentsURL, NSError **error) {
@@ -447,7 +459,7 @@ NSDictionary<NSString *, NSData *> *DYYYReadSettingsBackupIcons(NSURL *documents
             if (documentsFD < 0) break;
             folderFD = openat(documentsFD, "DYYY", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (folderFD < 0) { valid = errno == ENOENT; break; }
-            valid = DYYYScanSettingsIcons(folderFD, nil, nil, icons, error);
+            valid = DYYYScanSettingsIcons(folderFD, nil, icons, error);
         } while (NO);
     } @catch (__unused NSException *exception) { valid = NO; }
     if (folderFD >= 0) close(folderFD);
@@ -470,7 +482,7 @@ BOOL DYYYSaveSettingsIcon(NSURL *documentsURL, NSString *target, NSData *data, N
             if (documentsFD < 0 || (mkdirat(documentsFD, "DYYY", 0700) != 0 && errno != EEXIST))
                 return DYYYBackupFail(error, @"无法创建图标目录");
             folderFD = openat(documentsFD, "DYYY", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (folderFD < 0 || !DYYYScanSettingsIcons(folderFD, target, data, nil, error)) {
+            if (folderFD < 0 || !DYYYScanSettingsIcons(folderFD, @{target: data}, nil, error)) {
                 if (error && *error) return NO;
                 return DYYYBackupFail(error, @"图标目录或已有图标无效或超限，未保存");
             }

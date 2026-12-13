@@ -21,10 +21,10 @@ for token in ('DYYYSettingsBackupMaximumIconBytes', '24 * 1024 * 1024', '64 * 10
 assert 'if (!DYYYBackupValidateIcon(image, &totalIconBytes, &pixelBudget, error)) return nil;' in validation
 scan = validation.split('static BOOL DYYYScanSettingsIcons(', 1)[1].split('NSDictionary<NSString *, NSData *> *DYYYReadSettingsBackupIcons(', 1)[0]
 assert scan.index('DYYYBackupValidateIcon(replacement, &total, &pixels, error)') < scan.index('for (NSString *name in DYYYSettingsBackupIconFileNames())')
-assert scan.index('S_ISREG') < scan.index('if ([name isEqualToString:target]) continue;') < scan.index('openat(') < scan.index('DYYYBackupValidateIcon(data, &total, &pixels, &iconError)) { valid = NO; break; }')
+assert scan.index('S_ISREG') < scan.index('if (replacements[name]) continue;') < scan.index('openat(') < scan.index('DYYYBackupValidateIcon(data, &total, &pixels, &iconError)) { valid = NO; break; }')
 assert 'return valid;' in scan
 assert 'AT_SYMLINK_NOFOLLOW' in scan and 'O_NOFOLLOW' in scan
-assert 'DYYYScanSettingsIcons(folderFD, nil, nil, icons, error)' in validation
+assert 'DYYYScanSettingsIcons(folderFD, nil, icons, error)' in validation
 save = validation.split('BOOL DYYYSaveSettingsIcon(', 1)[1].split('static NSString *DYYYBackupLegacyString', 1)[0]
 assert save.index('@synchronized') < save.index('containsObject:target') < save.index('DYYYScanSettingsIcons(') < save.index('DYYYWriteStagedIcon(') < save.index('renameat(')
 assert 'unlinkat(folderFD, target' not in save and 'O_NOFOLLOW' in save

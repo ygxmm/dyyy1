@@ -459,60 +459,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         createVideoViewModel.action = ^{
           AWEAwemeModel *awemeModel = self.awemeModel;
 
-          // 收集普通图片URL
-          NSMutableArray *imageURLs = [NSMutableArray array];
-          // 收集实况照片信息（图片URL+视频URL）
-          NSMutableArray *livePhotos = [NSMutableArray array];
-
-          // 获取背景音乐URL
-          NSString *bgmURL = nil;
-          if (awemeModel.music && awemeModel.music.playURL && awemeModel.music.playURL.originURLList.count > 0) {
-              bgmURL = awemeModel.music.playURL.originURLList.firstObject;
-          }
-
-          // 处理所有图片和实况
-          for (AWEImageAlbumImageModel *imageModel in awemeModel.albumImages) {
-              if (imageModel.urlList.count > 0) {
-                  // 查找非.image后缀的URL
-                  NSString *bestURL = nil;
-                  for (NSString *urlString in imageModel.urlList) {
-                      NSURL *url = [NSURL URLWithString:urlString];
-                      NSString *pathExtension = [url.path.lowercaseString pathExtension];
-                      if (![pathExtension isEqualToString:@"image"]) {
-                          bestURL = urlString;
-                          break;
-                      }
-                  }
-
-                  if (!bestURL && imageModel.urlList.count > 0) {
-                      bestURL = imageModel.urlList.firstObject;
-                  }
-
-                  // 如果是实况照片，需要收集图片和视频URL
-                  if (imageModel.clipVideo != nil) {
-                      NSURL *videoURL = [imageModel.clipVideo.playURL getDYYYSrcURLDownload];
-                      if (videoURL) {
-                          [livePhotos addObject:@{@"imageURL" : bestURL, @"videoURL" : videoURL.absoluteString}];
-                      }
-                  } else {
-                      // 普通图片
-                      [imageURLs addObject:bestURL];
-                  }
-              }
-          }
-
-          // 调用视频创建API
-          [DYYYManager createVideoFromMedia:imageURLs
-              livePhotos:livePhotos
-              bgmURL:bgmURL
-              progress:^(NSInteger current, NSInteger total, NSString *status) {
-              }
-              completion:^(BOOL success, NSString *message) {
-                if (success) {
-                } else {
-                    [DYYYUtils showToast:[NSString stringWithFormat:@"视频制作失败: %@", message]];
-                }
-              }];
+          [DYYYManager createVideoFromAlbumImages:awemeModel.albumImages music:awemeModel.music];
 
           AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
           [panelManager dismissWithAnimation:YES completion:nil];
@@ -1004,60 +951,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         createVideoViewModel.action = ^{
           AWEAwemeModel *awemeModel = self.awemeModel;
 
-          // 收集普通图片URL
-          NSMutableArray *imageURLs = [NSMutableArray array];
-          // 收集实况照片信息（图片URL+视频URL）
-          NSMutableArray *livePhotos = [NSMutableArray array];
-
-          // 获取背景音乐URL
-          NSString *bgmURL = nil;
-          if (awemeModel.music && awemeModel.music.playURL && awemeModel.music.playURL.originURLList.count > 0) {
-              bgmURL = awemeModel.music.playURL.originURLList.firstObject;
-          }
-
-          // 处理所有图片和实况
-          for (AWEImageAlbumImageModel *imageModel in awemeModel.albumImages) {
-              if (imageModel.urlList.count > 0) {
-                  // 查找非.image后缀的URL
-                  NSString *bestURL = nil;
-                  for (NSString *urlString in imageModel.urlList) {
-                      NSURL *url = [NSURL URLWithString:urlString];
-                      NSString *pathExtension = [url.path.lowercaseString pathExtension];
-                      if (![pathExtension isEqualToString:@"image"]) {
-                          bestURL = urlString;
-                          break;
-                      }
-                  }
-
-                  if (!bestURL && imageModel.urlList.count > 0) {
-                      bestURL = imageModel.urlList.firstObject;
-                  }
-
-                  // 如果是实况照片，需要收集图片和视频URL
-                  if (imageModel.clipVideo != nil) {
-                      NSURL *videoURL = [imageModel.clipVideo.playURL getDYYYSrcURLDownload];
-                      if (videoURL) {
-                          [livePhotos addObject:@{@"imageURL" : bestURL, @"videoURL" : videoURL.absoluteString}];
-                      }
-                  } else {
-                      // 普通图片
-                      [imageURLs addObject:bestURL];
-                  }
-              }
-          }
-
-          // 调用视频创建API
-          [DYYYManager createVideoFromMedia:imageURLs
-              livePhotos:livePhotos
-              bgmURL:bgmURL
-              progress:^(NSInteger current, NSInteger total, NSString *status) {
-              }
-              completion:^(BOOL success, NSString *message) {
-                if (success) {
-                } else {
-                    [DYYYUtils showToast:[NSString stringWithFormat:@"视频制作失败: %@", message]];
-                }
-              }];
+          [DYYYManager createVideoFromAlbumImages:awemeModel.albumImages music:awemeModel.music];
 
           AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
           [panelManager dismissWithAnimation:YES completion:nil];

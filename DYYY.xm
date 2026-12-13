@@ -22,6 +22,7 @@
 #include <float.h>
 #include <dlfcn.h>
 #include <syslog.h>
+#include <sys/stat.h>
 #include <pthread.h>
 
 #include <dlfcn.h>
@@ -619,33 +620,18 @@ static NSString *DYYYCustomIconFileNameForButtonName(NSString *nameString) {
     return nil;
 }
 
-static UIImage *DYYYLoadCustomImage(NSString *fileName, CGSize targetSize) {
-    if (fileName.length == 0) {
-        return nil;
-    }
+// 原子换图或恢复会改变文件身份。删除时在命中缓存前交回原生图标。
+static NSString *DYYYIconFileVersion(NSString *path) {
+    struct stat info;
+    if (!path.length || lstat(path.fileSystemRepresentation, &info) != 0 || !S_ISREG(info.st_mode)) return nil;
+    return [NSString stringWithFormat:@"%llu:%llu:%lld:%lld:%ld:%lld:%ld",
+            (unsigned long long)info.st_dev, (unsigned long long)info.st_ino, (long long)info.st_size,
+            (long long)info.st_mtimespec.tv_sec, (long)info.st_mtimespec.tv_nsec,
+            (long long)info.st_ctimespec.tv_sec, (long)info.st_ctimespec.tv_nsec];
+}
 
-    static NSCache<NSString *, UIImage *> *imageCache = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-      imageCache = [[NSCache alloc] init];
-      imageCache.name = @"com.dyyy.customIcons.cache";
-    });
-
-    NSString *cacheKey = (targetSize.width > 0.0 && targetSize.height > 0.0) ? [NSString stringWithFormat:@"%@_%0.1f_%0.1f", fileName, targetSize.width, targetSize.height] : fileName;
-
-    UIImage *cachedImage = [imageCache objectForKey:cacheKey];
-    if (cachedImage) {
-        return cachedImage;
-    }
-
-    NSString *fullPath = [DYYYCustomAssetsDirectory() stringByAppendingPathComponent:fileName];
-    UIImage *sourceImage = [UIImage imageWithContentsOfFile:fullPath];
-    if (!sourceImage) {
-        return nil;
-    }
-
+static UIImage *DYYYResizeCustomIcon(UIImage *sourceImage, CGSize targetSize) {
     if (targetSize.width <= 0.0 || targetSize.height <= 0.0) {
-        [imageCache setObject:sourceImage forKey:cacheKey];
         return sourceImage;
     }
 
@@ -659,7 +645,6 @@ static UIImage *DYYYLoadCustomImage(NSString *fileName, CGSize targetSize) {
     CGFloat scale = fmin(widthScale, heightScale);
 
     if (fabs(1.0 - scale) <= FLT_EPSILON) {
-        [imageCache setObject:sourceImage forKey:cacheKey];
         return sourceImage;
     }
 
@@ -669,9 +654,37 @@ static UIImage *DYYYLoadCustomImage(NSString *fileName, CGSize targetSize) {
     UIImage *resizedImage = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
 
-    UIImage *resultImage = resizedImage ?: sourceImage;
-    [imageCache setObject:resultImage forKey:cacheKey];
-    return resultImage;
+    return resizedImage ?: sourceImage;
+}
+
+static UIImage *DYYYLoadCustomImage(NSString *fileName, CGSize targetSize) {
+    if (fileName.length == 0) {
+        return nil;
+    }
+
+    static NSCache<NSString *, UIImage *> *imageCache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+      imageCache = [[NSCache alloc] init];
+      imageCache.countLimit = 24;
+      imageCache.name = @"com.dyyy.customIcons.cache";
+    });
+
+    NSString *fullPath = [DYYYCustomAssetsDirectory() stringByAppendingPathComponent:fileName];
+    for (NSUInteger attempt = 0; attempt < 2; attempt++) {
+        NSString *version = DYYYIconFileVersion(fullPath);
+        if (!version) return nil;
+        NSString *cacheKey = [NSString stringWithFormat:@"%@|%@|%.17g|%.17g", fileName, version,
+                              (double)targetSize.width, (double)targetSize.height];
+        UIImage *cachedImage = [imageCache objectForKey:cacheKey];
+        if (cachedImage) return cachedImage;
+        UIImage *sourceImage = [UIImage imageWithContentsOfFile:fullPath];
+        UIImage *result = sourceImage ? DYYYResizeCustomIcon(sourceImage, targetSize) : nil;
+        if (![version isEqualToString:DYYYIconFileVersion(fullPath)]) continue;
+        if (result) [imageCache setObject:result forKey:cacheKey];
+        return result;
+    }
+    return nil;
 }
 
 static __weak AWEPlayInteractionViewController *dyyyActivePlaybackInteractionController = nil;
@@ -14867,60 +14880,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
                     actionWithTitle:@"制作视频"
                             imgName:nil
                             handler:^{
-                              // 收集普通图片URL
-                              NSMutableArray *imageURLs = [NSMutableArray array];
-                              // 收集实况照片信息（图片URL+视频URL）
-                              NSMutableArray *livePhotos = [NSMutableArray array];
-
-                              // 获取背景音乐URL
-                              NSString *bgmURL = nil;
-                              if (musicModel && musicModel.playURL && musicModel.playURL.originURLList.count > 0) {
-                                  bgmURL = musicModel.playURL.originURLList.firstObject;
-                              }
-
-                              // 处理所有图片和实况
-                              for (AWEImageAlbumImageModel *imageModel in awemeModel.albumImages) {
-                                  if (imageModel.urlList.count > 0) {
-                                      // 查找非.image后缀的URL
-                                      NSString *bestURL = nil;
-                                      for (NSString *urlString in imageModel.urlList) {
-                                          NSURL *url = [NSURL URLWithString:urlString];
-                                          NSString *pathExtension = [url.path.lowercaseString pathExtension];
-                                          if (![pathExtension isEqualToString:@"image"]) {
-                                              bestURL = urlString;
-                                              break;
-                                          }
-                                      }
-
-                                      if (!bestURL && imageModel.urlList.count > 0) {
-                                          bestURL = imageModel.urlList.firstObject;
-                                      }
-
-                                      // 如果是实况照片，需要收集图片和视频URL
-                                      if (imageModel.clipVideo != nil) {
-                                          NSURL *videoURL = [imageModel.clipVideo.playURL getDYYYSrcURLDownload];
-                                          if (videoURL) {
-                                              [livePhotos addObject:@{@"imageURL" : bestURL, @"videoURL" : videoURL.absoluteString}];
-                                          }
-                                      } else {
-                                          // 普通图片
-                                          [imageURLs addObject:bestURL];
-                                      }
-                                  }
-                              }
-
-                              // 调用视频创建API
-                              [DYYYManager createVideoFromMedia:imageURLs
-                                  livePhotos:livePhotos
-                                  bgmURL:bgmURL
-                                  progress:^(NSInteger current, NSInteger total, NSString *status) {
-                                  }
-                                  completion:^(BOOL success, NSString *message) {
-                                    if (success) {
-                                    } else {
-                                        [DYYYUtils showToast:[NSString stringWithFormat:@"视频制作失败: %@", message]];
-                                    }
-                                  }];
+                              [DYYYManager createVideoFromAlbumImages:awemeModel.albumImages music:musicModel];
                             }];
                 [actions addObject:createVideoAction];
             }

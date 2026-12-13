@@ -102,9 +102,12 @@
 /** 批量下载视频和图片资源 */
 + (void)batchDownloadResources:(NSArray *)videos images:(NSArray *)images;
 
+/** 三个制作入口共用同一套选图、原序编号和失败提示。 */
++ (void)createVideoFromAlbumImages:(NSArray<AWEImageAlbumImageModel *> *)images music:(AWEMusicModel *)music;
+
 /**
  * 从多种媒体源创建视频。
- * @param livePhotos 实况照片数组，每项包含图片和视频URL
+ * @param livePhotos 每项含 imageURL、videoURL，可选 index 为该项在本次有效输入中的位置（从零开始）。未传时普通图排在前面。
  */
 + (void)createVideoFromMedia:(NSArray<NSString *> *)imageURLs
                   livePhotos:(NSArray<NSDictionary *> *)livePhotos

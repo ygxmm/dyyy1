@@ -187,7 +187,7 @@ static BOOL DYYYInstallInstanceBOOLHook(Class cls,
     Method existing = class_getInstanceMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少 %@：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 %@：%@",
                   logLabel,
                   NSStringFromSelector(selector),
                   NSStringFromClass(cls));
@@ -216,7 +216,7 @@ static BOOL DYYYInstallInstanceBOOLHook(Class cls,
         IMP superIMP = existingIMP;
         if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
             if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ class_addMethod 失败：%@",
+                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
                       logLabel,
                       NSStringFromClass(cls));
             }
@@ -228,7 +228,7 @@ static BOOL DYYYInstallInstanceBOOLHook(Class cls,
 
     IMP previous = method_setImplementation(existing, replacement);
     if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;
@@ -250,7 +250,7 @@ static BOOL DYYYInstallClassBOOLHook(Class cls,
     Method existing = class_getClassMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少类方法 %@：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少类方法 %@：%@",
                   logLabel,
                   NSStringFromSelector(selector),
                   NSStringFromClass(cls));
@@ -266,7 +266,7 @@ static BOOL DYYYInstallClassBOOLHook(Class cls,
 
     IMP previous = method_setImplementation(existing, replacement);
     if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原类方法 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原类方法 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;
@@ -288,7 +288,7 @@ static BOOL DYYYInstallInstanceSizeHook(Class cls,
     Method existing = class_getInstanceMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少 %@：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 %@：%@",
                   logLabel,
                   NSStringFromSelector(selector),
                   NSStringFromClass(cls));
@@ -317,7 +317,7 @@ static BOOL DYYYInstallInstanceSizeHook(Class cls,
         IMP superIMP = existingIMP;
         if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
             if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ class_addMethod 失败：%@",
+                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
                       logLabel,
                       NSStringFromClass(cls));
             }
@@ -329,7 +329,7 @@ static BOOL DYYYInstallInstanceSizeHook(Class cls,
 
     IMP previous = method_setImplementation(existing, replacement);
     if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;
@@ -351,7 +351,7 @@ static BOOL DYYYInstallInstanceVoidUpdateUIHook(Class cls,
     Method existing = class_getInstanceMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少 %@：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 %@：%@",
                   logLabel,
                   NSStringFromSelector(selector),
                   NSStringFromClass(cls));
@@ -380,7 +380,7 @@ static BOOL DYYYInstallInstanceVoidUpdateUIHook(Class cls,
         IMP superIMP = existingIMP;
         if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
             if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ class_addMethod 失败：%@",
+                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
                       logLabel,
                       NSStringFromClass(cls));
             }
@@ -392,7 +392,7 @@ static BOOL DYYYInstallInstanceVoidUpdateUIHook(Class cls,
 
     IMP previous = method_setImplementation(existing, replacement);
     if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;
@@ -414,7 +414,7 @@ static BOOL DYYYInstallInstanceIMPHook(Class cls,
     Method existing = class_getInstanceMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少 %@：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 %@：%@",
                   logLabel,
                   NSStringFromSelector(selector),
                   NSStringFromClass(cls));
@@ -443,7 +443,7 @@ static BOOL DYYYInstallInstanceIMPHook(Class cls,
         IMP superIMP = existingIMP;
         if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
             if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ class_addMethod 失败：%@",
+                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
                       logLabel,
                       NSStringFromClass(cls));
             }
@@ -455,7 +455,7 @@ static BOOL DYYYInstallInstanceIMPHook(Class cls,
 
     IMP previous = method_setImplementation(existing, replacement);
     if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;
@@ -477,7 +477,7 @@ static BOOL DYYYInstallLayoutSubviewsHook(Class cls,
     Method existing = class_getInstanceMethod(cls, selector);
     if (!existing) {
         if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 缺少 layoutSubviews：%@",
+            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 layoutSubviews：%@",
                   logLabel,
                   NSStringFromClass(cls));
         }
@@ -505,7 +505,7 @@ static BOOL DYYYInstallLayoutSubviewsHook(Class cls,
         IMP superIMP = existingIMP;
         if (!class_addMethod(cls, selector, (IMP)replacement, typeEncoding)) {
             if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ class_addMethod 失败：%@",
+                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
                       logLabel,
                       NSStringFromClass(cls));
             }
@@ -517,7 +517,7 @@ static BOOL DYYYInstallLayoutSubviewsHook(Class cls,
 
     IMP previous = method_setImplementation(existing, (IMP)replacement);
     if (!previous || previous == (IMP)replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %@ 无法保存原 IMP：%@",
+        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
               logLabel,
               NSStringFromClass(cls));
         return NO;

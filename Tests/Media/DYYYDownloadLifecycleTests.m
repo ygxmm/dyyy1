@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <stdio.h>
 #import "DYYYDownloadLifecycle.h"
+#import "DYYYCompositionLifecycle.h"
 
 static int DYYYLifecycleCheck(BOOL passed, const char *meaning) {
     printf("%s download lifecycle: %s\n", passed ? "PASS" : "FAIL", meaning);
@@ -15,10 +16,100 @@ static int DYYYLifecycleCheck(BOOL passed, const char *meaning) {
 - (void)cancel { self.cancelCount++; }
 @end
 
+// 模拟系统写入器；取消不触发回调，测试可单独投递迟到或重复通知。
+@interface DYYYLifecycleTestWriter : NSObject
+@property(nonatomic) AVAssetWriterStatus status;
+@property(nonatomic) NSUInteger cancelCount;
+@property(nonatomic, copy) dispatch_block_t handler;
+@property(nonatomic, strong) NSMutableArray<NSNumber *> *results;
+@end
+@implementation DYYYLifecycleTestWriter
+- (void)finishWritingWithCompletionHandler:(dispatch_block_t)handler {
+    self.status = AVAssetWriterStatusWriting;
+    self.handler = handler;
+}
+- (void)cancelWriting {
+    self.cancelCount++;
+    self.status = AVAssetWriterStatusCancelled;
+}
+- (void)sendStatus:(AVAssetWriterStatus)status {
+    self.status = status;
+    if (self.handler) self.handler();
+}
+@end
+
+static DYYYLifecycleTestWriter *DYYYStartTestWriter(NSMutableDictionary *state, dispatch_queue_t queue) {
+    DYYYLifecycleTestWriter *writer = [DYYYLifecycleTestWriter new];
+    NSMutableArray *results = [NSMutableArray array];
+    writer.results = results;
+    DYYYCompositionFinishWriter(state, queue, (id)writer, ^(BOOL ok) { [results addObject:@(ok)]; });
+    return writer;
+}
+
+static int DYYYRunWriterTests(void) {
+    dispatch_queue_t queue = dispatch_queue_create("DYYY.tests.writer", DISPATCH_QUEUE_SERIAL);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    __block int failures = 0;
+    dispatch_async(queue, ^{
+        NSMutableDictionary *a = DYYYDownloadCreateState(), *b = DYYYDownloadCreateState();
+        DYYYLifecycleTestWriter *silent = DYYYStartTestWriter(a, queue);
+        DYYYLifecycleTestWriter *late = DYYYStartTestWriter(a, queue);
+        DYYYLifecycleTestWriter *normal = DYYYStartTestWriter(b, queue);
+        DYYYLifecycleTestWriter *failed = DYYYStartTestWriter(b, queue);
+        failures += DYYYLifecycleCheck(silent.handler && late.handler && [a[@"compositionWriters"] count] == 2 &&
+            [b[@"compositionWriters"] count] == 2, "同任务的两个写入器分别注册");
+        DYYYDownloadCancelState(a);
+        DYYYCompositionCancelWriters(a);
+        DYYYCompositionCancelWriters(a); // 同一批句柄的重复取消快照
+        [failed sendStatus:AVAssetWriterStatusFailed];
+
+        // 检查点排在上面触发的收尾块之后，不靠延时猜测回调时序。
+        dispatch_async(queue, ^{
+            failures += DYYYLifecycleCheck(silent.cancelCount == 1 && late.cancelCount == 1 &&
+                [silent.results isEqualToArray:@[@NO]] && [late.results isEqualToArray:@[@NO]] &&
+                !a[@"compositionWriters"], "取消即使没有系统回调也各完成一次并清空句柄");
+            failures += DYYYLifecycleCheck(!normal.cancelCount && !failed.cancelCount && !normal.results.count &&
+                [failed.results isEqualToArray:@[@NO]] && [b[@"compositionWriters"] count] == 1,
+                "取消不波及另一任务，写入失败仅移除自身句柄");
+            [late sendStatus:AVAssetWriterStatusCompleted];
+            [normal sendStatus:AVAssetWriterStatusCompleted];
+            [normal sendStatus:AVAssetWriterStatusCompleted];
+            dispatch_async(queue, ^{
+                failures += DYYYLifecycleCheck([late.results isEqualToArray:@[@NO]] && !a[@"compositionWriters"],
+                    "迟到成功不能重复完成或改写取消结果");
+                failures += DYYYLifecycleCheck([normal.results isEqualToArray:@[@YES]] && !b[@"compositionWriters"],
+                    "重复成功通知只交付一次且最后一个句柄已清空");
+                dispatch_semaphore_signal(done);
+            });
+        });
+    });
+    if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0)
+        return DYYYLifecycleCheck(NO, "写入器串行队列收尾超时");
+    return failures;
+}
+
 // 由主 runner 调用；这些用例验证状态与取消原语，不冒充 PhotoKit 端到端测试。
 int DYYYRunDownloadLifecycleTests(void) {
     @autoreleasepool {
-        int failures = 0;
+        int failures = DYYYRunWriterTests();
+        NSDictionary *zero = @{@"index": @0}, *one = @{@"index": @1}, *two = @{@"index": @2};
+        failures += DYYYLifecycleCheck(DYYYCompositionFirstMissingSlot(@[zero, one, two], 3) == NSNotFound, "片段完整");
+        failures += DYYYLifecycleCheck(DYYYCompositionFirstMissingSlot(@[zero, two], 3) == 1 &&
+            DYYYCompositionFirstMissingSlot(@[zero, one], 3) == 2, "定位中间或末尾缺失的片段");
+        failures += DYYYLifecycleCheck(DYYYCompositionFirstMissingSlot(@[zero, zero, two], 3) == 1, "数量相同也不能用重复序号补位");
+
+        CMTimeRange track = CMTimeRangeMake(CMTimeMake(2, 1), CMTimeMake(4, 1));
+        CMTimeRange clipped = DYYYCompositionVideoRange(CMTimeMake(5, 1), track);
+        failures += DYYYLifecycleCheck(CMTimeRangeEqual(clipped, CMTimeRangeMake(track.start, CMTimeMake(3, 1))) &&
+            CMTimeRangeEqual(DYYYCompositionVideoRange(CMTimeMake(8, 1), track), track), "保留非零轨起点并取容器与视频轨交集");
+        failures += DYYYLifecycleCheck(!CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(CMTimeMake(1, 1), track)) &&
+            !CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(CMTimeMake(5, 1), kCMTimeRangeInvalid)) &&
+            !CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(kCMTimeIndefinite, track)), "拒绝无交集、无效轨道或不定时长");
+
+        CMTimeRange shortClip = CMTimeRangeMake(kCMTimeZero, CMTimeMake(1, 100));
+        CMTimeRange oneFrame = CMTimeRangeMake(kCMTimeZero, CMTimeMake(1, 30));
+        failures += DYYYLifecycleCheck(!CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(CMTimeMake(1, 1), shortClip)) &&
+            CMTIMERANGE_IS_VALID(DYYYCompositionVideoRange(CMTimeMake(1, 1), oneFrame)), "拒绝不足一帧的片段，保留整帧边界");
         DYYYDownloadPhase phase = DYYYDownloadPhaseActive;
         failures += DYYYLifecycleCheck(DYYYDownloadIsActive(phase) && !DYYYDownloadWasCancelled(phase), "初态仅为活动态");
         failures += DYYYLifecycleCheck(DYYYDownloadRequestCancellation(&phase), "首次取消必须生效");

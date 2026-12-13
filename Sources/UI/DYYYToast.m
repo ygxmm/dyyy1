@@ -140,8 +140,18 @@
                      }];
 }
 
+- (void)disableCancelTap {
+    self.cancelBlock = nil;
+    for (UIGestureRecognizer *gesture in self.containerView.gestureRecognizers) {
+        if ([gesture isKindOfClass:[UITapGestureRecognizer class]]) gesture.enabled = NO;
+    }
+}
+
 - (void)dismiss {
     void (^dismissBlock)(void) = ^{
+      // Release the task callback and remove the cancellation touch path before
+      // any success, failure, or cancellation animation can leave this view visible.
+      [self disableCancelTap];
       if (self.isCancelled) {
           [self showCancelAnimation:nil];
           return;
@@ -172,10 +182,11 @@
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)gesture {
+    void (^cancel)(void) = self.cancelBlock;
+    if (!cancel) return;
+    [self disableCancelTap];
     self.isCancelled = YES;
-    if (self.cancelBlock) {
-        self.cancelBlock();
-    }
+    cancel();
     [self dismiss];
 }
 
