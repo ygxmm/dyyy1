@@ -2864,6 +2864,15 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
 %end
 
+// Prefer the native title when available. Keep the original medium-video key for 精选.
+static NSString *DYYYVideoTabTitle(AWEHPTopTabItemModel *model) {
+    NSString *title = [model respondsToSelector:@selector(title)] ? model.title : nil;
+    if (![title isKindOfClass:NSString.class] || !title.length) {
+        title = [model respondsToSelector:@selector(channelTitle)] ? model.channelTitle : nil;
+    }
+    return [title isKindOfClass:NSString.class] ? title : nil;
+}
+
 %hook AWEFeedChannelManager
 
 - (void)reloadChannelWithChannelModels:(id)arg1 currentChannelIDList:(id)arg2 reloadType:(id)arg3 selectedChannelID:(id)arg4 {
@@ -2871,7 +2880,6 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
     NSMutableArray *newChannelModels = [NSMutableArray array];
     NSArray *currentChannelIDList = arg2;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
-    NSMutableArray *newCurrentChannelIDList = [NSMutableArray arrayWithArray:currentChannelIDList];
 
     if (!arg1 || !arg2) {
         %orig(arg1, arg2, arg3, arg4);
@@ -2888,6 +2896,9 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         return;
     }
 
+    NSMutableArray *newCurrentChannelIDList = [currentChannelIDList mutableCopy];
+    BOOL hideSelectedVideo = [defaults boolForKey:@"DYYYHideMediumVideo"];
+    BOOL hideLongVideo = [defaults boolForKey:@"DYYYHideLongVideo"];
     for (AWEHPTopTabItemModel *tabItemModel in channelModels) {
         NSString *channelID = tabItemModel.channelID;
         BOOL isHideChannel = NO;
@@ -2918,8 +2929,13 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
             isHideChannel = [defaults boolForKey:@"DYYYHideKidsV2"];
         } else if ([channelID isEqualToString:@"homepage_pad_game"]) {
             isHideChannel = [defaults boolForKey:@"DYYYHideGame"];
-        } else if ([channelID isEqualToString:@"homepage_mediumvideo"]) {
-            isHideChannel = [defaults boolForKey:@"DYYYHideMediumVideo"];
+        } else if ((hideSelectedVideo || hideLongVideo) && [channelID isKindOfClass:NSString.class] && channelID.length) {
+            NSString *title = DYYYVideoTabTitle(tabItemModel);
+            if ([title isEqualToString:@"长视频"]) {
+                isHideChannel = hideLongVideo;
+            } else if ([title isEqualToString:@"精选"] || [channelID isEqualToString:@"homepage_mediumvideo"]) {
+                isHideChannel = hideSelectedVideo;
+            }
         }
 
         if (!isHideChannel) {
@@ -3889,18 +3905,34 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view) {
     }
 }
 
-static void DYYYSetFeedVideoButtonLabelsHidden(UIView *view, BOOL hidden) {
-    if (!view) {
-        return;
+// Only undo an actual visible -> hidden transition made here.
+static void DYYYUpdateOwnedHidden(UIView *view, BOOL hide) {
+    static char ownedKey;
+    BOOL owned = objc_getAssociatedObject(view, &ownedKey) != nil;
+    if (hide && !view.hidden) {
+        objc_setAssociatedObject(view, &ownedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        view.hidden = YES;
+    } else if (!hide && owned) {
+        objc_setAssociatedObject(view, &ownedKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (view.hidden) view.hidden = NO;
     }
+}
 
-    if ([view isKindOfClass:[UILabel class]]) {
-        view.hidden = hidden;
+static void DYYYUpdateButtonLabelTree(UIView *view, BOOL hide, BOOL nested) {
+    for (UIView *child in view.subviews) {
+        if ([child isKindOfClass:UILabel.class]) DYYYUpdateOwnedHidden(child, hide);
+        else if (nested) DYYYUpdateButtonLabelTree(child, hide, YES);
     }
+}
 
-    for (UIView *subview in [view.subviews copy]) {
-        DYYYSetFeedVideoButtonLabelsHidden(subview, hidden);
-    }
+static void DYYYUpdateButtonLabels(UIView *button, BOOL hide, BOOL collect) {
+    static char activeKey;
+    NSNumber *last = objc_getAssociatedObject(button, &activeKey);
+    if (!hide && !last) return;
+    if (last.boolValue && !collect) DYYYUpdateButtonLabelTree(button, NO, YES);
+    if (hide || !last.boolValue || collect) DYYYUpdateButtonLabelTree(button, hide, collect);
+    NSNumber *next = hide ? @(collect) : nil;
+    if (last != next) objc_setAssociatedObject(button, &activeKey, next, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
 static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button) {
@@ -3914,9 +3946,7 @@ static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button) 
         return;
     }
 
-    if (DYYYGetBool(@"DYYYHideCollectLabel")) {
-        DYYYSetFeedVideoButtonLabelsHidden(button, YES);
-    }
+    DYYYUpdateButtonLabels(button, DYYYGetBool(@"DYYYHideCollectLabel"), YES);
 }
 
 static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton *button) {
@@ -4057,40 +4087,15 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
         hideLabel = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideCollectLabel"];
     }
 
-    if (!hideBtn && !hideLabel) {
-        return; // 设置未启用，无需额外处理
-    }
-
     if (hideBtn) {
         if (isCollectButton) {
             DYYYApplyFeedVideoCollectButtonSettingsWithRetry(self);
-            return;
+        } else {
+            [self removeFromSuperview];
         }
-        [self removeFromSuperview];
         return;
     }
-
-    if (isCollectButton && hideLabel) {
-        DYYYSetFeedVideoButtonLabelsHidden(self, YES);
-        return;
-    }
-
-    static char kDYLabelCacheKey;
-    NSArray *cachedLabels = objc_getAssociatedObject(self, &kDYLabelCacheKey);
-    if (!cachedLabels) {
-        NSMutableArray *labels = [NSMutableArray array];
-        for (UIView *subview in self.subviews) {
-            if ([subview isKindOfClass:[UILabel class]]) {
-                [labels addObject:subview];
-            }
-        }
-        cachedLabels = [labels copy];
-        objc_setAssociatedObject(self, &kDYLabelCacheKey, cachedLabels, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    for (UILabel *label in cachedLabels) {
-        label.hidden = hideLabel;
-    }
+    DYYYUpdateButtonLabels(self, hideLabel, isCollectButton);
 }
 
 %end
@@ -8081,10 +8086,9 @@ static void DYYYApplyAvatarFollowPromptSettingsWithRetry(id owner) {
 - (void)layoutSubviews {
     %orig;
 
-    if (DYYYGetBool(@"DYYYHideDanmuButton")) {
-        self.hidden = YES;
-        return;
-    }
+    BOOL hideDanmu = DYYYGetBool(@"DYYYHideDanmuButton");
+    DYYYUpdateOwnedHidden((UIView *)self, hideDanmu);
+    if (hideDanmu) return;
 
     if (DYYYViewIsInsidePlayInteraction(self)) {
         DYYYApplyPlayInteractionElementLayout(self, @"AWEPlayInteractionDanmakuElement");
@@ -10701,11 +10705,8 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 // 隐藏首页直播胶囊
 %hook AWEHPTopTabItemBadgeContentView
 - (void)layoutSubviews {
-    if (DYYYGetBool(@"DYYYHideConcernCapsuleView")) {
-        self.hidden = YES;
-        return;
-    }
     %orig;
+    DYYYUpdateOwnedHidden((UIView *)self, DYYYGetBool(@"DYYYHideTopBarBadge"));
 }
 %end
 

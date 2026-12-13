@@ -4173,7 +4173,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
             @"detail" : @"",
             @"cellType" : @6,
             @"imageName" : @"ic_xmark_outlined_20"},
-          @{@"identifier" : @"DYYYHideMediumVideo",
+          @{@"identifier" : @"DYYYHideLongVideo",
             @"title" : @"移除长视频",
             @"detail" : @"",
             @"cellType" : @6,
@@ -5642,53 +5642,66 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
       NSError *iconError = nil;
       NSDictionary *rawIcons = DYYYReadSettingsBackupIcons([NSURL fileURLWithPath:documentsPath isDirectory:YES], &iconError);
-      if (!rawIcons) {
-          [DYYYUtils showToast:iconError.localizedDescription ?: @"备份失败：图标无法安全读取"];
-          return;
-      }
-      NSMutableDictionary *iconBase64Dict = [NSMutableDictionary dictionary];
-      for (NSString *name in rawIcons) iconBase64Dict[name] = [rawIcons[name] base64EncodedStringWithOptions:0];
+      void (^exportBackup)(NSDictionary *) = ^(NSDictionary *icons) {
+        @try {
+          NSMutableDictionary *iconBase64Dict = [NSMutableDictionary dictionary];
+          for (NSString *name in icons) iconBase64Dict[name] = [icons[name] base64EncodedStringWithOptions:0];
 
-      // 将图标Base64数据添加到备份设置中
-      if (iconBase64Dict.count > 0) {
-          dyyySettings[@"DYYYIconsBase64"] = iconBase64Dict;
-      }
+          // 将图标Base64数据添加到备份设置中
+          if (iconBase64Dict.count > 0) {
+              dyyySettings[@"DYYYIconsBase64"] = iconBase64Dict;
+          }
 
-      // 转换为JSON数据
-      NSError *error = nil;
-      id jsonObject = DYYYJSONSafeObject(dyyySettings);
-      NSData *sortedJsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&error];
-      // 导出沿用旧 JSON 结构，但不能生成恢复入口将拒绝的半有效备份。
-      if (!sortedJsonData || !DYYYValidateSettingsBackupData(sortedJsonData, &error)) {
-          [DYYYUtils showToast:error.localizedDescription ?: @"备份失败：无法序列化设置数据"];
-          return;
-      }
+          // 转换为JSON数据
+          NSError *error = nil;
+          id jsonObject = DYYYJSONSafeObject(dyyySettings);
+          NSData *sortedJsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&error];
+          // 导出沿用旧 JSON 结构，但不能生成恢复入口将拒绝的半有效备份。
+          if (!sortedJsonData || !DYYYValidateSettingsBackupData(sortedJsonData, &error)) {
+              [DYYYUtils showToast:error.localizedDescription ?: @"备份失败：无法序列化设置数据"];
+              return;
+          }
 
-      NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-      [formatter setDateFormat:@"yyyyMMdd_HHmmss"];
-      NSString *timestamp = [formatter stringFromDate:[NSDate date]];
-      NSString *backupFileName = [NSString stringWithFormat:@"DYYY_Backup_%@.json", timestamp];
-      NSString *tempFilePath = [DYYYUtils cachePathForFilename:backupFileName];
-      BOOL success = [sortedJsonData writeToFile:tempFilePath atomically:YES];
-      if (!success) {
-          [DYYYUtils showToast:@"备份失败：无法创建临时文件"];
-          return;
-      }
+          NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+          [formatter setDateFormat:@"yyyyMMdd_HHmmss"];
+          NSString *timestamp = [formatter stringFromDate:[NSDate date]];
+          NSString *backupFileName = [NSString stringWithFormat:@"DYYY_%@_%@.json", icons ? @"Backup" : @"SettingsOnly", timestamp];
+          NSString *tempFilePath = [DYYYUtils cachePathForFilename:backupFileName];
+          BOOL success = [sortedJsonData writeToFile:tempFilePath atomically:YES];
+          if (!success) {
+              [DYYYUtils showToast:@"备份失败：无法创建临时文件"];
+              return;
+          }
 
-      // 创建文档选择器让用户选择保存位置
-      NSURL *tempFileURL = [NSURL fileURLWithPath:tempFilePath];
-      UIDocumentPickerViewController *documentPicker = [[UIDocumentPickerViewController alloc] initWithURLs:@[ tempFileURL ] inMode:UIDocumentPickerModeExportToService];
-      DYYYBackupPickerDelegate *pickerDelegate = [[DYYYBackupPickerDelegate alloc] init];
-      pickerDelegate.tempFilePath = tempFilePath; // 设置临时文件路径
-      pickerDelegate.completionBlock = ^(NSURL *url) {
-        // 备份成功
-        [DYYYUtils showToast:@"备份成功"];
+          // 创建文档选择器让用户选择保存位置
+          NSURL *tempFileURL = [NSURL fileURLWithPath:tempFilePath];
+          UIDocumentPickerViewController *documentPicker = [[UIDocumentPickerViewController alloc] initWithURLs:@[ tempFileURL ] inMode:UIDocumentPickerModeExportToService];
+          DYYYBackupPickerDelegate *pickerDelegate = [[DYYYBackupPickerDelegate alloc] init];
+          pickerDelegate.tempFilePath = tempFilePath; // 设置临时文件路径
+          pickerDelegate.completionBlock = ^(NSURL *url) {
+            // 备份成功
+            [DYYYUtils showToast:(icons ? @"备份成功" : @"设置已备份（不含图标）")];
+          };
+          static char kDYYYBackupPickerDelegateKey;
+          documentPicker.delegate = pickerDelegate;
+          objc_setAssociatedObject(documentPicker, &kDYYYBackupPickerDelegateKey, pickerDelegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+          UIViewController *topVC = topView();
+          [topVC presentViewController:documentPicker animated:YES completion:nil];
+        } @catch (__unused NSException *exception) {
+          [DYYYUtils showToast:@"备份失败：序列化设置异常"];
+        }
       };
-      static char kDYYYBackupPickerDelegateKey;
-      documentPicker.delegate = pickerDelegate;
-      objc_setAssociatedObject(documentPicker, &kDYYYBackupPickerDelegateKey, pickerDelegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-      UIViewController *topVC = topView();
-      [topVC presentViewController:documentPicker animated:YES completion:nil];
+      if (rawIcons) {
+          exportBackup(rawIcons);
+      } else {
+          NSString *message = [NSString stringWithFormat:@"%@。可仅备份设置，原图标会保留在设备上。", iconError.localizedDescription ?: @"无法读取自定义图标"];
+          UIAlertController *prompt = [UIAlertController alertControllerWithTitle:@"无法备份图标" message:message preferredStyle:UIAlertControllerStyleAlert];
+          [prompt addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+          [prompt addAction:[UIAlertAction actionWithTitle:@"仅备份设置" style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *action) {
+              exportBackup(nil);
+          }]];
+          [topView() presentViewController:prompt animated:YES completion:nil];
+      }
       } @catch (__unused NSException *exception) {
           [DYYYUtils showToast:@"备份失败：读取或序列化设置异常"];
       }

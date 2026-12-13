@@ -1,4 +1,5 @@
 #import "DYYYSettingsHelper.h"
+#import "DYYYSettingsBackupValidation.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import "DYYYConstants.h"
@@ -569,9 +570,7 @@ static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename
       }
 
       dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-        NSString *dyyyFolderPath = [documentsPath stringByAppendingPathComponent:@"DYYY"];
-        NSString *imagePath = [dyyyFolderPath stringByAppendingPathComponent:targetFilename];
+        NSURL *documentsURL = [NSFileManager.defaultManager URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
         NSData *imageData = [NSData dataWithContentsOfURL:originalImageURL];
 
         if (!imageData) {
@@ -581,11 +580,6 @@ static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename
             return;
         }
 
-        NSFileManager *fileManager = [NSFileManager defaultManager];
-        if (![fileManager fileExistsAtPath:dyyyFolderPath]) {
-            [fileManager createDirectoryAtPath:dyyyFolderPath withIntermediateDirectories:YES attributes:nil error:nil];
-        }
-
         const char *bytes = (const char *)imageData.bytes;
         BOOL isGIF = (imageData.length >= 6 && (memcmp(bytes, "GIF87a", 6) == 0 || memcmp(bytes, "GIF89a", 6) == 0));
         if (!isGIF) {
@@ -593,14 +587,15 @@ static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename
             imageData = selectedImage ? UIImagePNGRepresentation(selectedImage) : nil;
         }
 
-        BOOL writeSuccess = imageData && [imageData writeToFile:imagePath atomically:YES];
+        NSError *error = nil;
+        BOOL writeSuccess = documentsURL && imageData && DYYYSaveSettingsIcon(documentsURL, targetFilename, imageData, &error);
         dispatch_async(dispatch_get_main_queue(), ^{
           AWESettingItemModel *strongItem = weakItem;
           if (writeSuccess) {
               strongItem.detail = @"已设置";
               [strongItem refreshCell];
           } else {
-              [DYYYUtils showToast:@"保存图标失败"];
+              [DYYYUtils showToast:error.localizedDescription ?: @"保存图标失败"];
           }
         });
       });

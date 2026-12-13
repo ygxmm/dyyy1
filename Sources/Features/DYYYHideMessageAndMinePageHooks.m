@@ -39,46 +39,79 @@ static BOOL DYYYHideMineAICreationEnabled(void) {
     return DYYYGetBool(kDYYYHideMineAICreationKey);
 }
 
-static void DYYYHideChromeView(UIView *view) {
-    if (![view isKindOfClass:[UIView class]]) {
-        return;
-    }
-    view.hidden = YES;
-    view.alpha = 0.0;
-    view.userInteractionEnabled = NO;
-    view.accessibilityElementsHidden = YES;
+@interface DYYYMineChromeBinding : NSObject
+@property(nonatomic, weak) id owner;
+@property(nonatomic) BOOL avatar;
+@property(nonatomic) BOOL originalHidden;
+@end
+@implementation DYYYMineChromeBinding
+@end
+
+// 以目标对象身份登记，owner 不强持有。仅在主线程读写；不缓存宿主数据或容器层级。
+static NSMapTable<id, DYYYMineChromeBinding *> *gDYYYMineBindings;
+
+static NSNumber *DYYYMineHidden(id target) {
+    if ([target isKindOfClass:UIView.class]) return @([(UIView *)target isHidden]);
+    // 虚拟节点也必须可读回真实值，只有 setter 的节点不能安全覆盖。
+    if (![target respondsToSelector:@selector(setHidden:)] ||
+        (![target respondsToSelector:@selector(isHidden)] && ![target respondsToSelector:@selector(hidden)])) return nil;
+    id value = [target valueForKey:@"hidden"];
+    return [value isKindOfClass:NSNumber.class] ? value : nil;
 }
 
-static void DYYYHideProfileStoryPublishButton(id owner) {
-    if (!owner) {
-        return;
-    }
-    UIButton *publishButton = nil;
+static void DYYYReleaseMineTarget(id target, DYYYMineChromeBinding *binding) {
+    if (!binding || [gDYYYMineBindings objectForKey:target] != binding) return;
+    [gDYYYMineBindings removeObjectForKey:target];
     @try {
-        id value = [owner valueForKey:@"story25PublishButton"];
-        if ([value isKindOfClass:[UIButton class]]) {
-            publishButton = value;
+        if (DYYYMineHidden(target).boolValue) [target setValue:@(binding.originalHidden) forKey:@"hidden"];
+    } @catch (__unused NSException *exception) {}
+}
+
+static id DYYYMineTarget(id owner, BOOL avatar) {
+    @try {
+        id target = [owner valueForKey:(avatar ? @"story25PublishButton" : @"containerNode")];
+        return avatar && ![target isKindOfClass:UIButton.class] ? nil : target;
+    } @catch (__unused NSException *exception) { return nil; }
+}
+
+static void DYYYReleaseMineChrome(id owner, BOOL avatar) {
+    if (!NSThread.isMainThread || !gDYYYMineBindings.count) return;
+    id incoming = owner ? DYYYMineTarget(owner, avatar) : nil;
+    for (id target in gDYYYMineBindings.keyEnumerator.allObjects) {
+        DYYYMineChromeBinding *binding = [gDYYYMineBindings objectForKey:target];
+        if (!binding || binding.avatar != avatar) continue;
+        if (owner && binding.owner != owner && target != incoming) continue;
+        // 设置通知可能晚于换绑。此时只撤销登记，不改写已归属其他组件的节点。
+        if (!owner && DYYYMineTarget(binding.owner, avatar) != target) {
+            [gDYYYMineBindings removeObjectForKey:target];
+            continue;
         }
-    } @catch (__unused NSException *exception) {
-    }
-    if (publishButton) {
-        DYYYHideChromeView(publishButton);
+        DYYYReleaseMineTarget(target, binding);
     }
 }
 
-static void DYYYHideGenericOperationComponentChrome(id owner) {
-    if (!owner) {
-        return;
-    }
+static void DYYYApplyMineChrome(id owner, BOOL avatar) {
+    if (!NSThread.isMainThread || !owner) return;
     @try {
-        id containerNode = [owner valueForKey:@"containerNode"];
-        if ([containerNode isKindOfClass:[UIView class]]) {
-            DYYYHideChromeView((UIView *)containerNode);
-        } else if (containerNode && [containerNode respondsToSelector:@selector(setHidden:)]) {
-            [containerNode setValue:@YES forKey:@"hidden"];
+        if (!(avatar ? DYYYHideMineAvatarPlusEnabled() : DYYYHideMineAICreationEnabled())) return;
+        id target = DYYYMineTarget(owner, avatar);
+        if (!target) return;
+        DYYYMineChromeBinding *prior = [gDYYYMineBindings objectForKey:target];
+        // 新 owner 已完成原生更新，不能把旧 owner 的快照回放到它身上。
+        if (prior && prior.owner != owner) [gDYYYMineBindings removeObjectForKey:target];
+        NSNumber *hidden = DYYYMineHidden(target);
+        if (!hidden || hidden.boolValue) return;
+        if (!gDYYYMineBindings) {
+            gDYYYMineBindings = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                                    valueOptions:NSPointerFunctionsStrongMemory];
         }
-    } @catch (__unused NSException *exception) {
-    }
+        DYYYMineChromeBinding *binding = [DYYYMineChromeBinding new];
+        binding.owner = owner;
+        binding.avatar = avatar;
+        binding.originalHidden = hidden.boolValue;
+        [gDYYYMineBindings setObject:binding forKey:target];
+        [target setValue:@YES forKey:@"hidden"];
+    } @catch (__unused NSException *exception) {}
 }
 
 #pragma mark - Replacements
@@ -114,12 +147,11 @@ static BOOL DYYYProfileStoryPublishCanShow(id self, SEL _cmd) {
 }
 
 static void DYYYProfileStoryPublishUpdateUI(id self, SEL _cmd, UIView *containerView, UIView *anchorView) {
+    DYYYReleaseMineChrome(self, YES);
     if (gOrigProfileStoryPublishUpdateUI) {
         gOrigProfileStoryPublishUpdateUI(self, _cmd, containerView, anchorView);
     }
-    if (DYYYHideMineAvatarPlusEnabled()) {
-        DYYYHideProfileStoryPublishButton(self);
-    }
+    DYYYApplyMineChrome(self, YES);
 }
 
 static id DYYYGenericOperationBuildVirtualView(id self, SEL _cmd, id data) {
@@ -133,12 +165,11 @@ static id DYYYGenericOperationBuildVirtualView(id self, SEL _cmd, id data) {
 }
 
 static void DYYYGenericOperationUpdateComponentData(id self, SEL _cmd, id data) {
+    DYYYReleaseMineChrome(self, NO);
     if (gOrigGenericOperationUpdateComponentData) {
         gOrigGenericOperationUpdateComponentData(self, _cmd, data);
     }
-    if (DYYYHideMineAICreationEnabled()) {
-        DYYYHideGenericOperationComponentChrome(self);
-    }
+    DYYYApplyMineChrome(self, NO);
 }
 
 #pragma mark - Install
@@ -500,6 +531,16 @@ void DYYYStartHideMessageAndMinePageHooks(void) {
     if (!atomic_compare_exchange_strong(&gDYYYHideMessageAndMinePageHooksStarted, &expected, true)) {
         return;
     }
+
+    [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
+                                                    object:NSUserDefaults.standardUserDefaults
+                                                     queue:nil usingBlock:^(__unused NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gDYYYMineBindings.count) return;
+            if (!DYYYHideMineAvatarPlusEnabled()) DYYYReleaseMineChrome(nil, YES);
+            if (!DYYYHideMineAICreationEnabled()) DYYYReleaseMineChrome(nil, NO);
+        });
+    }];
 
     NSUInteger installed = 0;
 

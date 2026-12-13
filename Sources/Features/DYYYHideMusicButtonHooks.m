@@ -37,12 +37,26 @@ static BOOL DYYYShouldHideCancelMuteChrome(void) {
     return DYYYHideMusicButtonEnabled() || DYYYGetBool(kDYYYHideCancelMuteKey);
 }
 
-static void DYYYRemoveMusicChromeView(UIView *view) {
-    if (![view isKindOfClass:[UIView class]]) {
+// 只登记确实由本功能改动的实例。弱键不延长视图生命周期，也不按 isEqual: 合并复用对象。
+static NSMapTable<UIView *, NSNumber *> *gDYYYMusicOriginalHidden;
+
+static void DYYYSetMusicChromeHidden(UIView *view, BOOL hide) {
+    if (!NSThread.isMainThread || ![view isKindOfClass:[UIView class]]) return;
+    NSNumber *original = [gDYYYMusicOriginalHidden objectForKey:view];
+    if (!hide) {
+        if (!original) return;
+        [gDYYYMusicOriginalHidden removeObjectForKey:view];
+        if (view.hidden) view.hidden = original.boolValue;
         return;
     }
+    BOOL wasHidden = view.hidden;
+    if (wasHidden) return; // 不认领宿主已隐藏的视图，也不覆盖首次快照。
+    if (!gDYYYMusicOriginalHidden) {
+        gDYYYMusicOriginalHidden = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                                      valueOptions:NSPointerFunctionsStrongMemory];
+    }
+    [gDYYYMusicOriginalHidden setObject:@(wasHidden) forKey:view];
     view.hidden = YES;
-    [view removeFromSuperview];
 }
 
 static BOOL DYYYClassNameMatchesMusicContainer(NSString *className) {
@@ -82,44 +96,36 @@ static BOOL DYYYMusicCoverAccessibilityShouldHide(NSString *accessibilityLabel) 
 }
 
 static void DYYYHideMusicCoverButtonIfNeeded(UIView *button) {
-    if (!DYYYHideMusicButtonEnabled() || ![button isKindOfClass:[UIView class]]) {
-        return;
-    }
-
-    UIView *container = DYYYNearestMusicContainerView(button);
-    if (container) {
-        DYYYRemoveMusicChromeView(container);
-        return;
-    }
-
-    NSString *accessibilityLabel = nil;
-    if ([button respondsToSelector:@selector(accessibilityLabel)]) {
-        accessibilityLabel = button.accessibilityLabel;
-    }
-    if (!DYYYMusicCoverAccessibilityShouldHide(accessibilityLabel)) {
-        return;
-    }
-
-    UIView *parent = button.superview;
-    if (parent) {
-        DYYYRemoveMusicChromeView(parent);
-    } else {
-        DYYYRemoveMusicChromeView(button);
-    }
+    if (!NSThread.isMainThread || ![button isKindOfClass:[UIView class]]) return;
+    BOOL enabled = DYYYHideMusicButtonEnabled() && object_getClass(button) == objc_getClass("AWEMusicCoverButton");
+    UIView *container = enabled ? DYYYNearestMusicContainerView(button) : nil;
+    // 无已知容器时只处理封面自身。复用后进入容器或标签改变时，释放旧的按钮覆盖。
+    BOOL fallback = enabled && !container && DYYYMusicCoverAccessibilityShouldHide(button.accessibilityLabel);
+    DYYYSetMusicChromeHidden(button, fallback);
+    if (container) DYYYSetMusicChromeHidden(container, YES);
 }
 
 static void DYYYHideMusicContainerIfNeeded(UIView *view) {
-    if (!DYYYHideMusicButtonEnabled()) {
-        return;
-    }
-    DYYYRemoveMusicChromeView(view);
+    DYYYSetMusicChromeHidden(view, DYYYHideMusicButtonEnabled() &&
+                            DYYYClassNameMatchesMusicContainer(NSStringFromClass(object_getClass(view))));
+}
+
+static BOOL DYYYIsCancelMuteView(UIView *view) {
+    Class cls = object_getClass(view);
+    return cls == objc_getClass("AFDCancelMuteAwemeView") || cls == objc_getClass("AWELiveCancelMuteAwemeView");
 }
 
 static void DYYYHideCancelMuteViewIfNeeded(UIView *view) {
-    if (!DYYYShouldHideCancelMuteChrome()) {
-        return;
+    DYYYSetMusicChromeHidden(view, DYYYShouldHideCancelMuteChrome() && DYYYIsCancelMuteView(view));
+}
+
+static void DYYYReleaseDisabledMusicChrome(void) {
+    if (!gDYYYMusicOriginalHidden.count || DYYYHideMusicButtonEnabled()) return;
+    BOOL keepMute = DYYYShouldHideCancelMuteChrome();
+    for (UIView *view in gDYYYMusicOriginalHidden.keyEnumerator.allObjects) {
+        if (keepMute && DYYYIsCancelMuteView(view)) continue;
+        DYYYSetMusicChromeHidden(view, NO);
     }
-    DYYYRemoveMusicChromeView(view);
 }
 
 #pragma mark - Replacements
@@ -245,6 +251,12 @@ void DYYYStartHideMusicButtonHooks(void) {
     if (!atomic_compare_exchange_strong(&gDYYYHideMusicButtonHooksStarted, &expected, true)) {
         return;
     }
+
+    [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
+                                                    object:NSUserDefaults.standardUserDefaults
+                                                     queue:nil usingBlock:^(__unused NSNotification *note) {
+        dispatch_async(dispatch_get_main_queue(), ^{ DYYYReleaseDisabledMusicChrome(); });
+    }];
 
     DYYYHideMusicLayoutHookSpec specs[] = {
         {"AWEMusicCoverButton", &gOrigMusicCoverButtonLayout, DYYYMusicCoverButtonLayoutSubviews, YES},

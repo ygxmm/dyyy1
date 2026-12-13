@@ -35,4 +35,7 @@ FOUNDATION_EXPORT BOOL DYYYCommitSettingsBackup(NSDictionary<NSString *, id> *se
 // 导出只读取规范目录下的白名单普通文件，拒绝目录/文件符号链接及超限图片。
 FOUNDATION_EXPORT NSDictionary<NSString *, NSData *> *_Nullable DYYYReadSettingsBackupIcons(NSURL *documentsURL, NSError * _Nullable * _Nullable error);
 
+// 选图仅在替换后的整组图标可备份时原子写入，允许修复同名旧图超限。
+FOUNDATION_EXPORT BOOL DYYYSaveSettingsIcon(NSURL *documentsURL, NSString *target, NSData *data, NSError * _Nullable * _Nullable error);
+
 NS_ASSUME_NONNULL_END
