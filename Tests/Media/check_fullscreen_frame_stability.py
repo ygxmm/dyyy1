@@ -152,6 +152,9 @@ check(recommended_classifier is not None and
       '推荐专属早退仍仅限 homepage_hot')
 
 interaction_hook = re.search(r'^%hook AWEPlayInteractionViewController\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+interaction_hook_bodies = re.findall(r'(?ms)^%hook AWEPlayInteractionViewController\s*(.*?)^%end\s*$', xm)
+interaction_layout_hook_count = sum(len(re.findall(r'-\s*\(void\)\s*viewDidLayoutSubviews\s*\{', body))
+                                   for body in interaction_hook_bodies)
 interaction_layout = (re.search(r'-\s*\(void\)\s*viewDidLayoutSubviews\s*\{(.*?)^\}',
                                 interaction_hook.group(1), re.M | re.S)
                       if interaction_hook else None)
@@ -181,7 +184,7 @@ post_layout_refresh = ('DYYYHideVideoAIParseBar(self.view);' in interaction_layo
                        'DYYYEnsureFloatSpeedButton(self);' in interaction_layout_body and
                        interaction_layout_body.index('DYYYHideVideoAIParseBar(self.view);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;') and
                        interaction_layout_body.index('DYYYEnsureFloatSpeedButton(self);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;'))
-check(interaction_hook is not None and len(re.findall(r'^%hook AWEPlayInteractionViewController\s*$', xm, re.M)) == 1 and
+check(interaction_hook is not None and interaction_layout_hook_count == 1 and
       interaction_layout is not None,
       'AWEPlayInteractionViewController 保留唯一 viewDidLayoutSubviews 入口')
 check(use_home_feed_fullscreen is not None and home_feed_gate is not None and

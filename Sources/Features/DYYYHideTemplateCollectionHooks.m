@@ -9,7 +9,6 @@
 
 static NSString *const kDYYYHideTemplateVideoKey = @"DYYYHideTemplateVideo";
 static NSString *const kDYYYHideTemplatePlayletKey = @"DYYYHideTemplatePlaylet";
-static NSString *const kDYYYHideCommentViewsKey = @"DYYYHideCommentViews";
 static NSString *const kDYYYShowPlayletModuleServiceClassName = @"AWEShowPlayletModuleService";
 static NSString *const kDYYYCommentVCHeaderBarManagerClassName = @"AWECommentVCHederBarManager";
 static NSString *const kDYYYCommentContainerInnerViewHolderClassName =
@@ -54,10 +53,6 @@ static BOOL DYYYHideTemplatePlayletEnabled(void) {
 
 static BOOL DYYYHideTemplateCollectionCommentHeaderEnabled(void) {
     return DYYYHideTemplateVideoEnabled() || DYYYHideTemplatePlayletEnabled();
-}
-
-static BOOL DYYYHideCommentViewsEnabled(void) {
-    return DYYYGetBool(kDYYYHideCommentViewsKey);
 }
 
 static Class DYYYResolveSwiftClass(NSString *moduleClassName, NSString *mangledClassName) {
@@ -204,7 +199,7 @@ static void DYYYApplyTemplateCollectionCountOnlyHeaderLayout(id holder) {
 }
 
 static void DYYYApplyHiddenCommentViewsCountOnlyHeaderLayout(id holder) {
-    if (!holder || !DYYYHideCommentViewsEnabled()) {
+    if (!holder || !DYYYGetBool(@"DYYYHideCommentViews")) {
         return;
     }
 

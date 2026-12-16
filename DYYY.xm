@@ -25,8 +25,6 @@
 #include <sys/stat.h>
 #include <pthread.h>
 
-#include <dlfcn.h>
-
 // ============================================================
 // 运行时 / 第三方
 // ============================================================
@@ -139,25 +137,6 @@ static CGFloat originalTabBarHeight = kInvalidHeight;
 // v590: 全屏几何异步归位。绝不能在 viewDidLayoutSubviews 里同步改 frame：
 // 改 frame 会再次触发自身 layout，形成 self -> layout -> frame -> layout 死循环，
 // 主线程被堵死后由 Watchdog 以 0x8BADF00D 强杀。
-static char kDYYYAsyncFramePendingKey;
-static char kDYYYAsyncFrameTimeKey;
-static char kDYYYRotationRetryKey;
-
-
-// v596: 详情页是纵向分页器（AWEAwemeDetailTableViewController）。
-// 判断“当前这一页”是视频还是图文，必须读分页器的 currentDisplayingAweme，
-// 不能读某个 cell/player 自己的 model —— 那可能是预加载的下一页。
-static UIViewController *DYYYDetailPagerForController(UIViewController *vc) {
-    UIViewController *p = vc;
-    int depth = 0;
-    while (p && depth < 6) {
-        if ([p isKindOfClass:NSClassFromString(@"AWEAwemeDetailTableViewController")]) return p;
-        p = p.parentViewController;
-        depth++;
-    }
-    return nil;
-}
-
 
 // 只处理“详情页 / 全屏 feed”的大画面：全宽且高度 >= 屏高 70%。
 // 搜索列表里的小卡片不满足，直接放行，避免被误拉满。
@@ -201,27 +180,7 @@ static NSURL *DYYYLoginBypassURLByReplacingBundleIdentifier(NSURL *url) {
     return [DYYYLoginBypassManager URLByReplacingTargetBundleIdentifiers:url];
 }
 
-//
-//  DYYY 卡死探针（v750）
-//  目的：主线程被 watchdog 判定超时之前（约 10s），把「最后 256 次钩子进出」和
-//        「主线程当前 PC/LR」写到 Documents/dyyy_hang.log，用来定位是哪条链路在疯狂重排。
-//
-//  设计约束：
-//  1. 记录点必须是常数时间、无内存分配、无锁 —— 只做一次原子自增 + 定长数组写入；
-//  2. 心跳由主队列每 250ms 更新，后台队列每 500ms 检查；超过 2.5s 没心跳视为卡住；
-//  3. 只在卡住时写文件，正常使用零 I/O。
-//
-
 %group DYYYLoginBypassCore
-
-// ===== DYYY 统一日志（变参，动态沙盒路径）=====
-static NSString *DYYYLogPath(void) {
-    NSString *home = NSHomeDirectory();
-    if (home.length == 0) return nil;
-    return [[home stringByAppendingPathComponent:@"Documents"]
-            stringByAppendingPathComponent:@"dyyy_fs.log"];
-}
-
 
 %hook NSBundle
 - (NSString *)bundleIdentifier {
@@ -1953,29 +1912,84 @@ static BOOL DYYYTryBlockPrivacyNetworkRequest(NSString *URLString, id completion
     return %orig;
 }
 
+%end
+
+// Legacy-only AWENetworkService selectors are each initialized only when their
+// exact class method exists, so partial older APIs never install absent hooks.
+%group DYYYAWENetworkServiceLegacyRequestWithMethod
+%hook AWENetworkService
 + (id)requestWithURLString:(NSString *)URLString params:(id)params method:(id)method completion:(id)completion {
     if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
         return nil;
     }
     return %orig;
 }
+%end
+%end
 
+%group DYYYAWENetworkServiceLegacyPostHeaderField
+%hook AWENetworkService
 + (id)postWithURLString:(NSString *)URLString params:(id)params headerField:(id)headerField completion:(id)completion {
     if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
         return nil;
     }
     return %orig;
 }
+%end
+%end
 
+%group DYYYAWENetworkServiceLegacyGetHeaderField
+%hook AWENetworkService
 + (id)getWithURLString:(NSString *)URLString params:(id)params headerField:(id)headerField completion:(id)completion {
     if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
         return nil;
     }
     return %orig;
 }
-
+%end
 %end
 
+// Aweme 41.5 declares the headers: class-method routes. Keep each route
+// independently guarded so a partially exposed API can install safely.
+%group DYYYAWENetworkServiceHeadersPost
+%hook AWENetworkService
++ (id)postWithURLString:(NSString *)URLString params:(id)params headers:(id)headers completion:(id)completion {
+    if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+%end
+
+%group DYYYAWENetworkServiceHeadersGet
+%hook AWENetworkService
++ (id)getWithURLString:(NSString *)URLString params:(id)params headers:(id)headers completion:(id)completion {
+    if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+%end
+
+// Aweme 41.5 also exposes a distinct GET signature with a timeout argument.
+%group DYYYAWENetworkServiceHeadersTimeoutGet
+%hook AWENetworkService
++ (id)getWithURLString:(NSString *)URLString params:(id)params headers:(id)headers timeout:(double)timeout completion:(id)completion {
+    if (DYYYTryBlockPrivacyNetworkRequest(URLString, completion)) {
+        return nil;
+    }
+    return %orig;
+}
+%end
+%end
+
+
+// Upstream Aweme 41.5 dump omits these legacy TTNetworkManager entry points;
+// the checked-in AwemeHeaders.h retains declarations for compatibility. Installation
+// still requires all three exact methods to exist on the runtime class.
+%group DYYYTTNetworkManagerPrivacyLegacy
 %hook TTNetworkManager
 
 - (id)requestForJSONWithURL:(NSString *)url
@@ -2021,6 +2035,8 @@ static BOOL DYYYTryBlockPrivacyNetworkRequest(NSString *URLString, id completion
 }
 
 %end
+%end
+
 
 static BOOL DYYYShouldSkipPrivacyRecordTaskStart(id task) {
     BOOL shouldBlock = [DYYYPrivacyRecordUploadGuard isTaskMarkedForBlocking:task] ||
@@ -8537,7 +8553,8 @@ static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
 }
 %end
 
-// 隐藏朋友"关注/不关注"按钮
+// 旧版朋友“关注/不关注”入口：仅当旧类与 selector 实际存在时安装。
+%group DYYYHideFamiliarLegacy
 %hook AWEFeedUnfollowFamiliarFollowAndDislikeView
 - (void)showUnfollowFamiliarView {
     if (DYYYGetBool(@"DYYYHideFamiliar")) {
@@ -8546,6 +8563,19 @@ static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
     }
     %orig;
 }
+%end
+%end
+
+// 41.5 的朋友日常入口归属在 Element；开关开启时在所有者调用原逻辑前拦截。
+%group DYYYHideFamiliarOwner
+%hook AWEPlayInteractionUnfollowFamiliarElement
+- (void)showUnfollowFamiliarView {
+    if (DYYYGetBool(@"DYYYHideFamiliar")) {
+        return;
+    }
+    %orig;
+}
+%end
 %end
 
 // 隐藏朋友日常按钮
@@ -8751,6 +8781,9 @@ static void DYYYHideRecommendAppDownloadViewForOwner(id owner) {
     DYYYSetKVCValueIfPossible(owner, @"addFeedMusicView", nil);
 }
 
+// 旧版推荐下载入口：41.5 已迁移为 musicView API，暂不猜测其语义。
+// 仅在旧控制器及全部旧 selector 同时存在时安装，避免缺方法版本出现半套 Hook。
+%group DYYYHideRecommendAppDownloadLegacy
 %hook AWEPlayInteractionMusicAiRefactorListenFeedController
 
 - (BOOL)shouldShowAddFeedMusicView {
@@ -8788,6 +8821,7 @@ static void DYYYHideRecommendAppDownloadViewForOwner(id owner) {
     %orig;
 }
 
+%end
 %end
 
 // 39.3.0 的应用推荐已改走通用 Diversion Bar。该视图只承载
@@ -8848,7 +8882,7 @@ static void DYYYHideDouYinSelectAppGuideViews(id owner) {
     return %orig;
 }
 
-- (void)updateBottomBarWithAweme:(id)aweme updateTiming:(BOOL)updateTiming {
+- (void)updateBottomBarWithAweme:(id)aweme updateTiming:(long long)updateTiming {
     if (DYYYGetBool(@"DYYYHideRecommendAppDownload")) {
         DYYYHideDouYinSelectAppGuideViews(self);
         return;
@@ -13109,19 +13143,6 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 }
 %end
 
-// ============================================================
-// DYYY v141: 搜索页 UI 下移 60pt（幂等 transform 方案）
-// 原理：抖音自己用 transform 做布局，我们在其基础上再 +60pt
-// 幂等：transform 已达标则跳过，不触发重排 → 不卡帧
-// ============================================================
-
-// ============================================================
-// DYYY v141: 搜索页 UI 下移 60pt（幂等 transform，静态函数版）
-// ============================================================
-static char kDYYYSearchHitKey;
-static char kDYYYOrigTransformKey;
-
-
 static void DYYYUpdateManagedPrivacyHalfScreenAppearance(AFDPrivacyHalfScreenViewController *viewController) {
     BOOL isDarkMode = [DYYYUtils isDarkMode];
 
@@ -13334,13 +13355,6 @@ static void DYYYLogHidePlusOverlayOnce(NSString *target) {
     return %orig;
 }
 
-- (BOOL)couldShowPlusBubble {
-    if (DYYYGetBool(@"DYYYHidePlusButton")) {
-        return NO;
-    }
-    return %orig;
-}
-
 - (void)begainShowPlusAddImage {
     if (DYYYGetBool(@"DYYYHidePlusButton")) {
         DYYYLogHidePlusOverlayOnce(@"begainShowPlusAddImage");
@@ -13355,6 +13369,21 @@ static void DYYYLogHidePlusOverlayOnce(NSString *target) {
         return;
     }
     %orig;
+}
+
+%end
+
+%end
+
+%group DYYYHidePlusButtonBubbleEligibility
+
+%hook AWENormalModeTabBarPlusButton
+
+- (BOOL)couldShowPlusBubble {
+    if (DYYYGetBool(@"DYYYHidePlusButton")) {
+        return NO;
+    }
+    return %orig;
 }
 
 %end
@@ -14752,11 +14781,6 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 
 - (void)performCommentAction {
     %orig;
-    DYYYApplyAvatarFollowPromptSettingsWithRetry(self);
-}
-
-- (void)setIsCommentVCShowing:(BOOL)showing {
-    %orig(showing);
     DYYYApplyAvatarFollowPromptSettingsWithRetry(self);
 }
 
@@ -16315,6 +16339,15 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
 
 %end
 
+%group DYYYCommentVCShowingLegacySetter
+%hook AWEPlayInteractionViewController
+- (void)setIsCommentVCShowing:(BOOL)showing {
+    %orig(showing);
+    DYYYApplyAvatarFollowPromptSettingsWithRetry(self);
+}
+%end
+%end
+
 %ctor {
 
 
@@ -16337,9 +16370,71 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
     DYYYHookManagerStartLoaderSafePhase();
     DYYYStartHideFeedAnchorHookInstaller();
 
+    Class commentShowingClass = objc_getClass("AWEPlayInteractionViewController");
+    if (commentShowingClass && class_getInstanceMethod(commentShowingClass, @selector(setIsCommentVCShowing:))) {
+        %init(DYYYCommentVCShowingLegacySetter);
+    }
+
+    Class familiarLegacyClass = objc_getClass("AWEFeedUnfollowFamiliarFollowAndDislikeView");
+    if (familiarLegacyClass &&
+        class_getInstanceMethod(familiarLegacyClass, @selector(showUnfollowFamiliarView))) {
+        %init(DYYYHideFamiliarLegacy);
+    }
+    Class familiarOwnerClass = objc_getClass("AWEPlayInteractionUnfollowFamiliarElement");
+    if (familiarOwnerClass &&
+        class_getInstanceMethod(familiarOwnerClass, @selector(showUnfollowFamiliarView))) {
+        %init(DYYYHideFamiliarOwner);
+    }
+
+    Class recommendMusicLegacyClass = objc_getClass("AWEPlayInteractionMusicAiRefactorListenFeedController");
+    if (recommendMusicLegacyClass &&
+        class_getInstanceMethod(recommendMusicLegacyClass, @selector(shouldShowAddFeedMusicView)) &&
+        class_getInstanceMethod(recommendMusicLegacyClass, @selector(showFeedMusicViewIfNeeded)) &&
+        class_getInstanceMethod(recommendMusicLegacyClass, @selector(setAddFeedMusicView:)) &&
+        class_getInstanceMethod(recommendMusicLegacyClass, @selector(updateAddFeedMusicViewLayoutWithShowSpeedControl:))) {
+        %init(DYYYHideRecommendAppDownloadLegacy);
+    }
+
+    Class privacyAWENetworkServiceClass = objc_getClass("AWENetworkService");
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(requestWithURLString:params:method:completion:))) {
+        %init(DYYYAWENetworkServiceLegacyRequestWithMethod);
+    }
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(postWithURLString:params:headerField:completion:))) {
+        %init(DYYYAWENetworkServiceLegacyPostHeaderField);
+    }
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(getWithURLString:params:headerField:completion:))) {
+        %init(DYYYAWENetworkServiceLegacyGetHeaderField);
+    }
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(postWithURLString:params:headers:completion:))) {
+        %init(DYYYAWENetworkServiceHeadersPost);
+    }
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(getWithURLString:params:headers:completion:))) {
+        %init(DYYYAWENetworkServiceHeadersGet);
+    }
+    if (privacyAWENetworkServiceClass &&
+        class_getClassMethod(privacyAWENetworkServiceClass, @selector(getWithURLString:params:headers:timeout:completion:))) {
+        %init(DYYYAWENetworkServiceHeadersTimeoutGet);
+    }
+
+    Class privacyTTNetworkManagerClass = objc_getClass("TTNetworkManager");
+    if (privacyTTNetworkManagerClass &&
+        class_getInstanceMethod(privacyTTNetworkManagerClass, @selector(requestForJSONWithURL:params:method:needCommonParams:headerField:requestSerializer:responseSerializer:autoResume:callback:)) &&
+        class_getInstanceMethod(privacyTTNetworkManagerClass, @selector(requestForJSONWithResponse:params:method:needCommonParams:headerField:requestSerializer:responseSerializer:autoResume:callback:)) &&
+        class_getInstanceMethod(privacyTTNetworkManagerClass, @selector(requestForBinaryWithResponse:params:method:needCommonParams:headerField:callback:))) {
+        %init(DYYYTTNetworkManagerPrivacyLegacy);
+    }
+
     Class plusButtonOverlayClass = objc_getClass("AWENormalModeTabBarPlusButton");
     if (plusButtonOverlayClass && class_getInstanceMethod(plusButtonOverlayClass, @selector(addStickerImageViewAnimationView))) {
         %init(DYYYHidePlusButtonStickerOverlay);
+    }
+    if (plusButtonOverlayClass && class_getInstanceMethod(plusButtonOverlayClass, @selector(couldShowPlusBubble))) {
+        %init(DYYYHidePlusButtonBubbleEligibility);
     }
     Class specialPlusManagerClass = objc_getClass("AWEStudioSpecialPlusManager");
     if (specialPlusManagerClass &&

@@ -559,7 +559,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 // “抖音精选”使用独立 Lynx 底栏，不经过上面的原生 diversion bar。
 @interface AWEDouYinSelectUGBottomBarController : NSObject
 - (BOOL)canShowBottomBarForAweme:(id)aweme;
-- (void)updateBottomBarWithAweme:(id)aweme updateTiming:(BOOL)updateTiming;
+- (void)updateBottomBarWithAweme:(id)aweme updateTiming:(long long)updateTiming;
 - (void)bottomBarAddedToContainer:(id)container;
 @property(nonatomic, strong) UIView *appGuideView;
 @property(nonatomic, strong) UIView *appGuideContainer;
@@ -1009,6 +1009,10 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWENetworkService : NSObject
 + (id)postWithURLString:(NSString *)URLString params:(id)params completion:(id)completion;
 + (id)getWithURLString:(NSString *)URLString params:(id)params completion:(id)completion;
+// 41.5 supported headers: network routes.
++ (id)postWithURLString:(NSString *)URLString params:(id)params headers:(id)headers completion:(id)completion;
++ (id)getWithURLString:(NSString *)URLString params:(id)params headers:(id)headers completion:(id)completion;
+// Explicit legacy declarations are retained for the runtime-guarded compatibility groups.
 + (id)requestWithURLString:(NSString *)URLString params:(id)params method:(id)method completion:(id)completion;
 + (id)postWithURLString:(NSString *)URLString params:(id)params headerField:(id)headerField completion:(id)completion;
 + (id)getWithURLString:(NSString *)URLString params:(id)params headerField:(id)headerField completion:(id)completion;
@@ -1016,6 +1020,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 @interface TTNetworkManager : NSObject
 + (instancetype)shareInstance;
+// Legacy methods retained for the runtime-guarded compatibility group only.
 - (id)requestForJSONWithURL:(NSString *)url
                      params:(id)params
                      method:(NSString *)method
@@ -2487,7 +2492,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @property (nonatomic, strong) id richContentContainer;
 @property (nonatomic, weak) id videoDelegate;
 @property (nonatomic, copy) NSString *referString;
-@property (nonatomic, assign) BOOL isCommentVCShowing;
+@property (nonatomic, assign, readonly) BOOL isCommentVCShowing;
 - (id)controllerByProtocol:(id)protocol;
 - (void)viewDidLayoutSubviews;
 - (void)speedButtonTapped:(id)sender;

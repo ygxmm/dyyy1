@@ -11,8 +11,6 @@ static NSString *const kDYYYHideMineAvatarPlusKey = @"DYYYHideMineAvatarPlus";
 static NSString *const kDYYYHideMineAICreationKey = @"DYYYHideMineAICreation";
 
 typedef BOOL (*DYYYBoolIMP)(id, SEL);
-typedef BOOL (*DYYYBoolContextIMP)(id, SEL, id);
-typedef CGSize (*DYYYSizeIMP)(id, SEL);
 typedef void (*DYYYVoidUpdateUIIMP)(id, SEL, UIView *, UIView *);
 typedef void (*DYYYVoidLayoutIMP)(id, SEL);
 typedef id (*DYYYIdDataIMP)(id, SEL, id);
@@ -234,107 +232,6 @@ static BOOL DYYYInstallInstanceBOOLHook(Class cls,
         return NO;
     }
     *originalSlot = (DYYYBoolIMP)previous;
-    return YES;
-}
-
-static BOOL DYYYInstallClassBOOLHook(Class cls,
-                                     SEL selector,
-                                     IMP replacement,
-                                     DYYYBoolContextIMP *originalSlot,
-                                     BOOL required,
-                                     const char *logLabel) {
-    if (!cls || !replacement || !originalSlot) {
-        return NO;
-    }
-
-    Method existing = class_getClassMethod(cls, selector);
-    if (!existing) {
-        if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少类方法 %@：%@",
-                  logLabel,
-                  NSStringFromSelector(selector),
-                  NSStringFromClass(cls));
-        }
-        return NO;
-    }
-
-    const char *typeEncoding = method_getTypeEncoding(existing);
-    IMP existingIMP = method_getImplementation(existing);
-    if (existingIMP == replacement) {
-        return *originalSlot != NULL;
-    }
-
-    IMP previous = method_setImplementation(existing, replacement);
-    if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原类方法 IMP：%@",
-              logLabel,
-              NSStringFromClass(cls));
-        return NO;
-    }
-    *originalSlot = (DYYYBoolContextIMP)previous;
-    return YES;
-}
-
-static BOOL DYYYInstallInstanceSizeHook(Class cls,
-                                          SEL selector,
-                                          IMP replacement,
-                                          DYYYSizeIMP *originalSlot,
-                                          BOOL required,
-                                          const char *logLabel) {
-    if (!cls || !replacement || !originalSlot) {
-        return NO;
-    }
-
-    Method existing = class_getInstanceMethod(cls, selector);
-    if (!existing) {
-        if (required) {
-            NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 缺少 %@：%@",
-                  logLabel,
-                  NSStringFromSelector(selector),
-                  NSStringFromClass(cls));
-        }
-        return NO;
-    }
-
-    const char *typeEncoding = method_getTypeEncoding(existing);
-    IMP existingIMP = method_getImplementation(existing);
-    if (existingIMP == replacement) {
-        return *originalSlot != NULL;
-    }
-
-    BOOL methodDefinedOnClass = NO;
-    unsigned int methodCount = 0;
-    Method *methods = class_copyMethodList(cls, &methodCount);
-    for (unsigned int i = 0; i < methodCount; i++) {
-        if (method_getName(methods[i]) == selector) {
-            methodDefinedOnClass = YES;
-            break;
-        }
-    }
-    free(methods);
-
-    if (!methodDefinedOnClass) {
-        IMP superIMP = existingIMP;
-        if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
-            if (required) {
-                NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s class_addMethod 失败：%@",
-                      logLabel,
-                      NSStringFromClass(cls));
-            }
-            return NO;
-        }
-        *originalSlot = (DYYYSizeIMP)superIMP;
-        return YES;
-    }
-
-    IMP previous = method_setImplementation(existing, replacement);
-    if (!previous || previous == replacement) {
-        NSLog(@"[DYYY][RuntimeHook][HideMessageAndMinePage] %s 无法保存原 IMP：%@",
-              logLabel,
-              NSStringFromClass(cls));
-        return NO;
-    }
-    *originalSlot = (DYYYSizeIMP)previous;
     return YES;
 }
 

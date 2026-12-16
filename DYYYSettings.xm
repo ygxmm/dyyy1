@@ -32,7 +32,6 @@
 #import "DYYYUtils.h"
 
 @class DYYYIconOptionsDialogView;
-static void showIconOptionsDialog(NSString *title, UIImage *previewImage, NSString *saveFilename, void (^onClear)(void), void (^onSelect)(void));
 
 #import "DYYYPickerDelegates.h"
 
@@ -614,14 +613,6 @@ static void DYYYApplyGeneratedSettingIconToCellInternal(AWESettingsTableViewCell
 
 static void DYYYApplyGeneratedSettingIconToCell(AWESettingsTableViewCell *cell) {
     DYYYApplyGeneratedSettingIconToCellInternal(cell, YES);
-}
-
-static void DYYYRemoveSegmentedControlForKey(AWESettingsTableViewCell *cell, const void *key) {
-    UISegmentedControl *segmentedControl = objc_getAssociatedObject(cell, key);
-    if (segmentedControl) {
-        [segmentedControl removeFromSuperview];
-        objc_setAssociatedObject(cell, key, nil, OBJC_ASSOCIATION_ASSIGN);
-    }
 }
 
 static NSArray<NSString *> *DYYYInlineOptionsForIdentifier(NSString *identifier) {
