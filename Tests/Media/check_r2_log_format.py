@@ -8,7 +8,7 @@ root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).reso
 source = root / "Sources/Features/DYYYHideMessageAndMinePageHooks.m"
 text = source.read_text()
 calls = re.findall(r'NSLog\(@"([^"\n]*)",\s*logLabel,', text, re.S)
-assert len(calls) == 17, f"expected 17 logLabel arguments, found {len(calls)}"
+assert len(calls) == 12, f"expected 12 active logLabel arguments, found {len(calls)}"
 formats = []
 for format_string in calls:
     match = re.search(r'%(?:@|s)', format_string)
