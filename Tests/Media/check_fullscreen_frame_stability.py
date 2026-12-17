@@ -59,6 +59,67 @@ check('CGRect target = parent.bounds;' in method('+ (void)layoutPlayerContainer:
 check('DYYYFullscreenGeometry.m' in make and xm.count('%hook TTPlayerView') == 1 and
       xm.count('- (void)setFrame:(CGRect)frame {\n    %orig([DYYYFullscreenCoordinator frameForPlayer:self proposed:frame]);') == 1,
       '替换现有唯一 TTPlayerView frame 入口，无叠加 Hook')
+stack_hooks = re.findall(r'^%hook AWEElementStackView\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+stack_hook = stack_hooks[0] if len(stack_hooks) == 1 else ''
+stack_layouts = re.findall(r'^- \(void\)layoutSubviews\s*\{', stack_hook, re.M)
+stack_layout_match = re.search(
+    r'^- \(void\)layoutSubviews\s*\{(.*?)^\}\s*(?=^- \(NSArray<__kindof UIView \*> \*\)arrangedSubviews)',
+    stack_hook, re.M | re.S)
+stack_layout = stack_layout_match.group(1) if stack_layout_match else ''
+check(len(stack_hooks) == 1 and len(stack_layouts) == 1 and stack_layout_match is not None,
+      'AWEElementStackView 仅保留一个 layoutSubviews Hook')
+right_stack_match = re.search(r'if \(isRightStack\) \{(.*?)^        \}', stack_layout, re.M | re.S)
+right_stack = right_stack_match.group(1) if right_stack_match else ''
+check('BOOL isRightStack = ([label isEqualToString:@"right"] || hasAvatar);' in stack_layout and
+      'NSClassFromString(@"AWEPlayInteractionUserAvatarView")' in stack_layout and
+      'if (!isRightStack) {' in stack_layout and
+      'AWEPlayInteractionUserAvatarOptElementElement' in stack_layout and
+      'elementClassName' in stack_layout,
+      '右栈识别保留 label、avatar 与 element class fallback')
+scale_start = right_stack.find('if (scaleValue.length > 0) {')
+scale_end = -1
+if scale_start >= 0:
+    scale_open = right_stack.find('{', scale_start)
+    depth = 0
+    for index in range(scale_open, len(right_stack)):
+        if right_stack[index] == '{':
+            depth += 1
+        elif right_stack[index] == '}':
+            depth -= 1
+            if depth == 0:
+                scale_end = index
+                break
+right_translation = re.search(
+    r'if \(DYYYGetBool\(@"DYYYEnableFullScreen"\)\)\s*\{\s*'
+    r'self\.transform = CGAffineTransformTranslate\(self\.transform, 0, -60\.0\);\s*\}',
+    right_stack, re.S)
+translate_call = 'CGAffineTransformTranslate(self.transform, 0, -60.0)'
+check(scale_start >= 0 and scale_end >= 0 and
+      'DYYYElementScale' in right_stack and
+      'self.transform = CGAffineTransformIdentity;' in right_stack and
+      'CGFloat scale = [scaleValue floatValue];' in right_stack and
+      'scale > 0 && scale != 1.0' in right_stack and
+      'self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, ty);' in right_stack and
+      right_translation is not None and right_stack.count(translate_call) == 1 and
+      xm.count(translate_call) == 1 and right_translation.start() > scale_end and
+      '保留历史全屏右栈本地上移 60pt' in right_stack and
+      '随缩放复合' in right_stack,
+      '保留缩放重置与计算；唯一全屏 60pt 平移位于其后')
+progress_slider_hooks = re.findall(r'^%hook AWEFeedProgressSlider\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+progress_controller_hooks = re.findall(r'^%hook AWEPlayInteractionProgressController\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+progress_slider = progress_slider_hooks[0] if len(progress_slider_hooks) == 1 else ''
+progress_controller = progress_controller_hooks[0] if len(progress_controller_hooks) == 1 else ''
+progress_frame = re.search(r'- \(void\)updateSliderFrame:.*?\{(.*?)\n\}', progress_slider, re.S)
+progress_y_offset = re.search(r'- \(double\)sliderYOffset\s*\{(.*?)\n\}', progress_controller, re.S)
+check(len(progress_slider_hooks) == 1 and progress_frame is not None and
+      re.fullmatch(r'\s*%orig\(a0, a1, a2, a3, a4, a5, a6\);\s*', progress_frame.group(1)) is not None and
+      'CGAffineTransformTranslate' not in progress_slider and
+      len(progress_controller_hooks) == 1 and progress_y_offset is not None and
+      re.fullmatch(r'\s*double offset = %orig;\s*if \(!DYYYGetBoolCached\(@"DYYYEnableFullScreen"\)\) return offset;\s*'
+                   r'if \(offset < -0\.5 && offset > -300\.0\) return offset \+ 60\.0;\s*return offset;\s*',
+                   progress_y_offset.group(1)) is not None and
+      'CGAffineTransformTranslate' not in progress_controller,
+      '进度条仍透传原生 frame、沿用原控制器偏移，无新增位移')
 finish = method('+ (void)finishPlayer:')
 check(all('!state.playerCanCache' in body for body in (setter, prepare, finish)) and
       all('synchronizePlayer:player state:state' in body for body in (setter, prepare, finish)) and
