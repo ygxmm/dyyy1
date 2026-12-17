@@ -36,6 +36,15 @@ ordered(music, 'DYYYHideMusicButtonEnabled() || DYYYGetBool(kDYYYHideCancelMuteK
         'enabled && !container && DYYYMusicCoverAccessibilityShouldHide',
         'DYYYSetMusicChromeHidden(button, fallback)', 'DYYYSetMusicChromeHidden(container, YES)',
         'if (keepMute && DYYYIsCancelMuteView(view)) continue;', 'DYYYSetMusicChromeHidden(view, NO)')
+for cls in ('AWEPlayInteractionMusicView', 'AWEPlayInteractionStyleOneMusicView', 'AWEPlayInteractionStyleTwoMusicView',
+            'AWEPlayInteractionListenFeedView', 'AWEPlayInteractionSingleSongMusicStyleView'):
+    if '@"' + cls + '"' not in body(music, 'DYYYClassNameMatchesMusicContainer'):
+        raise AssertionError('missing music container class ' + cls)
+if '{"AWEPlayInteractionSingleSongMusicStyleView", &gOrigSingleSongMusicStyleViewLayout, DYYYSingleSongMusicStyleViewLayoutSubviews, NO}' not in music:
+    raise AssertionError('missing SingleSongMusicStyleView layout hook spec')
+ordered(body(music, 'DYYYSingleSongMusicStyleViewLayoutSubviews'),
+        'gOrigSingleSongMusicStyleViewLayout(self, _cmd);',
+        'DYYYHideMusicContainerIfNeeded((UIView *)self);')
 # Ownership now lives in a physical hidden lease shared by music and arranged rows.
 # Preserve the old NO->YES-only/reversible contract without requiring its old spelling.
 ordered(body(music, 'DYYYSetMusicChromeHidden'), 'objectForKey:view',

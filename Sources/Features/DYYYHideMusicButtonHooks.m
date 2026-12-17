@@ -26,6 +26,7 @@ static DYYYVoidLayoutIMP gOrigListenFeedViewLayout = NULL;
 static DYYYVoidLayoutIMP gOrigClassicMusicViewLayout = NULL;
 static DYYYVoidLayoutIMP gOrigStyleOneMusicViewLayout = NULL;
 static DYYYVoidLayoutIMP gOrigStyleTwoMusicViewLayout = NULL;
+static DYYYVoidLayoutIMP gOrigSingleSongMusicStyleViewLayout = NULL;
 static DYYYVoidLayoutIMP gOrigCancelMuteAwemeViewLayout = NULL;
 static DYYYVoidLayoutIMP gOrigLiveCancelMuteAwemeViewLayout = NULL;
 
@@ -119,7 +120,8 @@ static BOOL DYYYClassNameMatchesMusicContainer(NSString *className) {
     return [className isEqualToString:@"AWEPlayInteractionMusicView"] ||
            [className isEqualToString:@"AWEPlayInteractionStyleOneMusicView"] ||
            [className isEqualToString:@"AWEPlayInteractionStyleTwoMusicView"] ||
-           [className isEqualToString:@"AWEPlayInteractionListenFeedView"];
+           [className isEqualToString:@"AWEPlayInteractionListenFeedView"] ||
+           [className isEqualToString:@"AWEPlayInteractionSingleSongMusicStyleView"];
 }
 
 static UIView *DYYYNearestMusicContainerView(UIView *view) {
@@ -681,6 +683,13 @@ static void DYYYStyleTwoMusicViewLayoutSubviews(id self, SEL _cmd) {
     DYYYHideMusicContainerIfNeeded((UIView *)self);
 }
 
+static void DYYYSingleSongMusicStyleViewLayoutSubviews(id self, SEL _cmd) {
+    if (gOrigSingleSongMusicStyleViewLayout) {
+        gOrigSingleSongMusicStyleViewLayout(self, _cmd);
+    }
+    DYYYHideMusicContainerIfNeeded((UIView *)self);
+}
+
 static void DYYYCancelMuteAwemeViewLayoutSubviews(id self, SEL _cmd) {
     if (gOrigCancelMuteAwemeViewLayout) {
         gOrigCancelMuteAwemeViewLayout(self, _cmd);
@@ -783,6 +792,7 @@ void DYYYStartHideMusicButtonHooks(void) {
         {"AWEPlayInteractionMusicView", &gOrigClassicMusicViewLayout, DYYYClassicMusicViewLayoutSubviews, NO},
         {"AWEPlayInteractionStyleOneMusicView", &gOrigStyleOneMusicViewLayout, DYYYStyleOneMusicViewLayoutSubviews, NO},
         {"AWEPlayInteractionStyleTwoMusicView", &gOrigStyleTwoMusicViewLayout, DYYYStyleTwoMusicViewLayoutSubviews, NO},
+        {"AWEPlayInteractionSingleSongMusicStyleView", &gOrigSingleSongMusicStyleViewLayout, DYYYSingleSongMusicStyleViewLayoutSubviews, NO},
         {"AFDCancelMuteAwemeView", &gOrigCancelMuteAwemeViewLayout, DYYYCancelMuteAwemeViewLayoutSubviews, YES},
         {"AWELiveCancelMuteAwemeView", &gOrigLiveCancelMuteAwemeViewLayout, DYYYLiveCancelMuteAwemeViewLayoutSubviews, NO},
     };
