@@ -4,6 +4,7 @@
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <stdatomic.h>
 
 static NSString *const kDYYYHideMusicButtonKey = @"DYYYHideMusicButton";
@@ -40,23 +41,75 @@ static BOOL DYYYShouldHideCancelMuteChrome(void) {
 // 只登记确实由本功能改动的实例。弱键不延长视图生命周期，也不按 isEqual: 合并复用对象。
 static NSMapTable<UIView *, NSNumber *> *gDYYYMusicOriginalHidden;
 
+// 精确跟踪物理 hidden 增量：借用现有 UIView setter Hook 观察让权，不另加 Hook。
+typedef NS_ENUM(NSUInteger, DYYYInteractionHiddenKind) {
+    DYYYInteractionHiddenMusic,
+    DYYYInteractionHiddenButton,
+    DYYYInteractionHiddenRow,
+};
+static char kDYYYInteractionHiddenLeaseKey;
+static __unsafe_unretained UIView *gDYYYInteractionHiddenWritingView;
+static atomic_uint gDYYYInteractionHiddenLeaseCount = 0;
+
+@interface DYYYInteractionHiddenLease : NSObject
+@property(nonatomic) DYYYInteractionHiddenKind kind;
+@property(nonatomic, weak) id owner;
+@end
+@implementation DYYYInteractionHiddenLease
+- (instancetype)init {
+    self = [super init];
+    if (self) atomic_fetch_add_explicit(&gDYYYInteractionHiddenLeaseCount, 1, memory_order_relaxed);
+    return self;
+}
+- (void)dealloc {
+    atomic_fetch_sub_explicit(&gDYYYInteractionHiddenLeaseCount, 1, memory_order_relaxed);
+}
+@end
+
+static void DYYYWriteInteractionHidden(UIView *view, BOOL hidden) {
+    UIView *previous = gDYYYInteractionHiddenWritingView;
+    gDYYYInteractionHiddenWritingView = view;
+    @try { view.hidden = hidden; }
+    @finally { gDYYYInteractionHiddenWritingView = previous; }
+}
+
+static void DYYYClaimInteractionHidden(UIView *view, DYYYInteractionHiddenKind kind, id owner) {
+    DYYYInteractionHiddenLease *lease = [DYYYInteractionHiddenLease new];
+    lease.kind = kind;
+    lease.owner = owner;
+    objc_setAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey, lease, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DYYYWriteInteractionHidden(view, YES);
+}
+
+static BOOL DYYYReleaseInteractionHidden(UIView *view, DYYYInteractionHiddenKind kind, id owner) {
+    DYYYInteractionHiddenLease *lease = objc_getAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey);
+    if (!lease || lease.kind != kind || lease.owner != owner) return NO;
+    objc_setAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (view.hidden) DYYYWriteInteractionHidden(view, NO);
+    return YES;
+}
+
+static void DYYYRefreshRightStackContainingView(UIView *view);
+static void DYYYRefreshTrackedRightStacks(void);
+
 static void DYYYSetMusicChromeHidden(UIView *view, BOOL hide) {
     if (!NSThread.isMainThread || ![view isKindOfClass:[UIView class]]) return;
     NSNumber *original = [gDYYYMusicOriginalHidden objectForKey:view];
     if (!hide) {
-        if (!original) return;
-        [gDYYYMusicOriginalHidden removeObjectForKey:view];
-        if (view.hidden) view.hidden = original.boolValue;
-        return;
+        if (original) {
+            [gDYYYMusicOriginalHidden removeObjectForKey:view];
+            DYYYReleaseInteractionHidden(view, DYYYInteractionHiddenMusic, nil);
+        }
+    } else if (!view.hidden) {
+        // 只认领实际的 NO -> YES，不认领宿主先前的隐藏，也不覆盖首次所有权。
+        if (!gDYYYMusicOriginalHidden) {
+            gDYYYMusicOriginalHidden = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                                                          valueOptions:NSPointerFunctionsStrongMemory];
+        }
+        [gDYYYMusicOriginalHidden setObject:@NO forKey:view];
+        DYYYClaimInteractionHidden(view, DYYYInteractionHiddenMusic, nil);
     }
-    BOOL wasHidden = view.hidden;
-    if (wasHidden) return; // 不认领宿主已隐藏的视图，也不覆盖首次快照。
-    if (!gDYYYMusicOriginalHidden) {
-        gDYYYMusicOriginalHidden = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
-                                                      valueOptions:NSPointerFunctionsStrongMemory];
-    }
-    [gDYYYMusicOriginalHidden setObject:@(wasHidden) forKey:view];
-    view.hidden = YES;
+    DYYYRefreshRightStackContainingView(view);
 }
 
 static BOOL DYYYClassNameMatchesMusicContainer(NSString *className) {
@@ -125,6 +178,426 @@ static void DYYYReleaseDisabledMusicChrome(void) {
     for (UIView *view in gDYYYMusicOriginalHidden.keyEnumerator.allObjects) {
         if (keepMute && DYYYIsCancelMuteView(view)) continue;
         DYYYSetMusicChromeHidden(view, NO);
+    }
+}
+
+#pragma mark - Native right interaction reflow
+
+// 增强层只持有自己写下的 hidden / inactive；不保存 frame，不改 UIStackView 的排列。
+@interface DYYYRightBoundaryLease : NSObject
+@property(nonatomic, strong) NSLayoutConstraint *constraint;
+@property(nonatomic, weak) id firstItem;
+@property(nonatomic, weak) id secondItem;
+@property(nonatomic) NSLayoutAttribute firstAttribute;
+@property(nonatomic) NSLayoutAttribute secondAttribute;
+@property(nonatomic) NSLayoutRelation relation;
+@property(nonatomic) CGFloat multiplier;
+@property(nonatomic) CGFloat constant;
+@property(nonatomic) UILayoutPriority priority;
+@property(nonatomic, copy) NSString *identifier;
+@end
+@implementation DYYYRightBoundaryLease
+@end
+
+@interface DYYYRightRowLease : NSObject
+@property(nonatomic, weak) UIView *row;
+@property(nonatomic, weak) UIStackView *stack;
+@property(nonatomic, weak) id element;
+@property(nonatomic) BOOL hadElement;
+@property(nonatomic, copy) NSString *elementName;
+@property(nonatomic, strong) NSHashTable<UIView *> *children;
+@property(nonatomic, strong) NSMutableArray<DYYYRightBoundaryLease *> *boundaries;
+@property(nonatomic) BOOL hiddenOwned;
+@end
+@implementation DYYYRightRowLease
+@end
+
+@interface DYYYRightStackState : NSObject
+@property(nonatomic, strong) NSMutableArray<DYYYRightRowLease *> *rows;
+@property(nonatomic) BOOL updating;
+@end
+@implementation DYYYRightStackState
+@end
+
+@interface DYYYRightButtonLease : NSObject
+@property(nonatomic, weak) UIView *row;
+@property(nonatomic, weak) id element;
+@property(nonatomic) BOOL hadElement;
+@property(nonatomic, copy) NSString *elementName;
+@property(nonatomic, copy) NSString *settingKey;
+@end
+@implementation DYYYRightButtonLease
+@end
+
+static NSMapTable<UIStackView *, DYYYRightStackState *> *gDYYYRightStacks;
+static NSMapTable<UIView *, DYYYRightButtonLease *> *gDYYYRightButtons;
+
+void DYYYRightInteractionObserveHiddenWrite(UIView *view) {
+    if (atomic_load_explicit(&gDYYYInteractionHiddenLeaseCount, memory_order_relaxed) == 0 || !NSThread.isMainThread) return;
+    if (gDYYYInteractionHiddenWritingView == view) return;
+    DYYYInteractionHiddenLease *lease = objc_getAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey);
+    if (!lease) return;
+    // 即便宿主再次写 YES（值未变），也是真实的新写者，旧恢复权立即作废。
+    objc_setAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (lease.kind == DYYYInteractionHiddenMusic) {
+        [gDYYYMusicOriginalHidden removeObjectForKey:view];
+    } else if (lease.kind == DYYYInteractionHiddenButton) {
+        if ([gDYYYRightButtons objectForKey:view] == lease.owner) [gDYYYRightButtons removeObjectForKey:view];
+    } else {
+        DYYYRightRowLease *rowLease = lease.owner;
+        if (rowLease.row == view) rowLease.hiddenOwned = NO;
+    }
+}
+
+static NSMapTable *DYYYRightWeakMap(void) {
+    return [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality
+                               valueOptions:NSPointerFunctionsStrongMemory];
+}
+
+static id DYYYRightObjectForSelector(id object, SEL selector) {
+    if (![object respondsToSelector:selector]) return nil;
+    @try { return ((id (*)(id, SEL))objc_msgSend)(object, selector); }
+    @catch (__unused NSException *exception) { return nil; }
+}
+
+static NSString *DYYYRightElementName(UIView *row) {
+    id name = DYYYRightObjectForSelector(row, NSSelectorFromString(@"elementClassName"));
+    return [name isKindOfClass:NSString.class] ? name : nil;
+}
+
+static BOOL DYYYIsPlaybackRightStack(UIView *view) {
+    Class stackClass = objc_getClass("AWEElementStackView");
+    if (!stackClass || ![view isKindOfClass:stackClass] || ![view isKindOfClass:UIStackView.class] ||
+        ((UIStackView *)view).axis != UILayoutConstraintAxisVertical || ![view.accessibilityLabel isEqualToString:@"right"]) return NO;
+    Class playClass = objc_getClass("AWEPlayInteractionViewController");
+    Protocol *playProtocol = NSProtocolFromString(@"AWEPlayInteractionViewControllerProtocol");
+    NSUInteger guard = 0;
+    for (UIResponder *responder = view.nextResponder; responder && guard++ < 64; responder = responder.nextResponder) {
+        if (![responder isKindOfClass:UIViewController.class]) continue;
+        if ((playClass && [responder isKindOfClass:playClass]) || (playProtocol && [responder conformsToProtocol:playProtocol])) return YES;
+    }
+    return NO;
+}
+
+static NSString *DYYYRightButtonSettingKey(NSString *name) {
+    if ([name isEqualToString:@"AWEPlayInteractionLikeElement"]) return @"DYYYHideLikeButton";
+    if ([name isEqualToString:@"AWEPlayInteractionCommentElement"] ||
+        [name isEqualToString:@"AWEPlayInteractionStandardCommentElement"]) return @"DYYYHideCommentButton";
+    if ([name isEqualToString:@"AWEPlayInteractionFavoriteElement"]) return @"DYYYHideCollectButton";
+    if ([name isEqualToString:@"AWEPlayInteractionShareElement"]) return @"DYYYHideShareButton";
+    return nil;
+}
+
+static BOOL DYYYRightButtonMatchesKey(UIView *button, NSString *key) {
+    NSString *label = button.accessibilityLabel;
+    if ([key isEqualToString:@"DYYYHideLikeButton"]) return [label isEqualToString:@"点赞"];
+    if ([key isEqualToString:@"DYYYHideCommentButton"]) return [label isEqualToString:@"评论"];
+    if ([key isEqualToString:@"DYYYHideShareButton"]) return [label isEqualToString:@"分享"];
+    if (![key isEqualToString:@"DYYYHideCollectButton"]) return NO;
+    NSArray *values = @[label ?: @"", button.accessibilityIdentifier ?: @"",
+                        DYYYRightObjectForSelector(button, NSSelectorFromString(@"imageNameString")) ?: @""];
+    for (id value in values) {
+        if (![value isKindOfClass:NSString.class]) continue;
+        NSString *lower = [value lowercaseString];
+        if ([lower containsString:@"收藏"] || [lower containsString:@"favorite"] || [lower containsString:@"collect"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL DYYYIsRightMusicRow(NSString *name) {
+    return [name isEqualToString:@"AWEPlayInteractionMusicAiRefactorElement"] ||
+           [name isEqualToString:@"AWEPlayInteractionMusicElement"];
+}
+
+static UIView *DYYYRightStackForContent(UIView *content, UIView **rowOut) {
+    UIView *row = content.superview;
+    UIStackView *stack = (UIStackView *)row.superview;
+    if (!DYYYIsPlaybackRightStack(stack) || ![stack.arrangedSubviews containsObject:row]) return nil;
+    if (rowOut) *rowOut = row;
+    return stack;
+}
+
+static BOOL DYYYRightButtonHasSameBinding(UIView *button, DYYYRightButtonLease *lease) {
+    return lease.row && button.superview == lease.row && (!lease.hadElement || lease.element) &&
+        [lease.elementName isEqualToString:DYYYRightElementName(lease.row)] &&
+        lease.element == DYYYRightObjectForSelector(lease.row, NSSelectorFromString(@"element"));
+}
+
+static void DYYYReleaseRightButton(UIView *button) {
+    DYYYRightButtonLease *lease = [gDYYYRightButtons objectForKey:button];
+    if (!lease) return;
+    [gDYYYRightButtons removeObjectForKey:button];
+    DYYYReleaseInteractionHidden(button, DYYYInteractionHiddenButton, lease);
+}
+
+BOOL DYYYApplyRightInteractionButtonHidden(UIView *button, BOOL hide) {
+    if (!NSThread.isMainThread || ![button isKindOfClass:UIView.class]) return NO;
+    UIView *row = nil;
+    UIView *stack = DYYYRightStackForContent(button, &row);
+    Class buttonClass = objc_getClass("AWEFeedVideoButton");
+    NSString *key = stack && buttonClass && [button isKindOfClass:buttonClass] ? DYYYRightButtonSettingKey(DYYYRightElementName(row)) : nil;
+    if (key && !DYYYRightButtonMatchesKey(button, key)) key = nil;
+    DYYYRightButtonLease *old = [gDYYYRightButtons objectForKey:button];
+    if (old && (!DYYYRightButtonHasSameBinding(button, old) || ![old.settingKey isEqualToString:key])) {
+        UIView *previousRow = old.row;
+        DYYYReleaseRightButton(button);
+        DYYYRefreshRightStackContainingView(previousRow);
+    }
+    if (!key) return NO;
+    hide = hide && DYYYGetBool(key); // 标签开关不能通过此入口取得整行隐藏权。
+    if (hide && !button.hidden) {
+        if (!gDYYYRightButtons) gDYYYRightButtons = DYYYRightWeakMap();
+        DYYYRightButtonLease *lease = [DYYYRightButtonLease new];
+        lease.row = row;
+        lease.element = DYYYRightObjectForSelector(row, NSSelectorFromString(@"element"));
+        lease.hadElement = lease.element != nil;
+        lease.elementName = DYYYRightElementName(row);
+        lease.settingKey = key;
+        [gDYYYRightButtons setObject:lease forKey:button];
+        DYYYClaimInteractionHidden(button, DYYYInteractionHiddenButton, lease);
+    } else if (!hide) {
+        DYYYReleaseRightButton(button);
+    }
+    DYYYUpdateRightInteractionReflow(stack);
+    return YES;
+}
+
+static BOOL DYYYRightRowWantsCollapse(UIView *row) {
+    NSString *name = DYYYRightElementName(row);
+    NSString *buttonKey = DYYYRightButtonSettingKey(name);
+    BOOL musicRow = DYYYIsRightMusicRow(name);
+    // 按钮可能已有隐藏租约，但行因原生 hidden / 可见兄弟而从未取得收缩租约。
+    for (UIView *child in row.subviews) {
+        DYYYRightButtonLease *buttonLease = [gDYYYRightButtons objectForKey:child];
+        if (buttonLease && !DYYYRightButtonHasSameBinding(child, buttonLease)) DYYYReleaseRightButton(child);
+    }
+    if (!buttonKey && !musicRow) return NO;
+    BOOL explicitWholeItem = NO;
+    BOOL visibleSibling = NO;
+    Class buttonClass = objc_getClass("AWEFeedVideoButton");
+    for (UIView *child in row.subviews) {
+        BOOL requested = NO;
+        if (buttonKey && buttonClass && [child isKindOfClass:buttonClass] && DYYYRightButtonMatchesKey(child, buttonKey)) {
+            requested = DYYYGetBool(buttonKey);
+            DYYYApplyRightInteractionButtonHidden(child, requested);
+        } else if (musicRow && DYYYIsCancelMuteView(child)) {
+            requested = DYYYShouldHideCancelMuteChrome();
+            DYYYSetMusicChromeHidden(child, requested);
+        } else if (musicRow && DYYYClassNameMatchesMusicContainer(NSStringFromClass(object_getClass(child)))) {
+            requested = DYYYHideMusicButtonEnabled();
+            DYYYSetMusicChromeHidden(child, requested);
+        } else if (musicRow && object_getClass(child) == objc_getClass("AWEMusicCoverButton") &&
+                   DYYYMusicCoverAccessibilityShouldHide(child.accessibilityLabel)) {
+            requested = DYYYHideMusicButtonEnabled();
+            DYYYSetMusicChromeHidden(child, requested);
+        }
+        DYYYInteractionHiddenLease *hiddenLease = objc_getAssociatedObject(child, &kDYYYInteractionHiddenLeaseKey);
+        BOOL ownedWholeItem = (hiddenLease.kind == DYYYInteractionHiddenMusic && hiddenLease &&
+                               [gDYYYMusicOriginalHidden objectForKey:child] != nil) ||
+                              (hiddenLease.kind == DYYYInteractionHiddenButton && hiddenLease.owner &&
+                               [gDYYYRightButtons objectForKey:child] == hiddenLease.owner);
+        if (requested && child.hidden && ownedWholeItem) explicitWholeItem = YES;
+        else if (!child.hidden && child.alpha > 0.01) visibleSibling = YES;
+    }
+    // 空 wrapper / 仅原生隐藏的未知内容 / Hide*Label 均不构成整项收缩依据。
+    return explicitWholeItem && !visibleSibling;
+}
+
+static BOOL DYYYRightBoundarySnapshotMatches(DYYYRightBoundaryLease *lease) {
+    NSLayoutConstraint *c = lease.constraint;
+    return c && c.firstItem == lease.firstItem && c.secondItem == lease.secondItem &&
+        c.firstAttribute == lease.firstAttribute && c.secondAttribute == lease.secondAttribute &&
+        c.relation == lease.relation && c.multiplier == lease.multiplier && c.constant == lease.constant &&
+        c.priority == lease.priority && (c.identifier == lease.identifier || [c.identifier isEqualToString:lease.identifier]);
+}
+
+static BOOL DYYYRightBoundarySharesAnchors(NSLayoutConstraint *a, NSLayoutConstraint *b) {
+    return (a.firstItem == b.firstItem && a.secondItem == b.secondItem &&
+            a.firstAttribute == b.firstAttribute && a.secondAttribute == b.secondAttribute) ||
+           (a.firstItem == b.secondItem && a.secondItem == b.firstItem &&
+            a.firstAttribute == b.secondAttribute && a.secondAttribute == b.firstAttribute);
+}
+
+static BOOL DYYYRightBoundaryHasReplacement(DYYYRightBoundaryLease *saved, UIView *row) {
+    // deactivate 后旧约束通常已不在 row.constraints；缺席本身不是失去所有权。
+    // 但相同 anchors 出现新的物理约束，表示宿主已重建该边界，绝不复活旧对象。
+    for (NSLayoutConstraint *current in row.constraints) {
+        if (current != saved.constraint && current.active &&
+            DYYYRightBoundarySharesAnchors(current, saved.constraint)) return YES;
+    }
+    return NO;
+}
+
+static BOOL DYYYRightBoundaryIsLocal(NSLayoutConstraint *c, UIView *row) {
+    id other = c.firstItem == row ? c.secondItem : (c.secondItem == row ? c.firstItem : nil);
+    return [other isKindOfClass:UIView.class] && ((UIView *)other).superview == row;
+}
+
+static BOOL DYYYRightBoundaryNeedsSuspension(NSLayoutConstraint *c, UIView *row) {
+    if (!c.active || c.priority != UILayoutPriorityRequired || c.relation != NSLayoutRelationEqual ||
+        [c.identifier hasPrefix:@"UISV-"] || !DYYYRightBoundaryIsLocal(c, row)) return NO;
+    NSLayoutAttribute rowAttribute = c.firstItem == row ? c.firstAttribute : c.secondAttribute;
+    NSLayoutAttribute contentAttribute = c.firstItem == row ? c.secondAttribute : c.firstAttribute;
+    // 真机已证：仅暂停本行与直接内容间的上下 pin，解除 h=0 与内部定高的冲突。
+    return (rowAttribute == NSLayoutAttributeTop && contentAttribute == NSLayoutAttributeTop) ||
+           (rowAttribute == NSLayoutAttributeBottom && contentAttribute == NSLayoutAttributeBottom);
+}
+
+static BOOL DYYYRightSuspendBoundaries(DYYYRightRowLease *lease) {
+    BOOL changed = NO;
+    for (DYYYRightBoundaryLease *old in [lease.boundaries copy]) {
+        // 宿主已激活、改写或替换的约束不再属于旧快照。
+        if (old.constraint.active || !DYYYRightBoundarySnapshotMatches(old) ||
+            DYYYRightBoundaryHasReplacement(old, lease.row)) [lease.boundaries removeObjectIdenticalTo:old];
+    }
+    for (NSLayoutConstraint *c in [lease.row.constraints copy]) {
+        if (!DYYYRightBoundaryNeedsSuspension(c, lease.row)) continue;
+        DYYYRightBoundaryLease *saved = [DYYYRightBoundaryLease new];
+        saved.constraint = c;
+        saved.firstItem = c.firstItem;
+        saved.secondItem = c.secondItem;
+        saved.firstAttribute = c.firstAttribute;
+        saved.secondAttribute = c.secondAttribute;
+        saved.relation = c.relation;
+        saved.multiplier = c.multiplier;
+        saved.constant = c.constant;
+        saved.priority = c.priority;
+        saved.identifier = c.identifier;
+        [lease.boundaries addObject:saved];
+        c.active = NO;
+        changed = YES;
+    }
+    return changed;
+}
+
+static BOOL DYYYRightRowHasSameElement(DYYYRightRowLease *lease) {
+    return lease.row && (!lease.hadElement || lease.element) &&
+        [lease.elementName isEqualToString:DYYYRightElementName(lease.row)] &&
+        lease.element == DYYYRightObjectForSelector(lease.row, NSSelectorFromString(@"element"));
+}
+
+static BOOL DYYYRightRowHasSameBinding(DYYYRightRowLease *lease) {
+    UIView *row = lease.row;
+    if (row.superview != lease.stack || !DYYYRightRowHasSameElement(lease) || row.subviews.count != lease.children.count) return NO;
+    for (UIView *child in row.subviews) if (![lease.children containsObject:child]) return NO;
+    return YES;
+}
+
+static void DYYYReleaseRightRow(DYYYRightRowLease *lease) {
+    UIView *row = lease.row;
+    // 仅遍历此租约登记的直接内容，清理已移出/重绑叶子的物理增量，不扫描全局视图。
+    for (UIView *child in lease.children.allObjects) {
+        DYYYRightButtonLease *buttonLease = [gDYYYRightButtons objectForKey:child];
+        if (buttonLease && (!DYYYRightButtonHasSameBinding(child, buttonLease) ||
+            !DYYYRightStackForContent(child, NULL) || !DYYYGetBool(buttonLease.settingKey))) DYYYReleaseRightButton(child);
+    }
+    // hidden 令牌属于这个物理 row 的资源增量；外部 setter（包括 B 再写 YES）已精确撤权。
+    // 因而重绑时能撤回仍属于本模块的增量，又不会以 A 的基线覆盖 B 的原生写入。
+    if (lease.hiddenOwned) DYYYReleaseInteractionHidden(row, DYYYInteractionHiddenRow, lease);
+    lease.hiddenOwned = NO;
+    for (DYYYRightBoundaryLease *saved in lease.boundaries) {
+        NSLayoutConstraint *c = saved.constraint;
+        // 只恢复同物理 row/child 的未变 inactive 增量；同 anchors 新对象明确让权。
+        if (!c.active && DYYYRightBoundarySnapshotMatches(saved) && DYYYRightBoundaryIsLocal(c, row) &&
+            !DYYYRightBoundaryHasReplacement(saved, row)) c.active = YES;
+    }
+    [lease.boundaries removeAllObjects];
+    [lease.stack setNeedsLayout];
+}
+
+void DYYYUpdateRightInteractionReflow(UIView *view) {
+    if (!NSThread.isMainThread || ![view isKindOfClass:UIView.class]) return;
+    UIStackView *stack = (UIStackView *)view;
+    DYYYRightStackState *state = [gDYYYRightStacks objectForKey:stack];
+    if (state.updating) return;
+    BOOL eligible = DYYYIsPlaybackRightStack(view);
+    if (!eligible) {
+        if (state) {
+            state.updating = YES;
+            @try {
+                for (DYYYRightRowLease *lease in [state.rows copy]) DYYYReleaseRightRow(lease);
+                [gDYYYRightStacks removeObjectForKey:stack];
+            } @finally {
+                state.updating = NO;
+            }
+        }
+        return;
+    }
+    if (!state) {
+        if (!gDYYYRightStacks) gDYYYRightStacks = DYYYRightWeakMap();
+        state = [DYYYRightStackState new];
+        state.rows = [NSMutableArray array];
+        [gDYYYRightStacks setObject:state forKey:stack];
+    }
+    state.updating = YES;
+    @try {
+        NSArray<UIView *> *rows = [stack.arrangedSubviews copy];
+        for (DYYYRightRowLease *lease in [state.rows copy]) {
+            if (!lease.row || ![rows containsObject:lease.row] || !DYYYRightRowHasSameBinding(lease)) {
+                DYYYReleaseRightRow(lease);
+                [state.rows removeObjectIdenticalTo:lease];
+            }
+        }
+        for (UIView *row in rows) {
+            if (row.superview != stack) continue;
+            DYYYRightRowLease *lease = nil;
+            for (DYYYRightRowLease *candidate in state.rows) if (candidate.row == row) { lease = candidate; break; }
+            BOOL collapse = DYYYRightRowWantsCollapse(row);
+            if (!collapse) {
+                if (lease) {
+                    DYYYReleaseRightRow(lease);
+                    [state.rows removeObjectIdenticalTo:lease];
+                }
+                continue;
+            }
+            if (!lease && row.hidden) continue; // 宿主原本已隐藏的行不认领，也不碰其约束。
+            if (!lease) {
+                lease = [DYYYRightRowLease new];
+                lease.row = row;
+                lease.stack = stack;
+                lease.element = DYYYRightObjectForSelector(row, NSSelectorFromString(@"element"));
+                lease.hadElement = lease.element != nil;
+                lease.elementName = DYYYRightElementName(row);
+                lease.children = [NSHashTable hashTableWithOptions:NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality];
+                for (UIView *child in row.subviews) [lease.children addObject:child];
+                lease.boundaries = [NSMutableArray array];
+                [state.rows addObject:lease];
+            }
+            BOOL changed = DYYYRightSuspendBoundaries(lease);
+            if (!row.hidden) {
+                lease.hiddenOwned = YES;
+                DYYYClaimInteractionHidden(row, DYYYInteractionHiddenRow, lease);
+                changed = YES;
+            }
+            if (changed) [stack setNeedsLayout];
+        }
+    } @finally {
+        state.updating = NO;
+    }
+}
+
+static void DYYYRefreshRightStackContainingView(UIView *view) {
+    // 音乐封面可能位于已知音乐容器内部，但收缩的只能是真实 arranged row。
+    Class stackClass = objc_getClass("AWEElementStackView");
+    NSUInteger guard = 0;
+    for (UIView *parent = view.superview; parent && guard++ < 32; parent = parent.superview) {
+        if (stackClass && [parent isKindOfClass:stackClass]) {
+            DYYYUpdateRightInteractionReflow(parent);
+            return;
+        }
+    }
+}
+
+static void DYYYRefreshTrackedRightStacks(void) {
+    if (!NSThread.isMainThread) return;
+    for (UIView *button in gDYYYRightButtons.keyEnumerator.allObjects) {
+        DYYYRightButtonLease *lease = [gDYYYRightButtons objectForKey:button];
+        UIView *stack = DYYYRightStackForContent(button, NULL);
+        if (!stack || !DYYYRightButtonHasSameBinding(button, lease) || !DYYYGetBool(lease.settingKey)) DYYYReleaseRightButton(button);
+    }
+    for (UIStackView *stack in gDYYYRightStacks.keyEnumerator.allObjects) {
+        DYYYUpdateRightInteractionReflow(stack);
+        [stack setNeedsLayout];
     }
 }
 
@@ -255,7 +728,10 @@ void DYYYStartHideMusicButtonHooks(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:NSUserDefaultsDidChangeNotification
                                                     object:NSUserDefaults.standardUserDefaults
                                                      queue:nil usingBlock:^(__unused NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{ DYYYReleaseDisabledMusicChrome(); });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            DYYYReleaseDisabledMusicChrome();
+            DYYYRefreshTrackedRightStacks();
+        });
     }];
 
     DYYYHideMusicLayoutHookSpec specs[] = {

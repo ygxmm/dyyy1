@@ -2,6 +2,8 @@
 """原生播放器几何保留的结构回归；不替代 macOS 原生断言或 UIKit 真机验收。"""
 from pathlib import Path
 import re
+import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -410,4 +412,6 @@ check(len(gradient_hooks) == 1 and re.fullmatch(
         '@"暂停，按钮"', '@"播放，按钮"', '@"“切换视角，按钮"',
         '%c(AWEStoryProgressContainerView)')),
     '只对现有匹配遮罩提前返回，其他渐变及关闭态继续执行原生布局')
+# 沿用已接入 runner 的结构脚本，不修改 CI runner；子测试关闭 pycache 写入。
+subprocess.run([sys.executable, '-B', str(ROOT / 'Tests/Media/check_right_stack_reflow.py')], check=True)
 print('Fullscreen frame structural checks passed; native and device tests remain separate.')

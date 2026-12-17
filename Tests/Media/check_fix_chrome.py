@@ -36,11 +36,35 @@ ordered(music, 'DYYYHideMusicButtonEnabled() || DYYYGetBool(kDYYYHideCancelMuteK
         'enabled && !container && DYYYMusicCoverAccessibilityShouldHide',
         'DYYYSetMusicChromeHidden(button, fallback)', 'DYYYSetMusicChromeHidden(container, YES)',
         'if (keepMute && DYYYIsCancelMuteView(view)) continue;', 'DYYYSetMusicChromeHidden(view, NO)')
-ordered(body(music, 'DYYYSetMusicChromeHidden'), 'if (!original) return;', 'removeObjectForKey:view',
-        'if (view.hidden) view.hidden = original.boolValue', 'BOOL wasHidden = view.hidden',
-        'if (wasHidden) return;', 'setObject:@(wasHidden)', 'view.hidden = YES')
-if music.count('.superview') != 1 or 'current = current.superview;' not in music:
-    raise AssertionError('unverified parent fallback')
+# Ownership now lives in a physical hidden lease shared by music and arranged rows.
+# Preserve the old NO->YES-only/reversible contract without requiring its old spelling.
+ordered(body(music, 'DYYYSetMusicChromeHidden'), 'objectForKey:view',
+        'if (!hide)', 'if (original)', 'removeObjectForKey:view',
+        'DYYYReleaseInteractionHidden(view, DYYYInteractionHiddenMusic, nil)',
+        'else if (!view.hidden)', 'setObject:@NO forKey:view',
+        'DYYYClaimInteractionHidden(view, DYYYInteractionHiddenMusic, nil)',
+        'DYYYRefreshRightStackContainingView(view)')
+ordered(body(music, 'DYYYClaimInteractionHidden'), 'DYYYInteractionHiddenLease new',
+        'lease.kind = kind', 'lease.owner = owner', 'objc_setAssociatedObject(view,',
+        'DYYYWriteInteractionHidden(view, YES)')
+ordered(body(music, 'DYYYReleaseInteractionHidden'), 'lease.kind != kind',
+        'lease.owner != owner', 'return NO;',
+        'objc_setAssociatedObject(view, &kDYYYInteractionHiddenLeaseKey, nil',
+        'if (view.hidden) DYYYWriteInteractionHidden(view, NO)')
+ordered(body(music, 'DYYYWriteInteractionHidden'),
+        'previous = gDYYYInteractionHiddenWritingView',
+        'gDYYYInteractionHiddenWritingView = view', '@try { view.hidden = hidden;',
+        '@finally { gDYYYInteractionHiddenWritingView = previous;')
+# Parent traversal is restricted to the known music container or a bounded, validated
+# playback/right arranged-row lookup; counting '.superview' forbids that safe path.
+ordered(body(music, 'DYYYNearestMusicContainerView'),
+        'DYYYClassNameMatchesMusicContainer(className)', 'return current;',
+        'current = current.superview;')
+ordered(body(music, 'DYYYRightStackForContent'), 'content.superview', 'row.superview',
+        'DYYYIsPlaybackRightStack(stack)', '[stack.arrangedSubviews containsObject:row]')
+ordered(body(music, 'DYYYRefreshRightStackContainingView'),
+        'view.superview', 'guard++ < 32', 'parent = parent.superview',
+        '[parent isKindOfClass:stackClass]', 'DYYYUpdateRightInteractionReflow(parent)')
 
 ordered(mine, 'respondsToSelector:@selector(setHidden:)', 'valueForKey:@"hidden"',
         'objectForKey:target] != binding', 'removeObjectForKey:target',

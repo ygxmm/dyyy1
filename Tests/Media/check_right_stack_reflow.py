@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""右栈收缩源码合同与反例；不执行生产 UIKit，也不把规格模型算作生产测试。"""
+from pathlib import Path
+import argparse
+import re
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+MUSIC = 'Sources/Features/DYYYHideMusicButtonHooks.m'
+HEADER = 'Sources/Features/DYYYHideMusicButtonHooks.h'
+
+
+def code(text):
+    tokens = r'@?"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*'
+    return re.sub(tokens, lambda m: m[0] if not m[0].startswith('/') else
+                  '\n' * m[0].count('\n'), text, flags=re.S)
+
+
+def block(text, start):
+    start = text.find('{', start)
+    if start < 0:
+        return ''
+    depth = 0
+    for end in range(start, len(text)):
+        if text[end] == '{':
+            depth += 1
+        elif text[end] == '}':
+            depth -= 1
+            if not depth:
+                return text[start + 1:end]
+    return ''
+
+
+def body(text, signature):
+    start = text.find(signature)
+    return block(text, start + len(signature)) if start >= 0 else ''
+
+
+def function(text, name):
+    match = re.search(r'(?m)^(?:static\s+)?[^\n;{}=]+\b' + re.escape(name) +
+                      r'\s*\([^;\n]*\)\s*\{', text)
+    return block(text, match.end() - 1) if match else ''
+
+
+def called_code(text, region, levels=1):
+    """Follow only local DYYY helpers; no tree scan or Objective-C emulation."""
+    seen = set()
+    for _ in range(levels):
+        names = set(re.findall(r'\b(DYYY\w+)\s*\(', region)) - seen
+        seen.update(names)
+        region += '\n' + '\n'.join(function(text, name) for name in names)
+    return region
+
+
+def hooks(text, name):
+    return re.findall(r'^%hook ' + re.escape(name) + r'\s*$(.*?)^%end\s*$',
+                      text, re.M | re.S)
+
+
+def has_all(text, *terms):
+    return bool(text) and all(term in text for term in terms)
+
+
+def read_sources(ref=None):
+    paths = ('DYYY.xm', MUSIC, HEADER)
+    if ref:
+        return {path: subprocess.check_output(
+            ['git', '-C', str(ROOT), 'show', ref + ':' + path], text=True)
+                for path in paths}
+    return {path: (ROOT / path).read_text() for path in paths}
+
+
+def contracts(files):
+    xm, music, header = (code(files[path]) for path in ('DYYY.xm', MUSIC, HEADER))
+    stack_hooks = hooks(xm, 'AWEElementStackView')
+    stack = stack_hooks[0] if len(stack_hooks) == 1 else ''
+    layout = body(stack, '- (void)layoutSubviews')
+    right = body(layout, 'if (isRightStack)')
+    arranged = body(stack, '- (NSArray<__kindof UIView *> *)arrangedSubviews')
+    update = function(music, 'DYYYUpdateRightInteractionReflow')
+    eligible = function(music, 'DYYYIsPlaybackRightStack')
+    wants = function(music, 'DYYYRightRowWantsCollapse')
+    keymap = function(music, 'DYYYRightButtonSettingKey')
+    release = function(music, 'DYYYReleaseRightRow')
+    binding = function(music, 'DYYYRightRowHasSameBinding')
+    element = function(music, 'DYYYRightRowHasSameElement')
+    needs = function(music, 'DYYYRightBoundaryNeedsSuspension')
+    suspend = function(music, 'DYYYRightSuspendBoundaries')
+    snapshot = function(music, 'DYYYRightBoundarySnapshotMatches')
+    button_hooks = hooks(xm, 'AWEFeedVideoButton')
+    button = button_hooks[0] if len(button_hooks) == 1 else ''
+    button_layout = body(button, '- (void)layoutSubviews')
+    image = body(button, '- (void)setImage:(id)arg1')
+    collect = function(xm, 'DYYYApplyFeedVideoCollectButtonSettings')
+    progress = hooks(xm, 'AWEPlayInteractionProgressController')
+    offset = body(progress[0], '- (double)sliderYOffset') if len(progress) == 1 else ''
+    release_token = function(music, 'DYYYReleaseInteractionHidden')
+    release_button = function(music, 'DYYYReleaseRightButton')
+    refresh_buttons = function(music, 'DYYYRefreshTrackedRightStacks')
+    before_classification = wants.split('if (!buttonKey && !musicRow) return NO;', 1)[0]
+    button_cleanup = body(before_classification, 'for (UIView *child in row.subviews)') if (
+        'for (UIView *child in row.subviews)' in before_classification) else ''
+    observe = function(music, 'DYYYRightInteractionObserveHiddenWrite')
+    ui_hooks = hooks(xm, 'UIView')
+    ui_hidden = body(ui_hooks[0], '- (void)setHidden:(BOOL)hidden') if len(ui_hooks) == 1 else ''
+    replacement_calls = re.findall(r'\b(DYYY\w*(?:Replac|Compet|Conflict)\w*)\s*\(', release)
+    replacement_guard = called_code(music, '\n'.join(function(music, name) for name in replacement_calls))
+    legacy_image = re.search(r'if\s*\(([^{};]*)\)\s*\{\s*DYYYMarkFeedVideoCollectButtonViewHidden\(self\);', image)
+    legacy_image_condition = legacy_image[1] if legacy_image else ''
+    preserves_image = ('%orig(arg1);' in image or has_all(image,
+                       'UIImage *imageToApply = arg1;', '%orig(imageToApply);'))
+    retry_collect = function(xm, 'DYYYApplyFeedVideoCollectButtonSettingsWithRetry')
+    leaf_hidden = re.search(r'if\s*\(([^{};]*requested[^{};]*child\.hidden[^{};]*)\)\s*explicitWholeItem\s*=\s*YES', wants)
+    owned_leaf = bool(leaf_hidden and (
+        'ownedWholeItem' in leaf_hidden[1] and 'objectForKey:child' in wants or
+        re.search(r'DYYY\w*(?:Own|Owned)\w*\(child', leaf_hidden[1])))
+    scale_rows = re.search(r'=\s*\[self\.arrangedSubviews copy\]', right)
+    skip_nonrow = re.search(r'if\s*\(\s*!\s*\[self\.arrangedSubviews containsObject:view\]\s*\)\s*continue', right)
+    mutation_api = r'\b(?:insertArrangedSubview|removeArrangedSubview|exchangeSubviewAtIndex|bringSubviewToFront|removeFromSuperview)\b'
+    lifecycle = (
+        ('DYYYMusicCoverButtonLayoutSubviews', 'gOrigMusicCoverButtonLayout', 'DYYYHideMusicCoverButtonIfNeeded'),
+        ('DYYYListenFeedViewLayoutSubviews', 'gOrigListenFeedViewLayout', 'DYYYHideMusicContainerIfNeeded'),
+        ('DYYYClassicMusicViewLayoutSubviews', 'gOrigClassicMusicViewLayout', 'DYYYHideMusicContainerIfNeeded'),
+        ('DYYYStyleOneMusicViewLayoutSubviews', 'gOrigStyleOneMusicViewLayout', 'DYYYHideMusicContainerIfNeeded'),
+        ('DYYYStyleTwoMusicViewLayoutSubviews', 'gOrigStyleTwoMusicViewLayout', 'DYYYHideMusicContainerIfNeeded'),
+        ('DYYYCancelMuteAwemeViewLayoutSubviews', 'gOrigCancelMuteAwemeViewLayout', 'DYYYHideCancelMuteViewIfNeeded'),
+        ('DYYYLiveCancelMuteAwemeViewLayoutSubviews', 'gOrigLiveCancelMuteAwemeViewLayout', 'DYYYHideCancelMuteViewIfNeeded'))
+    return {
+        'single-original-stack-layout': len(stack_hooks) == 1 and len(re.findall(
+            r'^- \(void\)layoutSubviews\s*\{', stack, re.M)) == 1,
+        'native-arranged-order-no-remove-reinsert': bool(re.fullmatch(
+            r'\s*NSArray \*originalSubviews = %orig;\s*return originalSubviews;\s*', arranged))
+            and not re.search(mutation_api, stack + music),
+        'reflow-before-native-layout': layout.count('DYYYUpdateRightInteractionReflow(self);') == 1
+            and '%orig;' in layout and layout.index('DYYYUpdateRightInteractionReflow(self);') < layout.index('%orig;'),
+        'narrow-public-apis-in-existing-module': has_all(header,
+            'DYYYUpdateRightInteractionReflow(UIView *stackView)',
+            'DYYYApplyRightInteractionButtonHidden(UIView *button, BOOL hide)'),
+        'only-playback-vertical-right-native-stack': has_all(eligible,
+            'UIStackView.class', 'UILayoutConstraintAxisVertical', '@"right"',
+            'AWEElementStackView', 'AWEPlayInteractionViewController'),
+        'explicit-whole-item-known-not-label-only': has_all(wants,
+            'if (!buttonKey && !musicRow) return NO;', 'explicitWholeItem')
+            and has_all(keymap, 'DYYYHideLikeButton', 'DYYYHideCommentButton',
+                        'DYYYHideCollectButton', 'DYYYHideShareButton') and 'Label' not in keymap,
+        'visible-sibling-veto': has_all(wants, '!child.hidden', 'visibleSibling',
+                                      'return explicitWholeItem && !visibleSibling;'),
+        'native-prehidden-row-not-owned': has_all(update, '!lease && row.hidden',
+            'continue;', 'lease.hiddenOwned = YES;') and
+            ('row.hidden = YES;' in update or
+             'DYYYClaimInteractionHidden(row, DYYYInteractionHiddenRow, lease)' in update),
+        'physical-binding-validation': has_all(binding, 'row.superview != lease.stack',
+            'DYYYRightRowHasSameElement(lease)', 'row.subviews.count',
+            'lease.children.count', 'containsObject:child') and has_all(element,
+            'lease.elementName', 'lease.element ==', '@"element"'),
+        'invalid-bindings-retired-before-reflow': has_all(update,
+            '!DYYYRightRowHasSameBinding(lease)', '[state.rows removeObjectIdenticalTo:lease]')
+            and update.index('!DYYYRightRowHasSameBinding(lease)') < update.index('BOOL collapse'),
+        'button-lease-retired-before-unknown-row-return': has_all(button_cleanup,
+            '[gDYYYRightButtons objectForKey:child]',
+            'buttonLease && !DYYYRightButtonHasSameBinding(child, buttonLease)',
+            'DYYYReleaseRightButton(child);'),
+        'defaults-button-lease-validates-full-binding': has_all(refresh_buttons,
+            'gDYYYRightButtons.keyEnumerator.allObjects',
+            '!DYYYRightButtonHasSameBinding(button, lease)',
+            '!DYYYGetBool(lease.settingKey)', 'DYYYReleaseRightButton(button);'),
+        'button-physical-token-release-not-binding-gated': has_all(release_button,
+            '[gDYYYRightButtons removeObjectForKey:button];',
+            'DYYYReleaseInteractionHidden(button, DYYYInteractionHiddenButton, lease);')
+            and 'DYYYRightButtonHasSameBinding' not in release_button,
+        'owned-physical-hidden-release-token': has_all(release,
+            'DYYYReleaseInteractionHidden(row, DYYYInteractionHiddenRow, lease)') and
+            has_all(release_token, 'lease.kind != kind', 'lease.owner != owner',
+                    'DYYYWriteInteractionHidden(view, NO)') and not re.search(
+                r'if\s*\([^{};]*(?:SameBinding|sameBinding|SameElement|sameElement)[^{};]*\)\s*DYYYReleaseInteractionHidden\(row', release),
+        'native-same-value-write-revokes-token-in-existing-hook': len(ui_hooks) == 1
+            and ui_hidden.count('DYYYRightInteractionObserveHiddenWrite(self);') == 1
+            and ui_hidden.lstrip().startswith('DYYYRightInteractionObserveHiddenWrite(self);')
+            and ('gDYYYInteractionHiddenMutationDepth' in observe or
+                 'gDYYYInteractionHiddenWritingView == view' in observe)
+            and has_all(observe, 'atomic_load_explicit', 'objc_setAssociatedObject',
+                        'removeObjectForKey:view', 'rowLease.hiddenOwned = NO;')
+            and not re.search(r'view\.hidden\s*=|view\.hidden\s*==', observe),
+        'required-local-vertical-boundaries-only': has_all(needs, '!c.active',
+            'c.priority != UILayoutPriorityRequired', 'c.relation != NSLayoutRelationEqual',
+            '@"UISV-"', 'DYYYRightBoundaryIsLocal', 'NSLayoutAttributeTop',
+            'NSLayoutAttributeBottom') and 'c.active = NO;' in suspend,
+        'constraint-snapshot-and-inactive-restore': has_all(snapshot,
+            'c.firstItem ==', 'c.secondItem ==', 'c.firstAttribute ==',
+            'c.secondAttribute ==', 'c.relation ==', 'c.multiplier ==',
+            'c.constant ==', 'c.priority ==', 'c.identifier') and has_all(release,
+            '!c.active', 'DYYYRightBoundarySnapshotMatches(saved)', 'c.active = YES;'),
+        'constraint-active-replacement-veto-not-membership': bool(replacement_calls) and
+            bool(re.search(r'!\s*DYYY\w*(?:Replac|Compet|Conflict)\w*\s*\(', release)) and
+            has_all(replacement_guard, 'active', 'firstItem', 'secondItem',
+                    'firstAttribute', 'secondAttribute'),
+        'native-prehidden-leaf-not-owned': owned_leaf,
+        'reentrant-and-idempotent-layout': has_all(update, 'if (state.updating) return;',
+            'state.updating = YES;', 'state.updating = NO;', 'if (!row.hidden)',
+            'if (changed) [stack setNeedsLayout]') and has_all(suspend,
+            'old.constraint.active', 'DYYYRightBoundarySnapshotMatches(old)'),
+        'existing-leaf-lifecycles-call-native-first': all(
+            has_all(function(music, name), original, apply) and
+            function(music, name).index(original) < function(music, name).index(apply)
+            for name, original, apply in lifecycle) and has_all(
+                function(music, 'DYYYSetMusicChromeHidden'),
+                'DYYYRefreshRightStackContainingView(view)'),
+        'button-layout-whole-item-before-legacy-remove': has_all(button_layout,
+            'DYYYApplyRightInteractionButtonHidden(self, hideBtn)', 'handledRightItem',
+            'DYYYUpdateButtonLabels(self, hideLabel, isCollectButton)') and
+            ('if (hideBtn && !handledRightItem)' in button_layout or bool(re.search(
+                r'if\s*\([^{};]*handledRightItem[^{};]*\)\s*return;', body(button_layout, 'if (hideBtn)')))),
+        'collect-right-image-input-not-cleared': preserves_image and
+            ('DYYYApplyRightInteractionButtonHidden(self, YES)' in image) and
+            ('!DYYYApplyRightInteractionButtonHidden(self, YES)' in legacy_image_condition or
+             'if (DYYYApplyRightInteractionButtonHidden(self, YES))' in image) and
+            has_all(collect, 'DYYYApplyRightInteractionButtonHidden(button, hideButton)',
+                    'if (!hideButton) DYYYUpdateButtonLabels'),
+        'collect-init-attach-disable-no-destructive-prebinding': preserves_image and
+            ('self.window' in legacy_image_condition or bool(re.search(
+                r'(?:!self\.superview|self\.superview\s*==\s*nil|DYYY\w*Defer\w*\(self\))', image))) and
+            has_all(collect, 'if (!button.window) return;',
+                    'DYYYApplyRightInteractionButtonHidden(button, hideButton)') and
+            has_all(retry_collect, '!button.window', 'DYYYApplyRightInteractionButtonHidden(button,'),
+        'scale-hidden-arranged-rows-excluded-readonly': bool(scale_rows or skip_nonrow or
+            '[self.arrangedSubviews containsObject:view]' in right)
+            and bool(re.search(r'if\s*\([^;{}]*view\.hidden[^;{}]*\)\s*continue', right))
+            and has_all(right, 'DYYYElementScale', 'viewHeight',
+                        'ty += (viewHeight - viewHeight * scale) / 2;')
+            and not re.search(r'view\.(?:frame|bounds|hidden)\s*=', right),
+        'no-fixed-32-or-minus60-stack-move': bool(right)
+            and 'CGAffineTransformTranslate' not in right
+            and not re.search(r'(?<![\w.])(?:-60|32)(?:\.0)?\b', right)
+            and not re.search(r'\.(?:frame|center)\s*=', update),
+        'existing-slider-plus60-preserved': has_all(offset,
+            'offset < -0.5 && offset > -300.0', 'return offset + 60.0;'),
+    }
+
+
+def mutations(files):
+    """In-memory source counterexamples; never edit production to manufacture RED."""
+    cases = (
+        ('lost-prelayout-call', 'DYYY.xm', 'DYYYUpdateRightInteractionReflow(self);',
+         '(void)self;', 'reflow-before-native-layout'),
+        ('reordered-native-array', 'DYYY.xm', 'return originalSubviews;',
+         'return [originalSubviews reversedArray];', 'native-arranged-order-no-remove-reinsert'),
+        ('fixed-32-translation', 'DYYY.xm', 'CGFloat right_tx =',
+         'ty += 32.0; CGFloat right_tx =', 'no-fixed-32-or-minus60-stack-move'),
+        ('fixed-minus60-translation', 'DYYY.xm', 'CGFloat right_tx =',
+         'ty += -60.0; CGFloat right_tx =', 'no-fixed-32-or-minus60-stack-move'),
+        ('unknown-row-collapse', MUSIC, 'if (!buttonKey && !musicRow) return NO;',
+         '(void)buttonKey;', 'explicit-whole-item-known-not-label-only'),
+        ('visible-sibling-swallowed', MUSIC, 'return explicitWholeItem && !visibleSibling;',
+         'return explicitWholeItem;', 'visible-sibling-veto'),
+        ('label-setting-as-whole-item', MUSIC, 'return @"DYYYHideShareButton";',
+         'return @"DYYYHideShareLabel";', 'explicit-whole-item-known-not-label-only'),
+        ('optional-constraint-suspended', MUSIC, 'c.priority != UILayoutPriorityRequired',
+         'NO', 'required-local-vertical-boundaries-only'),
+        ('stale-constraint-restore', MUSIC, 'DYYYRightBoundarySnapshotMatches(saved)',
+         'YES', 'constraint-snapshot-and-inactive-restore'),
+        ('right-image-cleared', 'DYYY.xm', '%orig(imageToApply);',
+         '%orig(nil);', 'collect-right-image-input-not-cleared'),
+        ('native-prehidden-leaf-claimed', MUSIC,
+         'requested && child.hidden && ownedWholeItem', 'requested && child.hidden',
+         'native-prehidden-leaf-not-owned'),
+        ('native-same-value-observer-lost', 'DYYY.xm',
+         'DYYYRightInteractionObserveHiddenWrite(self);', '(void)self;',
+         'native-same-value-write-revokes-token-in-existing-hook'),
+        ('active-anchor-replacement-ignored', MUSIC,
+         '!DYYYRightBoundaryHasReplacement(saved, row)', 'YES',
+         'constraint-active-replacement-veto-not-membership'),
+        ('button-only-lease-cleanup-lost', MUSIC,
+         'if (buttonLease && !DYYYRightButtonHasSameBinding(child, buttonLease)) DYYYReleaseRightButton(child);',
+         '(void)child;', 'button-lease-retired-before-unknown-row-return'),
+        ('button-only-cleanup-after-unknown-return', MUSIC,
+         'for (UIView *child in row.subviews) {\n        DYYYRightButtonLease *buttonLease',
+         'if (!buttonKey && !musicRow) return NO;\n    for (UIView *child in row.subviews) {\n        DYYYRightButtonLease *buttonLease',
+         'button-lease-retired-before-unknown-row-return'),
+        ('defaults-button-element-binding-ignored', MUSIC,
+         '!DYYYRightButtonHasSameBinding(button, lease) || !DYYYGetBool(lease.settingKey)',
+         'button.superview != lease.row || !DYYYGetBool(lease.settingKey)',
+         'defaults-button-lease-validates-full-binding'),
+        ('button-physical-release-hard-binding-gate', MUSIC,
+         'DYYYReleaseInteractionHidden(button, DYYYInteractionHiddenButton, lease);',
+         'if (DYYYRightButtonHasSameBinding(button, lease)) DYYYReleaseInteractionHidden(button, DYYYInteractionHiddenButton, lease);',
+         'button-physical-token-release-not-binding-gated'),
+        ('collect-destructive-init-reintroduced', 'DYYY.xm',
+         '!DYYYApplyRightInteractionButtonHidden(self, YES) && self.window)',
+         '!DYYYApplyRightInteractionButtonHidden(self, YES))',
+         'collect-init-attach-disable-no-destructive-prebinding'),
+    )
+    failures = 0
+    for name, path, old, new, contract in cases:
+        candidate = dict(files)
+        if old not in candidate[path]:
+            print('FAIL source counterexample: missing current mutation site ' + name)
+            failures += 1
+            continue
+        if name == 'right-image-cleared':
+            start = candidate[path].index('%hook AWEFeedVideoButton')
+            candidate[path] = candidate[path][:start] + candidate[path][start:].replace(old, new, 1)
+        else:
+            candidate[path] = candidate[path].replace(old, new, 1)
+        rejected = not contracts(candidate)[contract]
+        print(('PASS' if rejected else 'FAIL') + ' source counterexample: ' + name)
+        failures += not rejected
+    return failures
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--source-ref', help='read the three production files with git show; no checkout/write')
+    parser.add_argument('--contracts-only', action='store_true')
+    args = parser.parse_args()
+    files = read_sources(args.source_ref)
+    results = contracts(files)
+    for name, passed in results.items():
+        print(('PASS' if passed else 'FAIL') + ' right-stack source contract: ' + name)
+    failures = sum(not passed for passed in results.values())
+    print('SOURCE_CONTRACTS total=%d failed=%d ref=%s' %
+          (len(results), failures, args.source_ref or 'working-tree'))
+    if not args.contracts_only:
+        failures += mutations(files)
+        result = subprocess.run([sys.executable, '-B',
+                                 str(Path(__file__).with_name('right_stack_reflow_model_tests.py'))])
+        failures += result.returncode != 0
+    print('EVIDENCE: source contracts / in-memory source counterexamples / independent model; '
+          'production UIKit executions=0; device acceptance is separate.')
+    return 1 if failures else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

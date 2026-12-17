@@ -744,7 +744,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @property(nonatomic, assign) BOOL isAppearing;
 @end
 
-@interface AWEElementStackView : UIView
+@interface AWEElementStackView : UIStackView
 @property(nonatomic, copy) NSString *accessibilityLabel;
 @property(nonatomic, assign) CGRect frame;
 @property(nonatomic, strong) NSArray *subviews;

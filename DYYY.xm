@@ -3969,7 +3969,15 @@ static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button) 
         return;
     }
 
-    if (DYYYFeedVideoCollectButtonHideEnabled()) {
+    BOOL hideButton = DYYYFeedVideoCollectButtonHideEnabled();
+    if (DYYYApplyRightInteractionButtonHidden(button, hideButton)) {
+        // 已知播放页 right 行由可恢复 hidden + 原生 stack 收缩管理；不拆掉原生内容。
+        if (!hideButton) DYYYUpdateButtonLabels(button, DYYYGetBool(@"DYYYHideCollectLabel"), YES);
+        return;
+    }
+    if (hideButton) {
+        // 尚未挂入窗口时无法区分将来的 right 行与兼容容器，延后破坏性旧路径。
+        if (!button.window) return;
         DYYYMarkFeedVideoCollectButtonViewHidden(button);
         [button removeFromSuperview];
         return;
@@ -3984,7 +3992,9 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
     }
 
     DYYYApplyFeedVideoCollectButtonSettings(button);
-    if (!DYYYFeedVideoCollectButtonHideEnabled() || objc_getAssociatedObject(button, &kDYYYFeedVideoCollectButtonDeferredApplyKey)) {
+    // 已知 right 行不再进入旧的延迟强隐藏；未绑定初始化也不预先清图或排队。
+    if (!button.window || DYYYApplyRightInteractionButtonHidden(button, DYYYFeedVideoCollectButtonHideEnabled()) ||
+        !DYYYFeedVideoCollectButtonHideEnabled() || objc_getAssociatedObject(button, &kDYYYFeedVideoCollectButtonDeferredApplyKey)) {
         return;
     }
 
@@ -4072,7 +4082,9 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 	}
 
     BOOL isCollectButton = DYYYIsFeedVideoCollectButton(self) || DYYYFeedVideoCollectKeywordMatches(nameString);
-    if (isCollectButton && DYYYFeedVideoCollectButtonHideEnabled()) {
+    if (isCollectButton && DYYYFeedVideoCollectButtonHideEnabled() &&
+        !DYYYApplyRightInteractionButtonHidden(self, YES) && self.window) {
+        // 只有已进入窗口的非 right 兼容容器保留旧强隐藏；未绑定阶段保留宿主的新图。
         DYYYMarkFeedVideoCollectButtonViewHidden(self);
         %orig(nil);
         return;
@@ -4116,7 +4128,9 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
         hideLabel = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideCollectLabel"];
     }
 
+    BOOL handledRightItem = DYYYApplyRightInteractionButtonHidden(self, hideBtn);
     if (hideBtn) {
+        if (handledRightItem || !self.window) return;
         if (isCollectButton) {
             DYYYApplyFeedVideoCollectButtonSettingsWithRetry(self);
         } else {
@@ -14228,6 +14242,8 @@ static BOOL DYYYViewHideGate(void) {
 %hook UIView
 
 - (void)setHidden:(BOOL)hidden {
+    // 仅通知已有 right/music 物理隐藏令牌让权；不在全局 setter 决定或改写显隐。
+    DYYYRightInteractionObserveHiddenWrite(self);
     // 41.3 在作者详情分页后会重新显示评论栏的同尺寸深色兄弟背景；隐藏评论期间只拦这个精确对象。
     if (!hidden && DYYYIsCommentInputDarkReserveSibling(self)) {
         %orig(YES);
@@ -15568,6 +15584,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 }
 
 - (void)layoutSubviews {
+    // 先同步整项 hidden / 本行必要边界，再由 UIStackView 原实现计算位置与高度。
+    DYYYUpdateRightInteractionReflow(self);
     BOOL insidePlayInteraction = DYYYViewIsInsidePlayInteraction(self);
     // 只清理播放交互层左侧栏。全局 reset 会把作品详情等页面里 element hook 已写好的缩放清掉。
     if (insidePlayInteraction) {
@@ -15615,6 +15633,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
                     NSArray *subviews = [self.subviews copy];
                     CGFloat ty = 0;
                     for (UIView *view in subviews) {
+                        // hidden arranged 行的旧 frame 可能尚未清零，不让它继续贡献缩放补偿。
+                        if (view.hidden && [self.arrangedSubviews containsObject:view]) continue;
                         CGFloat viewHeight = view.frame.size.height;
                         ty += (viewHeight - viewHeight * scale) / 2;
                     }
