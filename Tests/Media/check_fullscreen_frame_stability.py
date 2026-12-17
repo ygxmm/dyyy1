@@ -78,19 +78,6 @@ check('BOOL isRightStack = ([label isEqualToString:@"right"] || hasAvatar);' in 
       'AWEPlayInteractionUserAvatarOptElementElement' in stack_layout and
       'elementClassName' in stack_layout,
       '右栈识别保留 label、avatar 与 element class fallback')
-scale_start = right_stack.find('if (scaleValue.length > 0) {')
-scale_end = -1
-if scale_start >= 0:
-    scale_open = right_stack.find('{', scale_start)
-    depth = 0
-    for index in range(scale_open, len(right_stack)):
-        if right_stack[index] == '{':
-            depth += 1
-        elif right_stack[index] == '}':
-            depth -= 1
-            if depth == 0:
-                scale_end = index
-                break
 arranged_subviews_match = re.search(
     r'^- \(NSArray<__kindof UIView \*> \*\)arrangedSubviews\s*\{(.*?)^\}',
     stack_hook, re.M | re.S)
@@ -99,7 +86,7 @@ check(arranged_subviews_match is not None and
       'NSArray *originalSubviews = %orig;' in arranged_subviews and
       'return originalSubviews;' in arranged_subviews,
       'arrangedSubviews 继续 %orig 返回原生排列顺序')
-scale_start = right_stack.find('if (scaleValue.length > 0) {')
+scale_start = right_stack.find('if (scale > 0 && isfinite(scale)) {')
 scale_end = -1
 if scale_start >= 0:
     scale_open = right_stack.find('{', scale_start)
@@ -115,12 +102,17 @@ if scale_start >= 0:
 check(scale_start >= 0 and scale_end >= 0 and
       'DYYYElementScale' in right_stack and
       'self.transform = CGAffineTransformIdentity;' in right_stack and
-      'CGFloat scale = [scaleValue floatValue];' in right_stack and
-      'scale > 0 && scale != 1.0' in right_stack and
+      'CGFloat scale = scaleValue.length > 0 ? [scaleValue floatValue] : 1.0;' in right_stack and
+      'if (scale > 0 && isfinite(scale))' in right_stack and
       'ty += (viewHeight - viewHeight * scale) / 2;' in right_stack and
-      'right_tx = (frameWidth - frameWidth * scale) / 2;' in right_stack and
-      'self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, ty);' in right_stack,
-      '保留用户缩放值、重置及右栈原有缩放计算')
+      'CGFloat right_tx = (frameWidth - frameWidth * scale) / 2;' in right_stack and
+      'CGFloat right_ty = ty;' in right_stack and
+      'CGPointMake(0, -5.0)' in right_stack and
+      '[superview convertPoint:CGPointZero fromView:window]' in right_stack and
+      '[superview convertPoint:CGPointMake(0, -5.0) fromView:window]' in right_stack and
+      'right_ty += offsetInSuperview.y - originInSuperview.y;' in right_stack and
+      'self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, right_ty);' in right_stack,
+      '保留用户缩放值并以窗口坐标重算右栏上移 5pt')
 check('CGAffineTransformTranslate' not in right_stack and
       not re.search(r'(?<![\\w])-60(?:\\.0)?\\b', right_stack) and
       'CGAffineTransformTranslate(self.transform, 0, -60.0)' not in xm,

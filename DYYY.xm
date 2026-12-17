@@ -15627,23 +15627,27 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
         if (isRightStack) {
             NSString *scaleValue = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYElementScale"];
             self.transform = CGAffineTransformIdentity;
-            if (scaleValue.length > 0) {
-                CGFloat scale = [scaleValue floatValue];
-                if (scale > 0 && scale != 1.0) {
-                    NSArray *subviews = [self.subviews copy];
-                    CGFloat ty = 0;
-                    for (UIView *view in subviews) {
-                        // hidden arranged 行的旧 frame 可能尚未清零，不让它继续贡献缩放补偿。
-                        if (view.hidden && [self.arrangedSubviews containsObject:view]) continue;
-                        CGFloat viewHeight = view.frame.size.height;
-                        ty += (viewHeight - viewHeight * scale) / 2;
-                    }
-                    CGFloat frameWidth = self.frame.size.width;
-                    CGFloat right_tx = (frameWidth - frameWidth * scale) / 2;
-                    self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, ty);
-                } else {
-                    self.transform = CGAffineTransformIdentity;
+            CGFloat scale = scaleValue.length > 0 ? [scaleValue floatValue] : 1.0;
+            if (scale > 0 && isfinite(scale)) {
+                NSArray *subviews = [self.subviews copy];
+                CGFloat ty = 0;
+                for (UIView *view in subviews) {
+                    // hidden arranged 行的旧 frame 可能尚未清零，不让它继续贡献缩放补偿。
+                    if (view.hidden && [self.arrangedSubviews containsObject:view]) continue;
+                    CGFloat viewHeight = view.frame.size.height;
+                    ty += (viewHeight - viewHeight * scale) / 2;
                 }
+                CGFloat frameWidth = self.frame.size.width;
+                CGFloat right_tx = (frameWidth - frameWidth * scale) / 2;
+                CGFloat right_ty = ty;
+                UIWindow *window = self.window;
+                UIView *superview = self.superview;
+                if (window && superview) {
+                    CGPoint originInSuperview = [superview convertPoint:CGPointZero fromView:window];
+                    CGPoint offsetInSuperview = [superview convertPoint:CGPointMake(0, -5.0) fromView:window];
+                    right_ty += offsetInSuperview.y - originInSuperview.y;
+                }
+                self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, right_ty);
             }
 
         }
