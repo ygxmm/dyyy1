@@ -15626,10 +15626,6 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
                 }
             }
 
-            // 保留历史全屏右栈本地上移 60pt；该平移追加在缩放变换后，会随缩放复合。
-            if (DYYYGetBool(@"DYYYEnableFullScreen")) {
-                self.transform = CGAffineTransformTranslate(self.transform, 0, -60.0);
-            }
         }
         // 左侧昵称/文案元素按子元素分别缩放
         else if (hasScalableLeftElement) {

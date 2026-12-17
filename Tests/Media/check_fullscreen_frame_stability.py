@@ -89,22 +89,52 @@ if scale_start >= 0:
             if depth == 0:
                 scale_end = index
                 break
-right_translation = re.search(
-    r'if \(DYYYGetBool\(@"DYYYEnableFullScreen"\)\)\s*\{\s*'
-    r'self\.transform = CGAffineTransformTranslate\(self\.transform, 0, -60\.0\);\s*\}',
-    right_stack, re.S)
-translate_call = 'CGAffineTransformTranslate(self.transform, 0, -60.0)'
+arranged_subviews_match = re.search(
+    r'^- \(NSArray<__kindof UIView \*> \*\)arrangedSubviews\s*\{(.*?)^\}',
+    stack_hook, re.M | re.S)
+arranged_subviews = arranged_subviews_match.group(1) if arranged_subviews_match else ''
+check(arranged_subviews_match is not None and
+      'NSArray *originalSubviews = %orig;' in arranged_subviews and
+      'return originalSubviews;' in arranged_subviews,
+      'arrangedSubviews 继续 %orig 返回原生排列顺序')
+scale_start = right_stack.find('if (scaleValue.length > 0) {')
+scale_end = -1
+if scale_start >= 0:
+    scale_open = right_stack.find('{', scale_start)
+    depth = 0
+    for index in range(scale_open, len(right_stack)):
+        if right_stack[index] == '{':
+            depth += 1
+        elif right_stack[index] == '}':
+            depth -= 1
+            if depth == 0:
+                scale_end = index
+                break
 check(scale_start >= 0 and scale_end >= 0 and
       'DYYYElementScale' in right_stack and
       'self.transform = CGAffineTransformIdentity;' in right_stack and
       'CGFloat scale = [scaleValue floatValue];' in right_stack and
       'scale > 0 && scale != 1.0' in right_stack and
-      'self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, ty);' in right_stack and
-      right_translation is not None and right_stack.count(translate_call) == 1 and
-      xm.count(translate_call) == 1 and right_translation.start() > scale_end and
-      '保留历史全屏右栈本地上移 60pt' in right_stack and
-      '随缩放复合' in right_stack,
-      '保留缩放重置与计算；唯一全屏 60pt 平移位于其后')
+      'ty += (viewHeight - viewHeight * scale) / 2;' in right_stack and
+      'right_tx = (frameWidth - frameWidth * scale) / 2;' in right_stack and
+      'self.transform = CGAffineTransformMake(scale, 0, 0, scale, right_tx, ty);' in right_stack,
+      '保留用户缩放值、重置及右栈原有缩放计算')
+check('CGAffineTransformTranslate' not in right_stack and
+      not re.search(r'(?<![\\w])-60(?:\\.0)?\\b', right_stack) and
+      'CGAffineTransformTranslate(self.transform, 0, -60.0)' not in xm,
+      '右栈不再包含固定 -60 平移')
+native_interaction = method('+ (BOOL)layoutNativeInteraction:')
+home_interaction = method('+ (void)layoutInteraction:')
+check('activeBottomBar' in native_interaction and
+      'bottomBarRect:bar followingView:view controller:controller' in native_interaction and
+      'CGRectGetMinY([parent convertRect:barRect fromView:view.window])' in native_interaction and
+      'CGFloat height = MIN(CGRectGetMaxY(parent.bounds), bottom) - frame.origin.y;' in native_interaction and
+      'frame.size.height = height; view.frame = frame;' in native_interaction and
+      '[self tabBars].allObjects' in home_interaction and
+      '[self bottomBarRect:tabBar followingView:view controller:controller]' in home_interaction and
+      '[DYYYFullscreenGeometry unoccludedViewport:guide top:CGRectGetMinY(guide) panel:tabRect gap:0]' in home_interaction and
+      'target = [parent convertRect:guide fromView:view.window];' in home_interaction,
+      '互动根视图由协调器按实际底栏几何自动定位')
 progress_slider_hooks = re.findall(r'^%hook AWEFeedProgressSlider\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 progress_controller_hooks = re.findall(r'^%hook AWEPlayInteractionProgressController\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 progress_slider = progress_slider_hooks[0] if len(progress_slider_hooks) == 1 else ''
