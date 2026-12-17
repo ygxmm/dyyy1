@@ -43,16 +43,6 @@ def function(text, name):
     return block(text, match.end() - 1) if match else ''
 
 
-def called_code(text, region, levels=1):
-    """Follow only local DYYY helpers; no tree scan or Objective-C emulation."""
-    seen = set()
-    for _ in range(levels):
-        names = set(re.findall(r'\b(DYYY\w+)\s*\(', region)) - seen
-        seen.update(names)
-        region += '\n' + '\n'.join(function(text, name) for name in names)
-    return region
-
-
 def hooks(text, name):
     return re.findall(r'^%hook ' + re.escape(name) + r'\s*$(.*?)^%end\s*$',
                       text, re.M | re.S)
@@ -88,6 +78,16 @@ def contracts(files):
     needs = function(music, 'DYYYRightBoundaryNeedsSuspension')
     suspend = function(music, 'DYYYRightSuspendBoundaries')
     snapshot = function(music, 'DYYYRightBoundarySnapshotMatches')
+    pin_decl_start = music.find('@interface DYYYRightBoundaryPin : NSObject')
+    pin_decl_end = music.find('@end', pin_decl_start) if pin_decl_start >= 0 else -1
+    pin_decl = music[pin_decl_start:pin_decl_end] if pin_decl_start >= 0 and pin_decl_end >= 0 else ''
+    lease_decl_start = music.find('@interface DYYYRightBoundaryLease : NSObject')
+    lease_decl_end = music.find('@end', lease_decl_start) if lease_decl_start >= 0 else -1
+    lease_decl = music[lease_decl_start:lease_decl_end] if lease_decl_start >= 0 and lease_decl_end >= 0 else ''
+    pin_boundary = function(music, 'DYYYRightPinBoundary')
+    shares = function(music, 'DYYYRightBoundarySharesAnchors')
+    replacement = function(music, 'DYYYRightBoundaryHasReplacement')
+    validate_boundary = function(music, 'DYYYRightValidateBoundary')
     button_hooks = hooks(xm, 'AWEFeedVideoButton')
     button = button_hooks[0] if len(button_hooks) == 1 else ''
     button_layout = body(button, '- (void)layoutSubviews')
@@ -104,8 +104,6 @@ def contracts(files):
     observe = function(music, 'DYYYRightInteractionObserveHiddenWrite')
     ui_hooks = hooks(xm, 'UIView')
     ui_hidden = body(ui_hooks[0], '- (void)setHidden:(BOOL)hidden') if len(ui_hooks) == 1 else ''
-    replacement_calls = re.findall(r'\b(DYYY\w*(?:Replac|Compet|Conflict)\w*)\s*\(', release)
-    replacement_guard = called_code(music, '\n'.join(function(music, name) for name in replacement_calls))
     legacy_image = re.search(r'if\s*\(([^{};]*)\)\s*\{\s*DYYYMarkFeedVideoCollectButtonViewHidden\(self\);', image)
     legacy_image_condition = legacy_image[1] if legacy_image else ''
     preserves_image = ('%orig(arg1);' in image or has_all(image,
@@ -186,20 +184,66 @@ def contracts(files):
             'c.priority != UILayoutPriorityRequired', 'c.relation != NSLayoutRelationEqual',
             '@"UISV-"', 'DYYYRightBoundaryIsLocal', 'NSLayoutAttributeTop',
             'NSLayoutAttributeBottom') and 'c.active = NO;' in suspend,
+        'constraint-lease-endpoints-weak-and-pin-strong': has_all(lease_decl,
+            '@property(nonatomic, strong) NSLayoutConstraint *constraint;',
+            '@property(nonatomic, weak) UIView *row;',
+            '@property(nonatomic, weak) id firstItem;',
+            '@property(nonatomic, weak) id secondItem;') and has_all(pin_decl,
+            '@property(nonatomic, strong) UIView *row;',
+            '@property(nonatomic, strong) id firstItem;',
+            '@property(nonatomic, strong) id secondItem;') and has_all(pin_boundary,
+            'pin.row = saved.row;', 'pin.firstItem = saved.firstItem;',
+            'pin.secondItem = saved.secondItem;',
+            'DYYYRightBoundaryIsLocal(pin.firstItem, pin.secondItem, pin.row)') and
+            pin_boundary.index('pin.secondItem = saved.secondItem;') <
+            pin_boundary.index('DYYYRightBoundaryIsLocal(pin.firstItem, pin.secondItem, pin.row)'),
+        'old-endpoint-access-gated-before-any-old-metadata': has_all(validate_boundary,
+            'DYYYRightPinBoundary(saved, row)', 'if (!pin) return NO;',
+            'NSLayoutConstraint *c = saved.constraint;',
+            'DYYYRightBoundarySnapshotMatches(saved)',
+            'DYYYRightBoundaryHasReplacement(saved, pin)',
+            'if (restore) c.active = YES;') and
+            validate_boundary.index('if (!pin) return NO;') <
+            validate_boundary.index('NSLayoutConstraint *c = saved.constraint;') <
+            validate_boundary.index('DYYYRightBoundarySnapshotMatches(saved)') <
+            validate_boundary.index('if (restore) c.active = YES;') and
+            not re.search(r'\b(?:saved|c)\.(?:firstItem|secondItem)\b', validate_boundary) and
+            not re.search(r'\b(?:lease|c)\.(?:firstItem|secondItem)\b', snapshot) and
+            not re.search(r'\b(?:saved|c)\.(?:firstItem|secondItem)\b', release),
+        'active-current-constraint-children-pinned-before-inspection': has_all(suspend,
+            'NSArray<UIView *> *children = [row.subviews copy];',
+            'for (NSLayoutConstraint *c in [row.constraints copy])',
+            'if (!c.active) continue;',
+            '__attribute__((objc_precise_lifetime)) DYYYRightBoundaryPin *pin',
+            'pin.firstItem = c.firstItem;', 'pin.secondItem = c.secondItem;',
+            'DYYYRightBoundaryNeedsSuspension(c, pin)',
+            '[children containsObject:child]', 'c.active = NO;') and
+            suspend.index('NSArray<UIView *> *children = [row.subviews copy];') <
+            suspend.index('for (NSLayoutConstraint *c in [row.constraints copy])') <
+            suspend.index('if (!c.active) continue;') < suspend.index('pin.firstItem = c.firstItem;') <
+            suspend.index('DYYYRightBoundaryNeedsSuspension(c, pin)') < suspend.index('c.active = NO;'),
         'constraint-snapshot-and-inactive-restore': has_all(snapshot,
-            'c.firstItem ==', 'c.secondItem ==', 'c.firstAttribute ==',
-            'c.secondAttribute ==', 'c.relation ==', 'c.multiplier ==',
-            'c.constant ==', 'c.priority ==', 'c.identifier') and has_all(release,
-            '!c.active', 'DYYYRightBoundarySnapshotMatches(saved)', 'c.active = YES;'),
-        'constraint-active-replacement-veto-not-membership': bool(replacement_calls) and
-            bool(re.search(r'!\s*DYYY\w*(?:Replac|Compet|Conflict)\w*\s*\(', release)) and
-            has_all(replacement_guard, 'active', 'firstItem', 'secondItem',
-                    'firstAttribute', 'secondAttribute'),
+            'c.firstAttribute == lease.firstAttribute', 'c.secondAttribute == lease.secondAttribute',
+            'c.relation == lease.relation', 'c.multiplier == lease.multiplier',
+            'c.constant == lease.constant', 'c.priority == lease.priority', 'c.identifier') and
+            has_all(validate_boundary, 'c.active', 'DYYYRightBoundarySnapshotMatches(saved)',
+                    'if (restore) c.active = YES;') and
+            has_all(release, 'DYYYRightValidateBoundary(saved, row, YES);'),
+        'constraint-active-replacement-veto-not-membership': has_all(replacement,
+            'for (NSLayoutConstraint *current in [pin.row.constraints copy])',
+            'current != saved.constraint && current.active',
+            'DYYYRightBoundarySharesAnchors(current, saved, pin)') and has_all(shares,
+            'if (!current.active) return NO;', 'id first = current.firstItem;',
+            'id second = current.secondItem;', 'first == pin.firstItem',
+            'current.firstAttribute == saved.firstAttribute') and
+            'saved.constraint.firstItem' not in shares and 'saved.constraint.secondItem' not in shares and
+            'DYYYRightBoundaryHasReplacement(saved, pin)' in validate_boundary,
         'native-prehidden-leaf-not-owned': owned_leaf,
         'reentrant-and-idempotent-layout': has_all(update, 'if (state.updating) return;',
             'state.updating = YES;', 'state.updating = NO;', 'if (!row.hidden)',
             'if (changed) [stack setNeedsLayout]') and has_all(suspend,
-            'old.constraint.active', 'DYYYRightBoundarySnapshotMatches(old)'),
+            'DYYYRightValidateBoundary(old, row, NO)',
+            '[lease.boundaries removeObjectIdenticalTo:old]'),
         'existing-leaf-lifecycles-call-native-first': all(
             has_all(function(music, name), original, apply) and
             function(music, name).index(original) < function(music, name).index(apply)
@@ -229,6 +273,19 @@ def contracts(files):
             and has_all(right, 'DYYYElementScale', 'viewHeight',
                         'ty += (viewHeight - viewHeight * scale) / 2;')
             and not re.search(r'view\.(?:frame|bounds|hidden)\s*=', right),
+        'window-space-five-point-upshift': has_all(right,
+            'CGFloat scale = scaleValue.length > 0 ? [scaleValue floatValue] : 1.0;',
+            'if (scale > 0 && isfinite(scale))', 'CGFloat right_ty = ty;',
+            'CGPointMake(0, -5.0)',
+            '[superview convertPoint:CGPointZero fromView:window]',
+            '[superview convertPoint:CGPointMake(0, -5.0) fromView:window]',
+            'right_ty += offsetInSuperview.y - originInSuperview.y;',
+            'CGAffineTransformMake(scale, 0, 0, scale, right_tx, right_ty)') and
+            right.index('self.transform = CGAffineTransformIdentity;') <
+            right.index('CGFloat right_ty = ty;') <
+            right.index('CGPointMake(0, -5.0)') <
+            right.index('right_ty += offsetInSuperview.y - originInSuperview.y;') <
+            right.index('CGAffineTransformMake(scale, 0, 0, scale, right_tx, right_ty)'),
         'no-fixed-32-or-minus60-stack-move': bool(right)
             and 'CGAffineTransformTranslate' not in right
             and not re.search(r'(?<![\w.])(?:-60|32)(?:\.0)?\b', right)
@@ -249,6 +306,13 @@ def mutations(files):
          'ty += 32.0; CGFloat right_tx =', 'no-fixed-32-or-minus60-stack-move'),
         ('fixed-minus60-translation', 'DYYY.xm', 'CGFloat right_tx =',
          'ty += -60.0; CGFloat right_tx =', 'no-fixed-32-or-minus60-stack-move'),
+        ('right-upshift-removed', 'DYYY.xm', 'CGPointMake(0, -5.0)',
+         'CGPointMake(0, 0.0)', 'window-space-five-point-upshift'),
+        ('right-upshift-reversed', 'DYYY.xm', 'CGPointMake(0, -5.0)',
+         'CGPointMake(0, 5.0)', 'window-space-five-point-upshift'),
+        ('right-upshift-local-not-window', 'DYYY.xm',
+         'offsetInSuperview.y - originInSuperview.y', '-5.0',
+         'window-space-five-point-upshift'),
         ('unknown-row-collapse', MUSIC, 'if (!buttonKey && !musicRow) return NO;',
          '(void)buttonKey;', 'explicit-whole-item-known-not-label-only'),
         ('visible-sibling-swallowed', MUSIC, 'return explicitWholeItem && !visibleSibling;',
@@ -259,6 +323,17 @@ def mutations(files):
          'NO', 'required-local-vertical-boundaries-only'),
         ('stale-constraint-restore', MUSIC, 'DYYYRightBoundarySnapshotMatches(saved)',
          'YES', 'constraint-snapshot-and-inactive-restore'),
+        ('stale-snapshot-endpoint-read', MUSIC,
+         'return c && c.firstAttribute == lease.firstAttribute',
+         'return c && c.firstItem == lease.firstItem && c.firstAttribute == lease.firstAttribute',
+         'old-endpoint-access-gated-before-any-old-metadata'),
+        ('stale-replacement-endpoint-read', MUSIC,
+         'id first = current.firstItem;', 'id first = saved.constraint.firstItem;',
+         'constraint-active-replacement-veto-not-membership'),
+        ('stale-local-endpoint-read', MUSIC,
+         'DYYYRightBoundarySnapshotMatches(saved)',
+         'DYYYRightBoundaryIsLocal(c.firstItem, c.secondItem, row) || DYYYRightBoundarySnapshotMatches(saved)',
+         'old-endpoint-access-gated-before-any-old-metadata'),
         ('right-image-cleared', 'DYYY.xm', '%orig(imageToApply);',
          '%orig(nil);', 'collect-right-image-input-not-cleared'),
         ('native-prehidden-leaf-claimed', MUSIC,
@@ -268,7 +343,7 @@ def mutations(files):
          'DYYYRightInteractionObserveHiddenWrite(self);', '(void)self;',
          'native-same-value-write-revokes-token-in-existing-hook'),
         ('active-anchor-replacement-ignored', MUSIC,
-         '!DYYYRightBoundaryHasReplacement(saved, row)', 'YES',
+         'DYYYRightBoundaryHasReplacement(saved, pin)', 'NO',
          'constraint-active-replacement-veto-not-membership'),
         ('button-only-lease-cleanup-lost', MUSIC,
          'if (buttonLease && !DYYYRightButtonHasSameBinding(child, buttonLease)) DYYYReleaseRightButton(child);',

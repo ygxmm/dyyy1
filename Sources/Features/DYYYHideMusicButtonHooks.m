@@ -186,6 +186,7 @@ static void DYYYReleaseDisabledMusicChrome(void) {
 // 增强层只持有自己写下的 hidden / inactive；不保存 frame，不改 UIStackView 的排列。
 @interface DYYYRightBoundaryLease : NSObject
 @property(nonatomic, strong) NSLayoutConstraint *constraint;
+@property(nonatomic, weak) UIView *row;
 @property(nonatomic, weak) id firstItem;
 @property(nonatomic, weak) id secondItem;
 @property(nonatomic) NSLayoutAttribute firstAttribute;
@@ -197,6 +198,15 @@ static void DYYYReleaseDisabledMusicChrome(void) {
 @property(nonatomic, copy) NSString *identifier;
 @end
 @implementation DYYYRightBoundaryLease
+@end
+
+// 仅在同步检查/提交期间强持有端点；绝不存入长期 row lease。
+@interface DYYYRightBoundaryPin : NSObject
+@property(nonatomic, strong) UIView *row;
+@property(nonatomic, strong) id firstItem;
+@property(nonatomic, strong) id secondItem;
+@end
+@implementation DYYYRightBoundaryPin
 @end
 
 @interface DYYYRightRowLease : NSObject
@@ -403,59 +413,92 @@ static BOOL DYYYRightRowWantsCollapse(UIView *row) {
     return explicitWholeItem && !visibleSibling;
 }
 
+// 存活性只由弱快照提升后的强引用和真实父子关系证明，不能向旧约束询问端点。
+static BOOL DYYYRightBoundaryIsLocal(id first, id second, UIView *row) {
+    if (!row || !first || !second || first == second) return NO;
+    id child = first == row ? second : (second == row ? first : nil);
+    return [child isKindOfClass:UIView.class] && ((UIView *)child).superview == row;
+}
+
+static DYYYRightBoundaryPin *DYYYRightPinBoundary(DYYYRightBoundaryLease *saved, UIView *expectedRow) {
+    DYYYRightBoundaryPin *pin = [DYYYRightBoundaryPin new];
+    pin.row = saved.row;
+    pin.firstItem = saved.firstItem;
+    pin.secondItem = saved.secondItem;
+    if (pin.row != expectedRow || !DYYYRightBoundaryIsLocal(pin.firstItem, pin.secondItem, pin.row)) return nil;
+    return pin;
+}
+
 static BOOL DYYYRightBoundarySnapshotMatches(DYYYRightBoundaryLease *lease) {
+    // NSLayoutConstraint 的端点只读、不可重绑；身份由存活的弱快照验证，旧 c 永不读取 item。
     NSLayoutConstraint *c = lease.constraint;
-    return c && c.firstItem == lease.firstItem && c.secondItem == lease.secondItem &&
-        c.firstAttribute == lease.firstAttribute && c.secondAttribute == lease.secondAttribute &&
+    return c && c.firstAttribute == lease.firstAttribute && c.secondAttribute == lease.secondAttribute &&
         c.relation == lease.relation && c.multiplier == lease.multiplier && c.constant == lease.constant &&
         c.priority == lease.priority && (c.identifier == lease.identifier || [c.identifier isEqualToString:lease.identifier]);
 }
 
-static BOOL DYYYRightBoundarySharesAnchors(NSLayoutConstraint *a, NSLayoutConstraint *b) {
-    return (a.firstItem == b.firstItem && a.secondItem == b.secondItem &&
-            a.firstAttribute == b.firstAttribute && a.secondAttribute == b.secondAttribute) ||
-           (a.firstItem == b.secondItem && a.secondItem == b.firstItem &&
-            a.firstAttribute == b.secondAttribute && a.secondAttribute == b.firstAttribute);
+static BOOL DYYYRightBoundarySharesAnchors(NSLayoutConstraint *current, DYYYRightBoundaryLease *saved, DYYYRightBoundaryPin *pin) {
+    if (!current.active) return NO;
+    // 这里只读当前 row.constraints 内仍 active 的约束，绝不把 saved.constraint 传入。
+    id first = current.firstItem;
+    id second = current.secondItem;
+    return (first == pin.firstItem && second == pin.secondItem &&
+            current.firstAttribute == saved.firstAttribute && current.secondAttribute == saved.secondAttribute) ||
+           (first == pin.secondItem && second == pin.firstItem &&
+            current.firstAttribute == saved.secondAttribute && current.secondAttribute == saved.firstAttribute);
 }
 
-static BOOL DYYYRightBoundaryHasReplacement(DYYYRightBoundaryLease *saved, UIView *row) {
-    // deactivate 后旧约束通常已不在 row.constraints；缺席本身不是失去所有权。
-    // 但相同 anchors 出现新的物理约束，表示宿主已重建该边界，绝不复活旧对象。
-    for (NSLayoutConstraint *current in row.constraints) {
+static BOOL DYYYRightBoundaryHasReplacement(DYYYRightBoundaryLease *saved, DYYYRightBoundaryPin *pin) {
+    // inactive 约束从 row.constraints 消失是正常现象；仅新的同 anchors 活跃对象可否决旧恢复。
+    for (NSLayoutConstraint *current in [pin.row.constraints copy]) {
         if (current != saved.constraint && current.active &&
-            DYYYRightBoundarySharesAnchors(current, saved.constraint)) return YES;
+            DYYYRightBoundarySharesAnchors(current, saved, pin)) return YES;
     }
     return NO;
 }
 
-static BOOL DYYYRightBoundaryIsLocal(NSLayoutConstraint *c, UIView *row) {
-    id other = c.firstItem == row ? c.secondItem : (c.secondItem == row ? c.firstItem : nil);
-    return [other isKindOfClass:UIView.class] && ((UIView *)other).superview == row;
+// 暂停清理与退租恢复共用安全提交门；precise_lifetime 保证引用活到 setActive: 完成。
+static BOOL DYYYRightValidateBoundary(DYYYRightBoundaryLease *saved, UIView *row, BOOL restore) {
+    __attribute__((objc_precise_lifetime)) DYYYRightBoundaryPin *pin = DYYYRightPinBoundary(saved, row);
+    if (!pin) return NO;
+    NSLayoutConstraint *c = saved.constraint;
+    if (!c || c.active || !DYYYRightBoundarySnapshotMatches(saved) ||
+        DYYYRightBoundaryHasReplacement(saved, pin) || !DYYYRightBoundaryIsLocal(pin.firstItem, pin.secondItem, pin.row)) return NO;
+    if (restore) c.active = YES;
+    return YES;
 }
 
-static BOOL DYYYRightBoundaryNeedsSuspension(NSLayoutConstraint *c, UIView *row) {
+static BOOL DYYYRightBoundaryNeedsSuspension(NSLayoutConstraint *c, DYYYRightBoundaryPin *pin) {
     if (!c.active || c.priority != UILayoutPriorityRequired || c.relation != NSLayoutRelationEqual ||
-        [c.identifier hasPrefix:@"UISV-"] || !DYYYRightBoundaryIsLocal(c, row)) return NO;
-    NSLayoutAttribute rowAttribute = c.firstItem == row ? c.firstAttribute : c.secondAttribute;
-    NSLayoutAttribute contentAttribute = c.firstItem == row ? c.secondAttribute : c.firstAttribute;
-    // 真机已证：仅暂停本行与直接内容间的上下 pin，解除 h=0 与内部定高的冲突。
+        [c.identifier hasPrefix:@"UISV-"] || !DYYYRightBoundaryIsLocal(pin.firstItem, pin.secondItem, pin.row)) return NO;
+    NSLayoutAttribute rowAttribute = pin.firstItem == pin.row ? c.firstAttribute : c.secondAttribute;
+    NSLayoutAttribute contentAttribute = pin.firstItem == pin.row ? c.secondAttribute : c.firstAttribute;
     return (rowAttribute == NSLayoutAttributeTop && contentAttribute == NSLayoutAttributeTop) ||
            (rowAttribute == NSLayoutAttributeBottom && contentAttribute == NSLayoutAttributeBottom);
 }
 
 static BOOL DYYYRightSuspendBoundaries(DYYYRightRowLease *lease) {
     BOOL changed = NO;
+    __attribute__((objc_precise_lifetime)) UIView *row = lease.row;
     for (DYYYRightBoundaryLease *old in [lease.boundaries copy]) {
-        // 宿主已激活、改写或替换的约束不再属于旧快照。
-        if (old.constraint.active || !DYYYRightBoundarySnapshotMatches(old) ||
-            DYYYRightBoundaryHasReplacement(old, lease.row)) [lease.boundaries removeObjectIdenticalTo:old];
+        if (!DYYYRightValidateBoundary(old, row, NO)) [lease.boundaries removeObjectIdenticalTo:old];
     }
-    for (NSLayoutConstraint *c in [lease.row.constraints copy]) {
-        if (!DYYYRightBoundaryNeedsSuspension(c, lease.row)) continue;
+    // row 及当前直接 children 在整个新约束捕获期间保持存活。
+    __attribute__((objc_precise_lifetime)) NSArray<UIView *> *children = [row.subviews copy];
+    for (NSLayoutConstraint *c in [row.constraints copy]) {
+        if (!c.active) continue;
+        __attribute__((objc_precise_lifetime)) DYYYRightBoundaryPin *pin = [DYYYRightBoundaryPin new];
+        pin.row = row;
+        pin.firstItem = c.firstItem;
+        pin.secondItem = c.secondItem;
+        if (!DYYYRightBoundaryNeedsSuspension(c, pin)) continue;
+        UIView *child = pin.firstItem == row ? pin.secondItem : pin.firstItem;
+        if (![children containsObject:child]) continue;
         DYYYRightBoundaryLease *saved = [DYYYRightBoundaryLease new];
         saved.constraint = c;
-        saved.firstItem = c.firstItem;
-        saved.secondItem = c.secondItem;
+        saved.row = row;
+        saved.firstItem = pin.firstItem;
+        saved.secondItem = pin.secondItem;
         saved.firstAttribute = c.firstAttribute;
         saved.secondAttribute = c.secondAttribute;
         saved.relation = c.relation;
@@ -496,10 +539,10 @@ static void DYYYReleaseRightRow(DYYYRightRowLease *lease) {
     if (lease.hiddenOwned) DYYYReleaseInteractionHidden(row, DYYYInteractionHiddenRow, lease);
     lease.hiddenOwned = NO;
     for (DYYYRightBoundaryLease *saved in lease.boundaries) {
-        NSLayoutConstraint *c = saved.constraint;
-        // 只恢复同物理 row/child 的未变 inactive 增量；同 anchors 新对象明确让权。
-        if (!c.active && DYYYRightBoundarySnapshotMatches(saved) && DYYYRightBoundaryIsLocal(c, row) &&
-            !DYYYRightBoundaryHasReplacement(saved, row)) c.active = YES;
+        UIView *row = lease.row;
+        // 端点可能已经释放；必须先从弱快照强持有并验证物理父子关系，
+        // 安全门失败时绝不查询旧 constraint 的 firstItem / secondItem。
+        DYYYRightValidateBoundary(saved, row, YES);
     }
     [lease.boundaries removeAllObjects];
     [lease.stack setNeedsLayout];
