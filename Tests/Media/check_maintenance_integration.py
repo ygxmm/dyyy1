@@ -159,22 +159,194 @@ check('DYYYRunNowPlayingPolicyTests' in (r/'Tests/Media/DYYYLikeMediaTests.m').r
 
 for helper in ('Sources/Core/DYYYABConfigValidation.m','Sources/Settings/DYYYSettingsBackupValidation.m'):
     check(make.count(helper)==1 and (r/helper).is_file(),helper+' 仅加入编译一次')
-# 仅扫描实际参与编译的 Logos 文件，不把历史版本片段当成生效 Hook。
+# 只扫描参与编译的 Logos 文件；注释/字符串不参与语法识别。
+def lexical_mask(text, mask_strings=True):
+    chars=list(text); i=0; state='code'; quote=''
+    def blank(pos):
+        if chars[pos] not in '\r\n': chars[pos]=' '
+    while i < len(text):
+        c=text[i]
+        if state=='code':
+            if text.startswith('//',i): blank(i); blank(i+1); state='line'; i+=2; continue
+            if text.startswith('/*',i): blank(i); blank(i+1); state='block'; i+=2; continue
+            if c in ('"',"'"):
+                quote=c
+                if mask_strings: blank(i)
+                state='literal'; i+=1; continue
+        elif state=='line':
+            if c in '\r\n': state='code'
+            else: blank(i)
+        elif state=='block':
+            if text.startswith('*/',i): blank(i); blank(i+1); state='code'; i+=2; continue
+            blank(i)
+        else:
+            if c=='\\':
+                if mask_strings: blank(i)
+                i+=1
+                if i < len(text):
+                    if mask_strings: blank(i)
+                    i+=1
+                continue
+            if c==quote:
+                if mask_strings: blank(i)
+                state='code'
+            elif mask_strings: blank(i)
+        i+=1
+    return ''.join(chars)
+
+def matching_delimiter(code, start, left, right, limit):
+    depth=0
+    for pos in range(start,limit):
+        if code[pos]==left: depth+=1
+        elif code[pos]==right:
+            depth-=1
+            if depth==0: return pos
+    return -1
+
+def parse_logos_methods(text):
+    code=lexical_mask(text); methods=[]; errors=[]
+    hook_re=re.compile(r'(?m)^[ \t]*%hook\s+([A-Za-z_]\w*)\b')
+    method_re=re.compile(r'(?m)^[ \t]*(?:%new(?:[ \t]*\([^)\n]*\))?[ \t]+)?([+-])[ \t]*(?=\()')
+    for hook in hook_re.finditer(code):
+        end_match=re.search(r'(?m)^[ \t]*%end\b',code[hook.end():])
+        if not end_match:
+            errors.append('%hook '+hook.group(1)+' has no %end'); continue
+        end=hook.end()+end_match.start(); cursor=hook.end(); owner=hook.group(1)
+        while cursor < end:
+            found=method_re.search(code,cursor,end)
+            if not found: break
+            sign=found.start(1); pos=sign+1
+            while pos < end and code[pos].isspace(): pos+=1
+            if pos >= end or code[pos]!='(':
+                errors.append(owner+' has an unreadable return type'); cursor=sign+1; continue
+            return_end=matching_delimiter(code,pos,'(',')',end)
+            if return_end < 0:
+                errors.append(owner+' has an unterminated return type'); break
+            header_start=return_end+1; depth=0; body=-1
+            for at in range(header_start,end):
+                ch=code[at]
+                if ch=='(': depth+=1
+                elif ch==')': depth-=1
+                elif depth==0 and ch=='{': body=at; break
+                elif depth==0 and ch==';': break
+            if body < 0:
+                errors.append(owner+' has a method without a body'); cursor=sign+1; continue
+            header=code[header_start:body].strip()
+            labels=re.findall(r'\b([A-Za-z_]\w*)\s*:',header)
+            if labels: selector=''.join(label+':' for label in labels)
+            else:
+                name=re.match(r'([A-Za-z_]\w*)\b',header)
+                if not name:
+                    errors.append(owner+' has an unreadable selector'); cursor=sign+1; continue
+                selector=name.group(1)
+            body_end=matching_delimiter(code,body,'{','}',end)
+            if body_end < 0:
+                errors.append(owner+' '+selector+' has an unterminated body'); break
+            markers=list(re.finditer(r'%new\b',code[cursor:sign]))
+            if len(markers)>1: errors.append(owner+' '+selector+' has multiple %new directives')
+            methods.append((owner,code[sign],selector,bool(markers)))
+            cursor=body_end+1
+        if re.search(r'%new\b',code[cursor:end]): errors.append(owner+' has an unattached %new directive')
+    return methods,errors
+
+# 小型内存回归固定多层返回类型、完整 selector、注释/字符串及同行 %new 语法。
+logos_parser_fixture=r'''%hook ScannerFixture
+%property (nonatomic, strong) id ignoredProperty;
+- (BOOL (^)(void))
+    blockResult {
+    NSString *text = @"// not a comment /* %new - (void) fake { } */";
+}
+// - (void)lineCommentFake { }
+/* - (void)blockCommentFake { } */
+- (void)plainMethod { }
+%new - (NSURL *)inlineNewMethod { }
+%new
++ (void)first:(id)value second:(NSInteger)count { }
+%end
+'''
+fixture_methods,fixture_errors=parse_logos_methods(logos_parser_fixture)
+fixture_shapes={(kind,selector,is_new) for _,kind,selector,is_new in fixture_methods}
+check(not fixture_errors and fixture_shapes=={
+      ('-', 'blockResult', False),('-', 'plainMethod', False),
+      ('-', 'inlineNewMethod', True),('+', 'first:second:', True)}
+      and len(fixture_methods)==4 and sum(item[3] for item in fixture_methods)==2,
+      '内存语法样例完整识别 block 返回、selector 与同行 %new')
+
+comment_header_alias='AWECommentPanelHeaderSwiftImpl_CommentPanelHeaderSectionController'
+comment_header_names=('AWECommentPanelHeaderSwiftImpl.CommentPanelHeaderSectionController',
+                      '_TtC30AWECommentPanelHeaderSwiftImpl40CommentPanelHeaderSectionController')
+comment_header_expected={'sizeForItemAtIndex:model:collectionViewSize:',
+                         'currentHeight','configCell:index:model:'}
+def section_controller_runtime_selectors(source):
+    literals=lexical_mask(source,False); code=lexical_mask(source)
+    resolver=re.search(r'\bClass\s+([A-Za-z_]\w*)\s*=\s*DYYYResolveSwiftClass\s*\(\s*@"'+
+        re.escape(comment_header_names[0])+r'"\s*,\s*@"'+re.escape(comment_header_names[1])+r'"\s*\)',literals)
+    if not resolver: return set()
+    calls=re.finditer(r'\bDYYYInstallInstanceIMPHook\s*\(\s*'+re.escape(resolver.group(1))+
+                      r'\s*,\s*@selector\(\s*([^)]*?)\s*\)',code,re.S)
+    return {re.sub(r'\s+','',call.group(1)) for call in calls}
+def all_instance_hook_selectors(source):
+    code=lexical_mask(source)
+    calls=re.finditer(r'\bDYYYInstallInstanceIMPHook\s*\(\s*[^,()]+\s*,\s*@selector\(\s*([^)]*?)\s*\)',code,re.S)
+    return {re.sub(r'\s+','',call.group(1)) for call in calls}
+def section_controller_duplicates(logos_methods,installer_source):
+    primary={selector for owner,kind,selector,_ in logos_methods
+             if owner==comment_header_alias and kind=='-'}
+    return primary & section_controller_runtime_selectors(installer_source)
+
+# 合成源只驻留内存：保留同 Swift module/mangled name 的两种安装器写法。
+comment_header_fixture=r'''%group HeaderFixture
+%hook AWECommentPanelHeaderSwiftImpl_CommentPanelHeaderSectionController
+- (CGSize)sizeForItemAtIndex:(NSInteger)index model:(id)model collectionViewSize:(CGSize)size { }
+- (double)currentHeight { }
+- (void)configCell:(id)cell index:(NSInteger)index model:(id)model { }
+%end
+%end
+'''
+comment_runtime_fixture=r'''Class sectionControllerClass = DYYYResolveSwiftClass(
+    @"AWECommentPanelHeaderSwiftImpl.CommentPanelHeaderSectionController",
+    @"_TtC30AWECommentPanelHeaderSwiftImpl40CommentPanelHeaderSectionController");
+DYYYInstallInstanceIMPHook(sectionControllerClass, @selector(sizeForItemAtIndex:model:collectionViewSize:), 0, 0);
+DYYYInstallInstanceIMPHook(sectionControllerClass, @selector(currentHeight), 0, 0);
+DYYYInstallInstanceIMPHook(sectionControllerClass, @selector(configCell:index:model:), 0, 0);
+'''
+fixture_header_methods,fixture_header_errors=parse_logos_methods(comment_header_fixture)
+check(not fixture_header_errors and section_controller_duplicates(fixture_header_methods,comment_runtime_fixture)==comment_header_expected
+      and not section_controller_duplicates(fixture_header_methods,'Class sectionControllerClass = Nil;'),
+      '内存 Swift 别名反例可检出三项跨 Logos/运行时重复')
+
 sources=re.search(r'DYYY_FILES\s*=\s*(.*?)\nDYYY_CFLAGS',make,re.S).group(1).replace('\\','').split()
-seen={};duplicates=[]
+logos_methods=[]; parse_errors=[]
 for file in sources:
- if not file.endswith(('.xm','.x')): continue
- text=(r/file).read_text()
- text=re.sub(r'/\*.*?\*/|//[^\n]*','',text,flags=re.S)
- for hook in re.finditer(r'%hook\s+(\w+)\b(.*?)(?=%end\b)',text,re.S):
-  cls,body=hook.groups()
-  for method in re.finditer(r'^\s*([-+])\s*\([^)]*\)\s*([^;{]+)\{',body,re.M):
-   kind,signature=method.groups();labels=re.findall(r'\b(\w+)\s*:',signature)
-   selector=''.join(label+':' for label in labels) if labels else signature.strip().split()[0]
-   key=(cls,kind,selector)
-   if key in seen: duplicates.append((key,seen[key],file))
-   seen[key]=file
-check(not duplicates,'实际编译 Logos selector 无重复（%d 个）'%len(seen)+(' '+str(duplicates) if duplicates else ''))
+    if not file.endswith(('.xm','.x')): continue
+    found,errors=parse_logos_methods((r/file).read_text())
+    logos_methods.extend((owner,kind,selector,is_new,file) for owner,kind,selector,is_new in found)
+    parse_errors.extend(file+': '+error for error in errors)
+seen={}; duplicates=[]
+for owner,kind,selector,is_new,file in logos_methods:
+    key=(owner,kind,selector)
+    if key in seen: duplicates.append((key,seen[key],file))
+    seen[key]=file
+check(not parse_errors and not duplicates,
+      '实际编译 Logos selector 完整解析且无重复（%d 项，%d 个 %%new）'%(len(logos_methods),sum(item[3] for item in logos_methods))+
+      ((' parse='+str(parse_errors)) if parse_errors else '')+((' duplicate='+str(duplicates)) if duplicates else ''))
+
+comment_header_code=lexical_mask(xm)
+comment_header_literals=lexical_mask(xm,False)
+comment_header_methods,comment_header_parse_errors=parse_logos_methods(xm)
+comment_header_logos={selector for owner,kind,selector,_ in comment_header_methods
+                      if owner==comment_header_alias and kind=='-'}
+comment_header_source=(r/'Sources/Features/DYYYHideTemplateCollectionHooks.m').read_text()
+comment_header_runtime=section_controller_runtime_selectors(comment_header_source)
+comment_header_mapping=(
+    re.search(r'Class\s+commentHeaderSectionControllerClass\s*=\s*NSClassFromString\(@"'+re.escape(comment_header_names[0])+r'"\)',comment_header_literals)
+    and re.search(r'objc_getClass\("'+re.escape(comment_header_names[1])+r'"\)',comment_header_literals)
+    and re.search(r'%init\s*\(\s*CommentPanelHeaderVerifiedCollapseGroup\s*,\s*'+re.escape(comment_header_alias)+r'\s*=\s*commentHeaderSectionControllerClass\s*\)',comment_header_literals))
+check(not comment_header_parse_errors and comment_header_expected<=comment_header_logos and comment_header_mapping
+      and not (comment_header_expected & comment_header_runtime)
+      and not (comment_header_expected & all_instance_hook_selectors(comment_header_source)),
+      '同一 Swift 标头 alias 保留三个主 Logos Hook，模板运行时安装器不重复注册')
+
 plus_sticker_group = re.search(
     r'(?ms)^%group DYYYHidePlusButtonStickerOverlay\s+%hook AWENormalModeTabBarPlusButton\b(.*?)^\s*%end\s*^\s*%end\b', xm)
 plus_bubble_group = re.search(

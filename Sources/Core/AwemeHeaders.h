@@ -527,6 +527,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 @interface AWEDProgressCoreContainer : NSObject
 @property(retain, nonatomic) id progressSlider;
+- (id)model;
 @end
 
 @interface AWEAdAvatarView : UIView
@@ -2561,35 +2562,16 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @end
 
 
-// ============================================================
-// v464: DYYY 私有分类声明 + SDK 未暴露类补全
-// 从 DYYY.xm 挪出，给 %new 方法做前置声明（硬约束 12）
-// @implementation 仍留在 DYYY.xm
-// ============================================================
-
-// 首页 feed 进度条叠加时间刻度标签（章节、广告点等）
-// dyyy_ 前缀方法由 DYYY.xm 的 %new 实现
-@interface AWEFeedProgressSlider (DYYYProgressLabel)
-- (NSString *)dyyy_formatTimeFromSeconds:(CGFloat)seconds;            // 秒数格式化 mm:ss / hh:mm:ss
-- (CGFloat)dyyy_modelDurationInSeconds;                                // 从 awemeModel 取视频总时长
-- (CGFloat)dyyy_scheduleVerticalOffset;                                // 刻度标签纵向偏移（避免重叠进度条）
-- (void)dyyy_removeScheduleLabels;                                     // 刷新前清理旧标签
-- (void)dyyy_updateScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration;  // 按当前播放时间刷新所有标签位置
-@end
-
-// 播放交互层同步刷新刻度（点击/拖动进度条时重算标签位置）
-@interface AWEPlayInteractionProgressController (DYYYProgressLabel)
-- (void)dyyy_syncScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration;
-@end
-
-// 播放器核心容器同步刷新刻度（AWED 前缀 = 新播放器路径）
-@interface AWEDProgressCoreContainer (DYYYProgressLabel)
-- (void)dyyy_syncScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration;
-@end
-
-// 老版本兼容 fallback：拿不到具体类时在任意 view 上画刻度
-@interface UIView (DYYYProgressLabelLegacy)
-- (void)dyyy_updateScheduleLabelsLegacyWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration model:(id)model;
+// v464: DYYY 时长标签唯一入口；实现位于 DYYY.xm 的 UIView 分类。
+// 允许控制器 model 与 slider delegate model 作为实时 total 的兜底来源。
+@interface UIView (DYYYProgressSchedule)
+- (void)dyyy_updateScheduleLabelsWithCurrentTime:(CGFloat)currentTime
+                                   totalDuration:(CGFloat)totalDuration
+                                            model:(id)model
+                                     delegateModel:(id)delegateModel
+                                            source:(id)source;
+- (void)dyyy_refreshScheduleLabels;
+- (void)dyyy_removeScheduleLabels;
 @end
 
 // 抖音私有媒体信息中心（SDK 未暴露）

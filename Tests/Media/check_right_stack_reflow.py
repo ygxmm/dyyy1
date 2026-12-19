@@ -98,6 +98,15 @@ def contracts(files):
     release_token = function(music, 'DYYYReleaseInteractionHidden')
     release_button = function(music, 'DYYYReleaseRightButton')
     refresh_buttons = function(music, 'DYYYRefreshTrackedRightStacks')
+    row_button_apply = function(music, 'DYYYApplyRightInteractionButtonHiddenForRow')
+    music_hidden = function(music, 'DYYYSetMusicChromeHidden')
+    music_hidden_without_refresh = function(music, 'DYYYSetMusicChromeHiddenWithoutStackRefresh')
+    settings_keys = function(music, 'DYYYRightSettingsKeys')
+    settings_snapshot = function(music, 'DYYYRightSettingsSnapshot')
+    settings_refresh = function(music, 'DYYYRefreshRightSettingsIfChanged')
+    settings_queue = function(music, 'DYYYQueueRightSettingsRefresh')
+    refresh_containing = function(music, 'DYYYRefreshRightStackContainingView')
+    reentrant = function(music, 'DYYYRightStackIsReentrant')
     before_classification = wants.split('if (!buttonKey && !musicRow) return NO;', 1)[0]
     button_cleanup = body(before_classification, 'for (UIView *child in row.subviews)') if (
         'for (UIView *child in row.subviews)' in before_classification) else ''
@@ -244,6 +253,44 @@ def contracts(files):
             'if (changed) [stack setNeedsLayout]') and has_all(suspend,
             'DYYYRightValidateBoundary(old, row, NO)',
             '[lease.boundaries removeObjectIdenticalTo:old]'),
+        'stack-pass-applies-leaves-without-relookup': has_all(wants,
+            'DYYYApplyRightInteractionButtonHiddenForRow(child, row, buttonKey, requested)') and
+            has_all(row_button_apply, 'DYYYRightButtonHasSameBinding(button, old)',
+                    'previousRow.superview != row.superview', 'DYYYReleaseRightButton(button)') and
+            not any(token in row_button_apply for token in
+                    ('DYYYRightStackForContent(', 'DYYYUpdateRightInteractionReflow(')),
+        'music-leaf-refresh-only-on-owned-state-change': has_all(music_hidden,
+            'BOOL changed = NO;', 'changed = YES;',
+            'if (changed && !gDYYYSuppressRightStackRefresh) DYYYRefreshRightStackContainingView(view)') and
+            has_all(music_hidden_without_refresh, 'gDYYYSuppressRightStackRefresh = YES;',
+                    '@try { DYYYSetMusicChromeHidden(view, hide); }',
+                    '@finally { gDYYYSuppressRightStackRefresh = previous; }') and
+            has_all(wants, 'DYYYSetMusicChromeHiddenWithoutStackRefresh(child, requested)'),
+        'same-stack-only-reentrant-refresh-guard': has_all(reentrant,
+            'DYYYRightStackReflowContext *context = gDYYYRightStackReflowContexts',
+            'context->stack == stack', 'context = context->previous') and
+            '.superview' not in reentrant and has_all(update,
+                'DYYYRightStackReflowContext context = { stack, gDYYYRightStackReflowContexts };',
+                'gDYYYRightStackReflowContexts = &context;',
+                'gDYYYRightStackReflowContexts = context.previous;') and
+            has_all(refresh_containing, 'DYYYRightStackIsReentrant((UIStackView *)parent)',
+                    'DYYYUpdateRightInteractionReflow(parent)'),
+        'defaults-refresh-only-changed-right-visibility-switches': has_all(settings_keys,
+            '@"DYYYHideMusicButton"', '@"DYYYHideCancelMute"', '@"DYYYHideLikeButton"',
+            '@"DYYYHideCommentButton"', '@"DYYYHideCollectButton"', '@"DYYYHideShareButton"') and
+            'Label' not in settings_keys and has_all(settings_snapshot,
+                'for (NSString *key in DYYYRightSettingsKeys())', '@(DYYYGetBool(key))') and
+            has_all(settings_refresh, 'if ([previous isEqualToDictionary:current]) return;',
+                    'DYYYReleaseDisabledMusicChrome()', 'DYYYRefreshTrackedRightStacks();') and
+            '[stack setNeedsLayout]' not in refresh_buttons,
+        'defaults-callback-coalesced-and-marshalled-to-main': has_all(settings_queue,
+            'atomic_compare_exchange_strong', 'true)',
+            'dispatch_async(dispatch_get_main_queue()',
+            'atomic_store(&gDYYYRightSettingsRefreshPending, false)',
+            'DYYYRefreshRightSettingsIfChanged();') and has_all(
+                function(music, 'DYYYStartHideMusicButtonHooks'),
+                'NSUserDefaultsDidChangeNotification', 'DYYYQueueRightSettingsRefresh();') and
+            'DYYYRefreshTrackedRightStacks();' not in function(music, 'DYYYStartHideMusicButtonHooks'),
         'existing-leaf-lifecycles-call-native-first': all(
             has_all(function(music, name), original, apply) and
             function(music, name).index(original) < function(music, name).index(apply)
@@ -364,6 +411,22 @@ def mutations(files):
          '!DYYYApplyRightInteractionButtonHidden(self, YES) && self.window)',
          '!DYYYApplyRightInteractionButtonHidden(self, YES))',
          'collect-init-attach-disable-no-destructive-prebinding'),
+        ('right-row-reenters-public-button-entry', MUSIC,
+         'DYYYApplyRightInteractionButtonHiddenForRow(child, row, buttonKey, requested);',
+         'DYYYApplyRightInteractionButtonHidden(child, requested);',
+         'stack-pass-applies-leaves-without-relookup'),
+        ('right-stack-guard-broadened-to-ancestors', MUSIC,
+         'if (context->stack == stack) return YES;',
+         'if ([stack isDescendantOfView:context->stack]) return YES;',
+         'same-stack-only-reentrant-refresh-guard'),
+        ('right-row-cross-stack-refresh-dropped', MUSIC,
+         'if (previousRow.superview != row.superview) DYYYRefreshRightStackContainingView(previousRow);',
+         'if (NO) DYYYRefreshRightStackContainingView(previousRow);',
+         'stack-pass-applies-leaves-without-relookup'),
+        ('unrelated-defaults-refresh-restored', MUSIC,
+         'if ([previous isEqualToDictionary:current]) return;',
+         'if (NO) return;',
+         'defaults-refresh-only-changed-right-visibility-switches'),
     )
     failures = 0
     for name, path, old, new, contract in cases:

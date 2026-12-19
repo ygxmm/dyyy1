@@ -43,8 +43,11 @@ static void DYYYPerformClearButtonMutation(dispatch_block_t block) {
 }
 
 HideUIButton *hideButton = nil;
-BOOL isAppInTransition = NO;
 NSArray *targetClassNames;
+static NSArray<Class> *dyyyTargetClasses;
+static BOOL dyyyTargetClassesHaveUnresolvedNames = NO;
+static NSArray<Class> *dyyyClearProgressClasses;
+static BOOL dyyyClearProgressClassesHaveUnresolvedNames = YES;
 static NSUInteger dyyyTargetClassConfiguration = NSUIntegerMax;
 static const CGFloat kDYYYClearButtonEdgeInset = 8.0;
 static const CGFloat kDYYYClearButtonDefaultYFromBottomPercent = 0.75;
@@ -62,8 +65,36 @@ typedef NS_ENUM(NSInteger, DYYYClearProgressMode) {
     DYYYClearProgressModeHide,
 };
 
+// 在进入视图树前解析一次。未加载的类不永久缓存为 nil，后续入口可继续发现。
+static NSArray<Class> *DYYYResolveClearClasses(NSArray<NSString *> *classNames, BOOL *hasUnresolvedNames) {
+    NSMutableArray<Class> *classes = [NSMutableArray arrayWithCapacity:classNames.count];
+    BOOL unresolved = NO;
+    for (NSString *className in classNames) {
+        Class viewClass = NSClassFromString(className);
+        if (!viewClass) {
+            unresolved = YES;
+        } else if (![classes containsObject:viewClass]) {
+            [classes addObject:viewClass];
+        }
+    }
+    if (hasUnresolvedNames) {
+        *hasUnresolvedNames = unresolved;
+    }
+    return [classes copy];
+}
+
+static BOOL DYYYClearViewMatchesClasses(UIView *view, NSArray<Class> *classes) {
+    for (Class viewClass in classes) {
+        if ([view isKindOfClass:viewClass]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 @interface HideUIButton ()
 @property(nonatomic, assign) DYYYClearButtonEdge dyyyActiveDragEdge;
+@property(nonatomic, assign) BOOL dyyyApplyingClearViews;
 @property(nonatomic, strong) NSHashTable<UIView *> *dyyyTrackedClearViews;
 - (void)dyyyRestoreTrackedClearViews;
 @end
@@ -91,6 +122,8 @@ static char dyyyProgressOriginalLayerOpacityKey;
 char dyyyClearOriginalAlphaKey;
 static char dyyyClearOriginalHiddenKey;
 static char dyyyClearStateCapturedKey;
+static char dyyyClearForcesZeroAlphaKey;
+static NSString *const kDYYYClearAlphaWriteViewKey = @"DYYYClearAlphaWriteView";
 
 static void DYYYTrackClearView(UIView *view, BOOL pending) {
     NSHashTable<UIView *> *views = hideButton.dyyyTrackedClearViews;
@@ -116,14 +149,47 @@ static BOOL DYYYHasCapturedClearTargetViewState(UIView *view) {
     return view && objc_getAssociatedObject(view, &dyyyClearStateCapturedKey) != nil;
 }
 
+BOOL DYYYClearForcesZeroAlpha(UIView *view) {
+    return view && [objc_getAssociatedObject(view, &dyyyClearForcesZeroAlphaKey) boolValue];
+}
+
+BOOL DYYYClearWritingAlpha(UIView *view) {
+    if (!view) {
+        return NO;
+    }
+    NSValue *writingValue = [NSThread currentThread].threadDictionary[kDYYYClearAlphaWriteViewKey];
+    return writingValue && writingValue.nonretainedObjectValue == view;
+}
+
+static void DYYYWriteClearZeroAlpha(UIView *view) {
+    if (!view || view.alpha == 0.0) {
+        return;
+    }
+    NSMutableDictionary *threadDictionary = [NSThread currentThread].threadDictionary;
+    id previousValue = threadDictionary[kDYYYClearAlphaWriteViewKey];
+    threadDictionary[kDYYYClearAlphaWriteViewKey] = [NSValue valueWithNonretainedObject:view];
+    @try {
+        view.alpha = 0.0;
+    } @finally {
+        if (previousValue) {
+            threadDictionary[kDYYYClearAlphaWriteViewKey] = previousValue;
+        } else {
+            [threadDictionary removeObjectForKey:kDYYYClearAlphaWriteViewKey];
+        }
+    }
+}
+
 static void DYYYCaptureClearTargetViewStateIfNeeded(UIView *view) {
     if (!view || DYYYHasCapturedClearTargetViewState(view)) {
         return;
     }
 
     objc_setAssociatedObject(view, &dyyyClearStateCapturedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(view, &dyyyClearOriginalAlphaKey, @(view.alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(view, &dyyyClearOriginalAlphaKey, @(DYYYClearNativeAlpha(view, view.alpha)), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     objc_setAssociatedObject(view, &dyyyClearOriginalHiddenKey, @(view.hidden), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!DYYYIsDynamicAlphaView(view)) {
+        objc_setAssociatedObject(view, &dyyyClearForcesZeroAlphaKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     DYYYTrackClearView(view, YES);
 }
 
@@ -156,9 +222,11 @@ void DYYYApplyClearTargetViewHiddenState(UIView *view) {
 
     DYYYCaptureClearTargetViewStateIfNeeded(view);
     if (DYYYIsDynamicAlphaView(view)) {
-        view.hidden = YES;
+        if (!view.hidden) {
+            view.hidden = YES;
+        }
     } else {
-        view.alpha = 0.0;
+        DYYYWriteClearZeroAlpha(view);
     }
 }
 
@@ -169,11 +237,13 @@ void DYYYRestoreClearTargetViewStateIfNeeded(UIView *view) {
 
     NSNumber *originalHidden = objc_getAssociatedObject(view, &dyyyClearOriginalHiddenKey);
     NSNumber *originalAlpha = objc_getAssociatedObject(view, &dyyyClearOriginalAlphaKey);
+    // 恢复 hidden 也可能同步触发 alpha 写入，先释放本视图的强制零值标记。
+    objc_setAssociatedObject(view, &dyyyClearForcesZeroAlphaKey, nil, OBJC_ASSOCIATION_ASSIGN);
     if (originalHidden) {
         view.hidden = originalHidden.boolValue;
     }
     if (originalAlpha) {
-        view.alpha = originalAlpha.floatValue;
+        view.alpha = DYYYClearNativeAlpha(view, originalAlpha.floatValue);
     }
 
     objc_setAssociatedObject(view, &dyyyClearOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -193,28 +263,29 @@ static DYYYClearProgressMode DYYYCurrentClearProgressMode(void) {
     return DYYYClearProgressModeNone;
 }
 
-static BOOL DYYYIsClearProgressView(UIView *view) {
+static NSArray<Class> *DYYYClearProgressClasses(void) {
     static NSArray<NSString *> *classNames;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-      classNames = @[
-          @"AWEPlayInteractionProgressContainerView",
-          @"AWEDPlayerProgressContainerView",
-          @"AWEFeedProgressSlider",
-          @"AWEFeedProgressSliderForLongPress",
-          @"AWEFakeProgressSliderView",
-          @"AWEProgressContainerView",
-          @"AWEProgressPlayBackSlider",
-      ];
+        classNames = @[
+            @"AWEPlayInteractionProgressContainerView",
+            @"AWEDPlayerProgressContainerView",
+            @"AWEFeedProgressSlider",
+            @"AWEFeedProgressSliderForLongPress",
+            @"AWEFakeProgressSliderView",
+            @"AWEProgressContainerView",
+            @"AWEProgressPlayBackSlider",
+        ];
     });
 
-    for (NSString *className in classNames) {
-        Class progressClass = NSClassFromString(className);
-        if (progressClass && [view isKindOfClass:progressClass]) {
-            return YES;
-        }
+    if (!dyyyClearProgressClasses || dyyyClearProgressClassesHaveUnresolvedNames) {
+        dyyyClearProgressClasses = DYYYResolveClearClasses(classNames, &dyyyClearProgressClassesHaveUnresolvedNames);
     }
-    return NO;
+    return dyyyClearProgressClasses ?: @[];
+}
+
+static BOOL DYYYIsClearProgressView(UIView *view) {
+    return view && DYYYClearViewMatchesClasses(view, DYYYClearProgressClasses());
 }
 
 static void DYYYRestoreClearProgressViewState(UIView *view) {
@@ -268,10 +339,16 @@ static void DYYYApplyClearProgressViewState(UIView *view, DYYYClearProgressMode 
         DYYYTrackClearView(view, YES);
     }
 
-    view.layer.opacity = 0.0f;
+    if (view.layer.opacity != 0.0f) {
+        view.layer.opacity = 0.0f;
+    }
     if (mode == DYYYClearProgressModeRemove) {
-        view.hidden = YES;
-        view.userInteractionEnabled = NO;
+        if (!view.hidden) {
+            view.hidden = YES;
+        }
+        if (view.userInteractionEnabled) {
+            view.userInteractionEnabled = NO;
+        }
     }
 }
 
@@ -283,14 +360,39 @@ void DYYYApplyFloatClearProgressStateToView(UIView *view) {
     DYYYApplyClearProgressViewState(view, mode);
 }
 
-static void findViewsOfClassHelper(UIView *view, Class viewClass, NSMutableArray *result) {
-    if ([view isKindOfClass:viewClass]) {
-        [result addObject:view];
+static void DYYYApplyClearViewsInHierarchy(UIView *view,
+                                           NSArray<Class> *targetClasses,
+                                           NSArray<Class> *progressClasses,
+                                           DYYYClearProgressMode progressMode,
+                                           HideUIButton *button,
+                                           Class leftSideBarClass,
+                                           Class feedContainerClass) {
+    if (!view) {
+        return;
     }
-    for (UIView *subview in view.subviews) {
-        findViewsOfClassHelper(subview, viewClass, result);
+
+    if (DYYYClearViewMatchesClasses(view, targetClasses) && view != button) {
+        BOOL shouldApply = YES;
+        if (leftSideBarClass && [view isKindOfClass:leftSideBarClass]) {
+            UIViewController *controller = [button findViewController:view];
+            shouldApply = feedContainerClass && [controller isKindOfClass:feedContainerClass];
+        }
+        if (shouldApply) {
+            DYYYApplyClearTargetViewHiddenState(view);
+        }
+    }
+
+    if (DYYYClearViewMatchesClasses(view, progressClasses)) {
+        DYYYApplyClearProgressViewState(view, progressMode);
+    }
+
+    for (UIView *subview in [view.subviews copy]) {
+        DYYYApplyClearViewsInHierarchy(subview, targetClasses, progressClasses,
+                                       progressMode, button, leftSideBarClass,
+                                       feedContainerClass);
     }
 }
+
 static void DYYYApplyClearButtonHiddenState(HideUIButton *button, BOOL hidden) {
     if (!button) {
         return;
@@ -349,7 +451,8 @@ void initTargetClassNames(void) {
     configuration |= [defaults boolForKey:@"DYYYHideSlider"] ? (1U << 2) : 0;
     configuration |= [defaults boolForKey:@"DYYYHideChapter"] ? (1U << 3) : 0;
     configuration |= [defaults boolForKey:@"DYYYHidePauseVideoIcon"] ? (1U << 4) : 0;
-    if (targetClassNames && dyyyTargetClassConfiguration == configuration) {
+    if (targetClassNames && dyyyTargetClassConfiguration == configuration &&
+        dyyyTargetClasses && !dyyyTargetClassesHaveUnresolvedNames) {
         return;
     }
 
@@ -378,6 +481,7 @@ void initTargetClassNames(void) {
     }
 
     targetClassNames = [list copy];
+    dyyyTargetClasses = DYYYResolveClearClasses(targetClassNames, &dyyyTargetClassesHaveUnresolvedNames);
     dyyyTargetClassConfiguration = configuration;
 }
 
@@ -881,7 +985,7 @@ void reloadClearButtonConfiguration(void) {
 }
 
 - (void)handleTap {
-    if (isAppInTransition)
+    if (DYYYClearTransitionInProgress())
         return;
 
     BOOL selfHide = [self dyyy_shouldSelfHideOnClear];
@@ -951,56 +1055,41 @@ void reloadClearButtonConfiguration(void) {
     }
 }
 - (void)hideUIElements {
-    DYYYPerformClearButtonMutation(^{
-        initTargetClassNames();
-        [self findAndHideViews:targetClassNames];
-        [self hideAWEPlayInteractionProgressContainerView];
-        self.isElementsHidden = YES;
-        // 按钮显隐由可见性更新函数统一处理。
-        updateClearButtonVisibility();
-        if (self.superview) {
-            [self.superview bringSubviewToFront:self];
-        }
-    });
-}
-
-- (void)hideAWEPlayInteractionProgressContainerView {
-    for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        [self recursivelyHideAWEPlayInteractionProgressContainerViewInView:window];
-    }
-}
-
-- (void)recursivelyHideAWEPlayInteractionProgressContainerViewInView:(UIView *)view {
-    if (DYYYIsClearProgressView(view)) {
-        DYYYApplyClearProgressViewState(view, DYYYCurrentClearProgressMode());
+    if (self.dyyyApplyingClearViews) {
+        return;
     }
 
-    for (UIView *subview in view.subviews) {
-        [self recursivelyHideAWEPlayInteractionProgressContainerViewInView:subview];
-    }
-}
-- (void)findAndHideViews:(NSArray *)classNames {
-    for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        for (NSString *className in classNames) {
-            Class viewClass = NSClassFromString(className);
-            if (!viewClass)
-                continue;
-            NSMutableArray *views = [NSMutableArray array];
-            findViewsOfClassHelper(window, viewClass, views);
-            for (UIView *view in views) {
-                if ([view isKindOfClass:[UIView class]]) {
-                    if (view == self)
-                        continue;
-                    if ([view isKindOfClass:NSClassFromString(@"AWELeftSideBarEntranceView")]) {
-                        UIViewController *controller = [self findViewController:view];
-                        if (![controller isKindOfClass:NSClassFromString(@"AWEFeedContainerViewController")]) {
-                            continue;
-                        }
-                    }
-                    DYYYApplyClearTargetViewHiddenState(view);
-                }
+    self.dyyyApplyingClearViews = YES;
+    @try {
+        DYYYPerformClearButtonMutation(^{
+            [self findAndHideViews:targetClassNames];
+            self.isElementsHidden = YES;
+            // 按钮显隐由可见性更新函数统一处理。
+            updateClearButtonVisibility();
+            if (self.superview) {
+                [self.superview bringSubviewToFront:self];
             }
-        }
+        });
+    } @finally {
+        self.dyyyApplyingClearViews = NO;
+    }
+}
+
+- (void)findAndHideViews:(NSArray *)classNames {
+    initTargetClassNames();
+    NSArray<Class> *targetClasses = dyyyTargetClasses;
+    if (!targetClasses && classNames) {
+        targetClasses = DYYYResolveClearClasses(classNames, NULL);
+    }
+    NSArray<Class> *progressClasses = DYYYClearProgressClasses();
+    DYYYClearProgressMode progressMode = DYYYCurrentClearProgressMode();
+    Class leftSideBarClass = NSClassFromString(@"AWELeftSideBarEntranceView");
+    Class feedContainerClass = NSClassFromString(@"AWEFeedContainerViewController");
+
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        DYYYApplyClearViewsInHierarchy(window, targetClasses ?: @[], progressClasses,
+                                       progressMode, self, leftSideBarClass,
+                                       feedContainerClass);
     }
 }
 - (void)safeResetState {

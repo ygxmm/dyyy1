@@ -40,8 +40,10 @@ check(re.search(r'while\s*\(responder\s*&&\s*guard\+\+\s*<\s*50\)', body) is not
       '响应链有界且超限时安全退出')
 check('@try' in body and '@catch' in body and 'valueForKey:@"enableEnterProfile"' in body,
       'enableEnterProfile KVC 异常受保护')
-check('if (!isHome && !isAuthorProfile) return;' in body,
-      '仅首页或作者主页进入自定义布局')
+check('if (!isAuthorProfile || !isfinite(gCurrentTabBarHeight) || gCurrentTabBarHeight <= 0.0) return;' in body and
+      body.index('if (!isAuthorProfile ||') < body.index('frame.origin.y += gCurrentTabBarHeight;') and
+      'if (isHome && [subviewResponder isKindOfClass:%c(AWEPlayInteractionViewController)])' in body,
+      '仅作者主页且已获得有效栏高时补偿缩略图，保留首页互动层排除')
 check('kDYYYWorkImageAppliedYKey' in body and 'fabs(currentY - appliedYNum.doubleValue) < 0.5' in body,
       '保留作者作品偏移的重复布局保护')
 print('Story layout structural checks passed; runtime/device behavior is separate.')

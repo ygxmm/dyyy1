@@ -16,6 +16,11 @@
 - (AWEAwemeModel *)model;
 @end
 
+@class DYYYFullscreenPlayerState;
+@interface DYYYFullscreenCoordinator ()
++ (void)yieldMediaHost:(UIView *)host state:(DYYYFullscreenPlayerState *)state frame:(CGRect)frame;
+@end
+
 @interface DYYYFullscreenCommentState : NSObject
 @property(nonatomic, weak) UIWindow *window;
 @property(nonatomic, weak) UIView *outerView;
@@ -106,9 +111,16 @@
 @property(nonatomic, weak) UIView *normalCell;
 @property(nonatomic, assign) CGRect normalCellWindowFrame;
 @property(nonatomic, assign) BOOL mediaHost;
+@property(nonatomic, weak) UIView *mediaHostParent;
+@property(nonatomic, weak) UIViewController *mediaHostController;
+@property(nonatomic, weak) UIWindow *mediaHostWindow;
 @property(nonatomic, assign) CGRect mediaHostParentBounds;
 @property(nonatomic, assign) CGRect nativeHostFrame;
 @property(nonatomic, assign) CGRect fullscreenHostFrame;
+@property(nonatomic, weak) UIView *yieldedMediaHostParent;
+@property(nonatomic, weak) UIViewController *yieldedMediaHostController;
+@property(nonatomic, weak) UIWindow *yieldedMediaHostWindow;
+@property(nonatomic, assign) CGRect yieldedMediaHostFrame;
 @property(nonatomic, strong) NSMapTable<UIView *, DYYYFullscreenBarBackdrop *> *bottomBackgrounds;
 @property(nonatomic, assign) BOOL updatingBottomBar;
 @end
@@ -189,49 +201,6 @@
     if (!view.window || CGRectIsEmpty(view.bounds)) return inset;
     // 行高只以本页原生视口为准；未加载时保留原生值，显示后统一修正缓存。
     return inset > 0 ? 0 : inset;
-}
-+ (CGFloat)heightForDetailRow:(CGFloat)height table:(UITableView *)table controller:(UIViewController *)controller {
-    if (![NSThread isMainThread] || !DYYYGetBool(@"DYYYEnableFullScreen") || ![self usesDetailLayoutForController:controller]) return height;
-    // 行高与 UITableView 分页视口使用同一尺寸，预加载时也不扣第二次底栏。
-    return height > 0 && table.bounds.size.height > 0 ? table.bounds.size.height : height;
-}
-+ (void)reconcileDetailPaging:(UIViewController *)controller {
-    if (![NSThread isMainThread] || !DYYYGetBool(@"DYYYEnableFullScreen") || ![self usesDetailLayoutForController:controller]) return;
-    if (![controller respondsToSelector:@selector(tableView)] || ![controller respondsToSelector:@selector(currentVisibleCellIndex)] ||
-        ![controller respondsToSelector:@selector(updateTableViewLayoutForTargetPageIndex:)]) return;
-    AWEAwemeDetailTableViewController *detail = (AWEAwemeDetailTableViewController *)controller;
-    UITableView *table = [detail tableView];
-    CGFloat height = table.bounds.size.height;
-    if (!table.window || height <= 0 || table.bounds.size.width <= 0 || [self hasCommentInWindow:table.window] ||
-        table.tracking || table.dragging || table.decelerating || table.numberOfSections != 1) return;
-    DYYYFullscreenPlayerState *state = objc_getAssociatedObject(table, @selector(state:));
-    if (state.applying) return;
-    NSInteger count = [table numberOfRowsInSection:0];
-    NSUInteger index = [detail currentVisibleCellIndex];
-    if (count <= 0 || index >= (NSUInteger)count) return;
-    NSIndexPath *firstIndex = [NSIndexPath indexPathForRow:0 inSection:0];
-    NSIndexPath *lastIndex = [NSIndexPath indexPathForRow:count - 1 inSection:0];
-    CGRect first = [table rectForRowAtIndexPath:firstIndex];
-    CGRect last = [table rectForRowAtIndexPath:lastIndex];
-    if (fabs(first.size.height - height) < 0.5 && fabs(last.size.height - height) < 0.5 &&
-        fabs(CGRectGetMinY(last) - CGRectGetMinY(first) - (count - 1) * height) < 0.5) return;
-    if (![detail respondsToSelector:@selector(tableView:heightForRowAtIndexPath:)] ||
-        fabs([detail tableView:table heightForRowAtIndexPath:firstIndex] - height) > 0.5 ||
-        fabs([detail tableView:table heightForRowAtIndexPath:lastIndex] - height) > 0.5) return;
-    state = [self state:table];
-    state.applying = YES;
-    @try {
-        // 早期数据源可能已缓存带输入栏占位的行高；只改视口不会清除这些缓存。
-        // 批量更新重新询问原生行高，随后按同一个视频索引恢复原生分页偏移。
-        [UIView performWithoutAnimation:^{
-            [table beginUpdates];
-            [table endUpdates];
-            [detail updateTableViewLayoutForTargetPageIndex:(NSInteger)index];
-            [table layoutIfNeeded];
-        }];
-    } @finally {
-        state.applying = NO;
-    }
 }
 + (void)restoreBackdrop:(DYYYFullscreenBarBackdrop *)saved inView:(UIView *)view {
     // 恢复本模块仍持有的属性；切页时原生已经重设的颜色或显隐不要覆盖。
@@ -556,23 +525,30 @@
     state.normalWindow = view.window;
 }
 + (BOOL)keepsMediaHostFullscreen:(UIView *)view state:(DYYYFullscreenPlayerState *)state {
-    return state.mediaHost && !state.applying && state.normalWindow == view.window &&
-        CGRectEqualToRect(state.mediaHostParentBounds, view.superview.bounds) &&
-        DYYYGetBool(@"DYYYEnableFullScreen") && [self usesFullscreenLayoutForController:state.owner];
+    if (!state.mediaHost || state.applying) return NO;
+    UIView *parent = view.superview;
+    return parent && state.mediaHostParent == parent && state.mediaHostWindow &&
+        state.mediaHostController && state.mediaHostWindow == view.window &&
+        CGRectEqualToRect(state.mediaHostParentBounds, parent.bounds) &&
+        CGAffineTransformIsIdentity(view.transform) && CGAffineTransformIsIdentity(parent.transform) &&
+        DYYYGetBool(@"DYYYEnableFullScreen") && [self usesFullscreenLayoutForController:state.mediaHostController];
 }
 + (CGRect)boundsForMediaHost:(UIView *)view proposed:(CGRect)bounds {
     DYYYFullscreenPlayerState *state = objc_getAssociatedObject(view, @selector(state:));
     if (![self keepsMediaHostFullscreen:view state:state]) return bounds;
+    if (!isfinite(bounds.size.width) || !isfinite(bounds.size.height) ||
+        bounds.size.width <= 0 || bounds.size.height <= 0) return bounds;
     CGRect native = state.nativeHostFrame;
-    CGPoint center = CGPointMake(CGRectGetMidX(native), CGRectGetMidY(native));
+    native.origin.x += (native.size.width - bounds.size.width) * 0.5;
+    native.origin.y += (native.size.height - bounds.size.height) * 0.5;
     native.size = bounds.size;
-    native.origin = CGPointMake(center.x - bounds.size.width * 0.5, center.y - bounds.size.height * 0.5);
     state.nativeHostFrame = native;
     return (CGRect){CGPointZero, state.fullscreenHostFrame.size};
 }
 + (CGPoint)centerForMediaHost:(UIView *)view proposed:(CGPoint)center {
     DYYYFullscreenPlayerState *state = objc_getAssociatedObject(view, @selector(state:));
     if (![self keepsMediaHostFullscreen:view state:state]) return center;
+    if (!isfinite(center.x) || !isfinite(center.y)) return center;
     CGRect native = state.nativeHostFrame;
     native.origin = CGPointMake(center.x - native.size.width * 0.5, center.y - native.size.height * 0.5);
     state.nativeHostFrame = native;
@@ -582,6 +558,8 @@
     // 只访问已注册的互动根视图和媒体承载区，不遍历普通视图的 responder。
     DYYYFullscreenPlayerState *state = objc_getAssociatedObject(view, @selector(state:));
     if ([self keepsMediaHostFullscreen:view state:state]) {
+        // 这里收到的只是提案；只有实际落在 view 上、未被本入口处理的新值才算外部接管。
+        if (![DYYYFullscreenGeometry isUsablePlayerFrame:frame]) return frame;
         state.nativeHostFrame = frame;
         return state.fullscreenHostFrame;
     }
@@ -995,44 +973,145 @@
 }
 #pragma mark - 媒体容器
 
++ (BOOL)isDetailVideoContainerController:(UIViewController *)controller {
+    if (!controller || ![self usesDetailLayoutForController:controller]) return NO;
+    UIViewController *detailCell = controller.parentViewController;
+    Class detailCellClass = NSClassFromString(@"AWEAwemeDetailCellViewController");
+    if (!detailCell || (detailCellClass ? ![detailCell isKindOfClass:detailCellClass] :
+        ![NSStringFromClass(detailCell.class) containsString:@"AwemeDetailCellViewController"])) return NO;
+    NSString *name = NSStringFromClass(controller.class);
+    BOOL videoController = [name containsString:@"PlayVideoViewController"] ||
+        [name containsString:@"PlayerViewController_Merge"];
+    UIView *root = controller.viewIfLoaded;
+    UIView *detailRoot = detailCell.viewIfLoaded;
+    return videoController && root && root.window && detailRoot &&
+        (root == detailRoot || [root isDescendantOfView:detailRoot]);
+}
++ (void)yieldMediaHost:(UIView *)host state:(DYYYFullscreenPlayerState *)state frame:(CGRect)frame {
+    state.mediaHost = NO;
+    state.yieldedMediaHostParent = host.superview;
+    state.yieldedMediaHostController = state.mediaHostController;
+    state.yieldedMediaHostWindow = host.window;
+    state.yieldedMediaHostFrame = frame;
+}
++ (void)applyMediaHost:(UIView *)host controller:(UIViewController *)controller
+                window:(UIWindow *)window target:(CGRect)target enabled:(BOOL)enabled detail:(BOOL)detail {
+    UIView *parent = host.superview;
+    if (![NSThread isMainThread] || !host || !controller || !window || host.window != window || !parent) return;
+    DYYYFullscreenPlayerState *state = objc_getAssociatedObject(host, @selector(state:));
+    if (state.applying || (!enabled && !state.mediaHost)) return;
+    if (!state) state = [self state:host];
+    CGRect current = host.frame;
+    BOOL finiteTarget = !CGRectIsEmpty(target) && !CGRectIsNull(target) && !CGRectIsInfinite(target) &&
+        isfinite(target.origin.x) && isfinite(target.origin.y) && isfinite(target.size.width) && isfinite(target.size.height);
+    BOOL finiteParent = !CGRectIsEmpty(parent.bounds) && !CGRectIsNull(parent.bounds) && !CGRectIsInfinite(parent.bounds) &&
+        isfinite(parent.bounds.origin.x) && isfinite(parent.bounds.origin.y) &&
+        isfinite(parent.bounds.size.width) && isfinite(parent.bounds.size.height);
+    BOOL sameBinding = state.mediaHostParent == parent && state.mediaHostController == controller &&
+        state.mediaHostWindow == window && CGRectEqualToRect(state.mediaHostParentBounds, parent.bounds);
+    BOOL sameYieldedBinding = state.yieldedMediaHostParent == parent &&
+        state.yieldedMediaHostController == controller && state.yieldedMediaHostWindow == window;
+    BOOL identityHierarchy = YES;
+    if (detail) {
+        for (UIView *ancestor = host; ancestor && ancestor != window; ancestor = ancestor.superview) {
+            if (!CGAffineTransformIsIdentity(ancestor.transform)) { identityHierarchy = NO; break; }
+        }
+    }
+    if (detail && !identityHierarchy) {
+        if (state.mediaHost) [self yieldMediaHost:host state:state frame:current];
+        return;
+    }
+    if (state.mediaHost) {
+        if (sameBinding) {
+            if (!enabled) {
+                BOOL owns = CGRectEqualToRect(current, state.fullscreenHostFrame);
+                CGRect restore = state.nativeHostFrame;
+                state.mediaHost = NO;
+                if (owns) {
+                    state.applying = YES;
+                    @try { host.frame = restore; } @finally { state.applying = NO; }
+                }
+                return;
+            }
+            if (CGRectEqualToRect(current, state.fullscreenHostFrame)) return;
+            // 未被 setter 接管的原生实际值优先，不能把旧的全屏基线覆盖回去。
+            [self yieldMediaHost:host state:state frame:current];
+            return;
+        }
+        if (CGRectEqualToRect(current, state.fullscreenHostFrame)) {
+            [self yieldMediaHost:host state:state frame:current];
+            return; // 父区或窗口绑定变化后，旧全屏结果不得成为新原生基线。
+        }
+        state.mediaHost = NO; // 已见到不同于自身写入的新原生几何，可用它建立新绑定。
+    }
+    if (sameYieldedBinding && CGRectEqualToRect(current, state.yieldedMediaHostFrame)) {
+        // 跳过一次当前原生提交；下一次布局才允许按新的原生基线重新取得资格。
+        state.yieldedMediaHostParent = nil;
+        state.yieldedMediaHostController = nil;
+        state.yieldedMediaHostWindow = nil;
+        state.yieldedMediaHostFrame = CGRectNull;
+        return;
+    }
+    if (state.yieldedMediaHostParent || state.yieldedMediaHostController || state.yieldedMediaHostWindow) {
+        // 新物理绑定才可重新取得资格；旧全屏结果本身不能冒充新原生输入。
+        if (CGRectEqualToRect(current, state.fullscreenHostFrame)) return;
+        state.yieldedMediaHostParent = nil;
+        state.yieldedMediaHostController = nil;
+        state.yieldedMediaHostWindow = nil;
+        state.yieldedMediaHostFrame = CGRectNull;
+    }
+    if (!enabled || !finiteTarget || !finiteParent || !CGAffineTransformIsIdentity(host.transform) ||
+        !CGAffineTransformIsIdentity(parent.transform) || ![self view:host spansWidthOf:parent] ||
+        ![DYYYFullscreenGeometry isUsablePlayerFrame:current]) return;
+    if (detail) {
+        CGSize windowSize = window.bounds.size;
+        if (!windowSize.width || !windowSize.height || target.size.width > windowSize.width * 1.25 + 2 ||
+            target.size.height > windowSize.height * 1.25 + 2 ||
+            fabs(current.origin.x - target.origin.x) > 1 || fabs(current.origin.y - target.origin.y) > 1 ||
+            fabs(current.size.width - target.size.width) > 1 ||
+            current.size.height < target.size.height * 0.5 || current.size.height > target.size.height + 1 ||
+            target.size.height - current.size.height > windowSize.height) return;
+    }
+    state.nativeHostFrame = current;
+    state.fullscreenHostFrame = target;
+    state.mediaHostParent = parent;
+    state.mediaHostController = controller;
+    state.mediaHostWindow = window;
+    state.mediaHostParentBounds = parent.bounds;
+    state.mediaHost = YES;
+    state.owner = controller;
+    state.normalWindow = window;
+    if (!CGRectEqualToRect(current, target)) {
+        state.applying = YES;
+        @try { host.frame = target; } @finally { state.applying = NO; }
+    }
+}
++ (void)layoutDetailVideoContainer:(UIViewController *)controller {
+    if (![NSThread isMainThread] || ![self isDetailVideoContainerController:controller]) return;
+    [self layoutPlayerContainer:controller];
+}
 + (void)layoutPlayerContainer:(UIViewController *)controller {
+    if (!NSThread.isMainThread || !controller) return;
     Class pureListClass = NSClassFromString(@"AFDPureModePageListViewController");
     BOOL pureModeList = pureListClass && [controller isKindOfClass:pureListClass];
-    if (![NSThread isMainThread] || (!pureModeList && ![controller respondsToSelector:@selector(contentView)])) return;
+    BOOL detailVideo = [self isDetailVideoContainerController:controller];
+    if (!pureModeList && !detailVideo && ![controller respondsToSelector:@selector(contentView)]) return;
     UIView *view = controller.viewIfLoaded;
-    if (!view.window || !view.superview) return;
+    if (!view || !view.window || !view.superview) return;
+    UIWindow *window = view.window;
     BOOL enabled = DYYYGetBool(@"DYYYEnableFullScreen") && [self usesFullscreenLayoutForController:controller];
-    UIView *content = pureModeList ? nil : [(AWEDPlayerViewController_Merge *)controller contentView];
-    for (UIView *host in content && content != view ? @[view, content] : @[view]) {
-        DYYYFullscreenPlayerState *state = objc_getAssociatedObject(host, @selector(state:));
-        if (state.applying) continue;
-        CGRect current = host.frame;
-        if (!enabled) {
-            BOOL restore = state.mediaHost && CGRectEqualToRect(current, state.fullscreenHostFrame);
-            state.mediaHost = NO;
-            if (restore) host.frame = state.nativeHostFrame;
-            continue;
-        }
+    UIView *content = nil;
+    if (!pureModeList && [controller respondsToSelector:@selector(contentView)])
+        content = [(AWEDPlayerViewController_Merge *)controller contentView];
+    // 仅处理本控制器当前子树，不用 contentView 旧引用跨宿主写入。
+    if (content && (content == view || ![content isDescendantOfView:view])) content = nil;
+    for (NSUInteger index = 0; index < (content ? 2u : 1u); ++index) {
+        UIView *host = index == 0 ? view : content;
         UIView *parent = host.superview;
-        if (!parent || CGRectIsEmpty(parent.bounds) || !CGAffineTransformIsIdentity(host.transform)) continue;
-        if (!state.mediaHost && ![self view:host spansWidthOf:parent]) continue;
-        state = [self state:host];
-        if (!state.mediaHost || state.normalWindow != view.window || !CGRectEqualToRect(state.mediaHostParentBounds, parent.bounds)) {
-            state.nativeHostFrame = current;
-            state.fullscreenHostFrame = current;
-        }
+        if (!parent || CGRectIsEmpty(parent.bounds)) continue;
+        if (!detailVideo && !pureModeList && ![self view:host spansWidthOf:parent]) continue;
         CGRect target = parent.bounds;
-        state.mediaHost = YES;
-        state.mediaHostParentBounds = parent.bounds;
-        state.owner = controller;
-        state.normalWindow = view.window;
-        state.fullscreenHostFrame = target;
-        // 承载区全程全高；评论避让只改内部播放器，不补背景或等待消失回调。
-        if (!CGRectEqualToRect(current, target)) {
-            state.applying = YES;
-            host.frame = target;
-            state.applying = NO;
-        }
+        [self applyMediaHost:host controller:controller window:window target:target enabled:enabled detail:detailVideo];
     }
 }
 

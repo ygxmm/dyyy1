@@ -22,11 +22,9 @@ typedef id (*DYYYIdNoArgIMP)(id, SEL);
 typedef void (*DYYYVoidChangeBoundsIMP)(id, SEL, id, CGSize);
 typedef BOOL (*DYYYBoolAwemeReferStringIMP)(id, SEL, id, id);
 typedef void (*DYYYVoidHeaderBarAppearIMP)(id, SEL, id, id, id, BOOL);
-typedef CGSize (*DYYYSizeForItemIMP)(id, SEL, NSInteger, id, CGSize);
-typedef void (*DYYYVoidConfigCellIMP)(id, SEL, id, NSInteger, id);
 
 static atomic_bool gDYYYHideTemplateCollectionHooksStarted = false;
-static char kDYYYCommentHeaderTemplateCollapseModelKey;
+static char kDYYYCommentHeaderCollectionCellCollapseStateKey;
 
 static DYYYVoidLayoutIMP gOrigAntiAddictedNoticeBarLayout = NULL;
 static DYYYDoubleIMP gOrigAntiAddictedNoticeBarSuggestedHeight = NULL;
@@ -39,9 +37,6 @@ static CGSize (*gOrigCommentHeaderInitialSize)(id, SEL) = NULL;
 static DYYYBoolAwemeReferStringIMP gOrigShowPlayletShouldShowCommentHeader = NULL;
 static DYYYVoidHeaderBarAppearIMP gOrigCommentVCHeaderBarAppear = NULL;
 static DYYYVoidLayoutIMP gOrigCommentContainerInnerViewHolderSetup = NULL;
-static DYYYSizeForItemIMP gOrigCommentHeaderSectionSizeForItem = NULL;
-static DYYYDoubleIMP gOrigCommentHeaderSectionCurrentHeight = NULL;
-static DYYYVoidConfigCellIMP gOrigCommentHeaderSectionConfigCell = NULL;
 
 static BOOL DYYYHideTemplateVideoEnabled(void) {
     return DYYYGetBool(kDYYYHideTemplateVideoKey);
@@ -66,13 +61,34 @@ static Class DYYYResolveSwiftClass(NSString *moduleClassName, NSString *mangledC
     return cls;
 }
 
+static BOOL DYYYClassDefinesMethod(Class cls, SEL selector) {
+    if (!cls || !selector) {
+        return NO;
+    }
+
+    unsigned int methodCount = 0;
+    Method *methods = class_copyMethodList(cls, &methodCount);
+    BOOL definedOnClass = NO;
+    for (unsigned int index = 0; index < methodCount; index++) {
+        if (method_getName(methods[index]) == selector) {
+            definedOnClass = YES;
+            break;
+        }
+    }
+    free(methods);
+    return definedOnClass;
+}
+
 static BOOL DYYYInstallRuntimeHook(Class cls,
                                    SEL selector,
                                    IMP replacement,
                                    IMP *originalSlot,
                                    BOOL isClassMethod) {
-    if (!cls || !selector || !replacement || !originalSlot || *originalSlot != NULL) {
-        return *originalSlot != NULL;
+    if (!cls || !selector || !replacement || !originalSlot) {
+        return NO;
+    }
+    if (*originalSlot != NULL) {
+        return YES;
     }
 
     Method existing = isClassMethod ? class_getClassMethod(cls, selector) : class_getInstanceMethod(cls, selector);
@@ -90,29 +106,13 @@ static BOOL DYYYInstallRuntimeHook(Class cls,
         return YES;
     }
 
-    if (isClassMethod) {
-        if (!class_addMethod(object_getClass(cls), selector, replacement, typeEncoding)) {
-            previous = method_setImplementation(existing, replacement);
+    Class methodOwnerClass = isClassMethod ? object_getClass(cls) : cls;
+    if (!DYYYClassDefinesMethod(methodOwnerClass, selector)) {
+        if (!class_addMethod(methodOwnerClass, selector, replacement, typeEncoding)) {
+            return NO;
         }
     } else {
-        unsigned int methodCount = 0;
-        Method *methods = class_copyMethodList(cls, &methodCount);
-        BOOL definedOnClass = NO;
-        for (unsigned int index = 0; index < methodCount; index++) {
-            if (method_getName(methods[index]) == selector) {
-                definedOnClass = YES;
-                break;
-            }
-        }
-        free(methods);
-
-        if (!definedOnClass) {
-            if (!class_addMethod(cls, selector, replacement, typeEncoding)) {
-                return NO;
-            }
-        } else {
-            previous = method_setImplementation(existing, replacement);
-        }
+        previous = method_setImplementation(existing, replacement);
     }
 
     if (!previous || previous == replacement) {
@@ -387,11 +387,15 @@ static id DYYYCommentHeaderBizComponentBuildVirtualView(id self, SEL _cmd, id co
         return nil;
     }
 
-    NSString *className = NSStringFromClass(object_getClass(self));
+    Class cls = [self class];
     DYYYIdContextIMP orig = NULL;
-    NSValue *origValue = gOrigCommentHeaderBuildVirtualViewIMPs[className];
-    if (origValue) {
-        orig = (DYYYIdContextIMP)[origValue pointerValue];
+    while (cls && !orig) {
+        NSValue *origValue = gOrigCommentHeaderBuildVirtualViewIMPs[NSStringFromClass(cls)];
+        if (origValue) {
+            orig = (DYYYIdContextIMP)[origValue pointerValue];
+        } else {
+            cls = class_getSuperclass(cls);
+        }
     }
     return orig ? orig(self, _cmd, context) : nil;
 }
@@ -415,11 +419,15 @@ static NSArray *DYYYCommentHeaderFilterCollectionSubComponents(NSArray *original
 }
 
 static NSArray *DYYYCommentHeaderBuildSubComponents(id self, SEL _cmd) {
-    NSString *key = NSStringFromClass([self class]);
+    Class cls = [self class];
     DYYYIdNoArgIMP orig = NULL;
-    NSValue *origValue = gOrigCommentHeaderBuildSubComponentsIMPs[key];
-    if (origValue) {
-        orig = (DYYYIdNoArgIMP)[origValue pointerValue];
+    while (cls && !orig) {
+        NSValue *origValue = gOrigCommentHeaderBuildSubComponentsIMPs[NSStringFromClass(cls)];
+        if (origValue) {
+            orig = (DYYYIdNoArgIMP)[origValue pointerValue];
+        } else {
+            cls = class_getSuperclass(cls);
+        }
     }
     NSArray *original = orig ? orig(self, _cmd) : nil;
     return DYYYCommentHeaderFilterCollectionSubComponents(original);
@@ -458,8 +466,8 @@ static CGSize DYYYCommentHeaderInitialSize(id self, SEL _cmd) {
     return CGSizeZero;
 }
 
-static BOOL DYYYCommentHeaderModelComponentIsGatedCollection(id model) {
-    if (!model) {
+BOOL DYYYCommentHeaderIsHiddenCollectionModel(id model) {
+    if (!model || !DYYYHideTemplateCollectionCommentHeaderEnabled()) {
         return NO;
     }
     id component = nil;
@@ -469,6 +477,7 @@ static BOOL DYYYCommentHeaderModelComponentIsGatedCollection(id model) {
     }
     return DYYYObjectLooksLikeCommentHeaderCollectionComponent(component);
 }
+
 
 static BOOL DYYYShowPlayletModuleServiceShouldShowPlayletCommentHeader(id self, SEL _cmd, id awemeModel, id referString) {
     if (DYYYHideTemplateCollectionCommentHeaderEnabled()) {
@@ -502,84 +511,33 @@ static void DYYYCommentContainerInnerViewHolderSetup(id self, SEL _cmd) {
     DYYYApplyTemplateCollectionCountOnlyHeaderLayout(self);
 }
 
-static CGSize DYYYCommentHeaderSectionSizeForItem(id self,
-                                                  SEL _cmd,
-                                                  NSInteger index,
-                                                  id model,
-                                                  CGSize collectionViewSize) {
-    CGSize originalSize = gOrigCommentHeaderSectionSizeForItem
-                              ? gOrigCommentHeaderSectionSizeForItem(self, _cmd, index, model, collectionViewSize)
-                              : CGSizeZero;
-    if (DYYYCommentHeaderModelComponentIsGatedCollection(model)) {
-        originalSize.height = 0.0;
-    }
-    return originalSize;
-}
-
-static double DYYYCommentHeaderSectionCurrentHeight(id self, SEL _cmd) {
-    double originalHeight = gOrigCommentHeaderSectionCurrentHeight ? gOrigCommentHeaderSectionCurrentHeight(self, _cmd) : 0.0;
-
-    id models = nil;
-    @try {
-        models = [self valueForKey:@"modelsArray"];
-    } @catch (__unused NSException *exception) {
-    }
-    if (![models isKindOfClass:[NSArray class]] || [(NSArray *)models count] == 0) {
-        return originalHeight;
+void DYYYApplyCommentHeaderCollectionCell(UIView *cell, BOOL collapsed) {
+    if (![cell isKindOfClass:[UIView class]]) {
+        return;
     }
 
-    BOOL shouldRecalculate = NO;
-    for (id model in (NSArray *)models) {
-        if (DYYYCommentHeaderModelComponentIsGatedCollection(model)) {
-            shouldRecalculate = YES;
-            break;
+    NSNumber *originalHidden = objc_getAssociatedObject(cell, &kDYYYCommentHeaderCollectionCellCollapseStateKey);
+    if (!collapsed) {
+        if (!originalHidden) {
+            return;
         }
-    }
-    if (!shouldRecalculate) {
-        return originalHeight;
-    }
-
-    double totalHeight = 0.0;
-    CGSize collectionViewSize = CGSizeMake([UIScreen mainScreen].bounds.size.width, 0.0);
-    NSInteger index = 0;
-    SEL sizeSelector = @selector(sizeForItemAtIndex:model:collectionViewSize:);
-    for (id model in (NSArray *)models) {
-        CGSize itemSize = ((CGSize (*)(id, SEL, NSInteger, id, CGSize))objc_msgSend)(self,
-                                                                                       sizeSelector,
-                                                                                       index,
-                                                                                       model,
-                                                                                       collectionViewSize);
-        totalHeight += itemSize.height;
-        index++;
-    }
-    return totalHeight;
-}
-
-static void DYYYCommentHeaderSectionConfigCell(id self, SEL _cmd, id cell, NSInteger index, id model) {
-    if (gOrigCommentHeaderSectionConfigCell) {
-        gOrigCommentHeaderSectionConfigCell(self, _cmd, cell, index, model);
-    }
-
-    BOOL shouldCollapse = DYYYCommentHeaderModelComponentIsGatedCollection(model);
-    BOOL wasCollapsed = [objc_getAssociatedObject(model, &kDYYYCommentHeaderTemplateCollapseModelKey) boolValue];
-    objc_setAssociatedObject(model,
-                             &kDYYYCommentHeaderTemplateCollapseModelKey,
-                             @(shouldCollapse),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-
-    if (shouldCollapse && [cell isKindOfClass:[UIView class]]) {
-        DYYYCollapseCollectionChromeView((UIView *)cell);
-    }
-    if (shouldCollapse && !wasCollapsed) {
-        id didUpdateHeight = nil;
-        @try {
-            didUpdateHeight = [self valueForKey:@"didUpdateHeight"];
-        } @catch (__unused NSException *exception) {
+        // Only return our own value. If native configuration has since changed it,
+        // leave that newer value intact rather than restoring a stale snapshot.
+        if (cell.hidden == YES) {
+            cell.hidden = originalHidden.boolValue;
         }
-        if (didUpdateHeight) {
-            ((void (^)(void))didUpdateHeight)();
-        }
+        objc_setAssociatedObject(cell,
+                                 &kDYYYCommentHeaderCollectionCellCollapseStateKey,
+                                 nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
     }
+
+    // 原生已隐藏的 Cell 不认领、不重复写，避免覆盖宿主复用状态。
+    if (cell.hidden) return;
+    objc_setAssociatedObject(cell, &kDYYYCommentHeaderCollectionCellCollapseStateKey,
+                             @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    cell.hidden = YES;
 }
 
 #pragma mark - Install
@@ -632,8 +590,11 @@ static BOOL DYYYInstallInstanceIMPHook(Class cls,
                                        SEL selector,
                                        IMP replacement,
                                        IMP *originalSlot) {
-    if (!cls || !replacement || !originalSlot) {
+    if (!cls || !selector || !replacement || !originalSlot) {
         return NO;
+    }
+    if (*originalSlot != NULL) {
+        return YES;
     }
 
     Method existing = class_getInstanceMethod(cls, selector);
@@ -643,11 +604,22 @@ static BOOL DYYYInstallInstanceIMPHook(Class cls,
 
     IMP previous = method_getImplementation(existing);
     if (previous == replacement) {
-        return *originalSlot != NULL;
+        return NO;
     }
 
+    if (!DYYYClassDefinesMethod(cls, selector)) {
+        const char *typeEncoding = method_getTypeEncoding(existing);
+        if (!typeEncoding || !class_addMethod(cls, selector, replacement, typeEncoding)) {
+            return NO;
+        }
+    } else {
+        previous = method_setImplementation(existing, replacement);
+    }
+
+    if (!previous || previous == replacement) {
+        return NO;
+    }
     *originalSlot = previous;
-    method_setImplementation(existing, replacement);
     return YES;
 }
 
@@ -672,11 +644,28 @@ static BOOL DYYYInstallCommentHeaderBizComponentHook(NSString *className, NSStri
         return YES;
     }
 
+    const char *typeEncoding = method_getTypeEncoding(buildVirtualViewMethod);
+    if (!typeEncoding) {
+        return NO;
+    }
     if (!gOrigCommentHeaderBuildVirtualViewIMPs) {
         gOrigCommentHeaderBuildVirtualViewIMPs = [NSMutableDictionary dictionary];
     }
+    if (!DYYYClassDefinesMethod(cls, @selector(buildVirtualView:))) {
+        if (!class_addMethod(cls,
+                             @selector(buildVirtualView:),
+                             (IMP)DYYYCommentHeaderBizComponentBuildVirtualView,
+                             typeEncoding)) {
+            return NO;
+        }
+    } else {
+        previous = method_setImplementation(buildVirtualViewMethod,
+                                            (IMP)DYYYCommentHeaderBizComponentBuildVirtualView);
+    }
+    if (!previous || previous == (IMP)DYYYCommentHeaderBizComponentBuildVirtualView) {
+        return NO;
+    }
     gOrigCommentHeaderBuildVirtualViewIMPs[key] = [NSValue valueWithPointer:previous];
-    method_setImplementation(buildVirtualViewMethod, (IMP)DYYYCommentHeaderBizComponentBuildVirtualView);
     return YES;
 }
 
@@ -704,11 +693,27 @@ static BOOL DYYYInstallCommentHeaderBuildSubComponentsHook(NSString *className, 
         return YES;
     }
 
+    const char *typeEncoding = method_getTypeEncoding(existing);
+    if (!typeEncoding) {
+        return NO;
+    }
     if (!gOrigCommentHeaderBuildSubComponentsIMPs) {
         gOrigCommentHeaderBuildSubComponentsIMPs = [NSMutableDictionary dictionary];
     }
+    if (!DYYYClassDefinesMethod(cls, @selector(buildSubComponents))) {
+        if (!class_addMethod(cls,
+                             @selector(buildSubComponents),
+                             (IMP)DYYYCommentHeaderBuildSubComponents,
+                             typeEncoding)) {
+            return NO;
+        }
+    } else {
+        previous = method_setImplementation(existing, (IMP)DYYYCommentHeaderBuildSubComponents);
+    }
+    if (!previous || previous == (IMP)DYYYCommentHeaderBuildSubComponents) {
+        return NO;
+    }
     gOrigCommentHeaderBuildSubComponentsIMPs[key] = [NSValue valueWithPointer:previous];
-    method_setImplementation(existing, (IMP)DYYYCommentHeaderBuildSubComponents);
     return YES;
 }
 
@@ -801,30 +806,6 @@ void DYYYStartHideTemplateCollectionHooks(void) {
                                        @selector(initialSize),
                                        (IMP)DYYYCommentHeaderInitialSize,
                                        (IMP *)&gOrigCommentHeaderInitialSize)) {
-            installed += 1;
-        }
-    }
-
-    Class sectionControllerClass = DYYYResolveSwiftClass(
-        @"AWECommentPanelHeaderSwiftImpl.CommentPanelHeaderSectionController",
-        @"_TtC30AWECommentPanelHeaderSwiftImpl40CommentPanelHeaderSectionController");
-    if (sectionControllerClass) {
-        if (DYYYInstallInstanceIMPHook(sectionControllerClass,
-                                       @selector(sizeForItemAtIndex:model:collectionViewSize:),
-                                       (IMP)DYYYCommentHeaderSectionSizeForItem,
-                                       (IMP *)&gOrigCommentHeaderSectionSizeForItem)) {
-            installed += 1;
-        }
-        if (DYYYInstallInstanceIMPHook(sectionControllerClass,
-                                       @selector(currentHeight),
-                                       (IMP)DYYYCommentHeaderSectionCurrentHeight,
-                                       (IMP *)&gOrigCommentHeaderSectionCurrentHeight)) {
-            installed += 1;
-        }
-        if (DYYYInstallInstanceIMPHook(sectionControllerClass,
-                                       @selector(configCell:index:model:),
-                                       (IMP)DYYYCommentHeaderSectionConfigCell,
-                                       (IMP *)&gOrigCommentHeaderSectionConfigCell)) {
             installed += 1;
         }
     }

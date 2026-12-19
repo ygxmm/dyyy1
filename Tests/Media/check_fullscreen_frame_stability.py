@@ -265,9 +265,11 @@ hot_video_early_return = ('if (!isImageContent && [DYYYFullscreenCoordinator use
                           in interaction_layout_body)
 image_comment_guard = ('if (isImageContent && [DYYYFullscreenCoordinator hasCommentInWindow:self.viewIfLoaded.window]) return;'
                        in interaction_layout_body)
-post_layout_refresh = ('DYYYHideVideoAIParseBar(self.view);' in interaction_layout_body and
+post_layout_refresh = (interaction_layout_body.count('DYYYRequestAIParseRefresh(self);') == 1 and
+                       'DYYYHideVideoAIParseBar(self.view);' not in interaction_layout_body and
+                       'DYYYHideVideoAIParseBar(live);' in xm and
                        'DYYYEnsureFloatSpeedButton(self);' in interaction_layout_body and
-                       interaction_layout_body.index('DYYYHideVideoAIParseBar(self.view);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;') and
+                       interaction_layout_body.index('DYYYRequestAIParseRefresh(self);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;') and
                        interaction_layout_body.index('DYYYEnsureFloatSpeedButton(self);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;'))
 check(interaction_hook is not None and interaction_layout_hook_count == 1 and
       interaction_layout is not None,

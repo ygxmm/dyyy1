@@ -54,6 +54,7 @@
 // ============================================================
 #import "DYYYManager.h"
 #import "DYYYHookManager.h"
+#import "DYYYRuntimeHookInstaller.h"
 #import "DYYYLoginBypassManager.h"
 
 // setFrame 钩子重入闸：钩子内部会改 frame，可能触发新一轮布局并重入本方法
@@ -145,7 +146,23 @@ static NSString *const kDYYYGlobalTransparencyKey = @"DYYYGlobalTransparency";
 static NSString *const kDYYYGlobalTransparencyDidChangeNotification = @"DYYYGlobalTransparencyDidChangeNotification";
 static NSString *const kDYYYEnableLoginBypassKey = @"DYYYEnableLoginBypass";
 static char kDYYYGlobalTransparencyBaseAlphaKey;
-static NSInteger dyyyGlobalTransparencyMutationDepth = 0;
+// 只存外部写入的未缩放透明度；清屏保存/恢复均以它为准。
+CGFloat DYYYClearNativeAlpha(UIView *view, CGFloat fallback) {
+    NSNumber *stored = objc_getAssociatedObject(view, &kDYYYGlobalTransparencyBaseAlphaKey);
+    return stored ? stored.doubleValue : fallback;
+}
+
+static CGFloat DYYYResolvedViewAlpha(UIView *view, CGFloat nativeAlpha) {
+    if (!DYYYClearWritingAlpha(view)) {
+        NSNumber *stored = objc_getAssociatedObject(view, &kDYYYGlobalTransparencyBaseAlphaKey);
+        if (!stored || stored.doubleValue != nativeAlpha) {
+            objc_setAssociatedObject(view, &kDYYYGlobalTransparencyBaseAlphaKey, @(nativeAlpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (DYYYClearForcesZeroAlpha(view)) return 0;
+    if (view.tag == DYYY_IGNORE_GLOBAL_ALPHA_TAG || gGlobalTransparency == kInvalidAlpha) return nativeAlpha;
+    return MIN(MAX(nativeAlpha, 0.0), 1.0) * gGlobalTransparency;
+}
 
 static BOOL DYYYLoginBypassEnabled(void) {
     return [DYYYLoginBypassManager isLoginBypassEnabled];
@@ -909,6 +926,10 @@ static AWEPlayInteractionViewController *DYYYResolvePlaybackInteractionControlle
 }
 
 static void DYYYEnsureFloatSpeedButton(AWEPlayInteractionViewController *preferredController) {
+    if (!isFloatSpeedButtonEnabled) {
+        if (speedButton && !speedButton.hidden) speedButton.hidden = YES;
+        return;
+    }
     AWEPlayInteractionViewController *currentController =
         DYYYResolvePlaybackInteractionController(preferredController ?: dyyyActivePlaybackInteractionController,
                                                  dyyyCurrentSpeedAweme,
@@ -923,13 +944,6 @@ static void DYYYEnsureFloatSpeedButton(AWEPlayInteractionViewController *preferr
         dyyyCurrentSpeedAweme = currentController.model;
     }
     dyyyInteractionViewVisible = YES;
-
-    if (!isFloatSpeedButtonEnabled) {
-        if (speedButton) {
-            speedButton.hidden = YES;
-        }
-        return;
-    }
 
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     CGFloat configuredSize = [defaults floatForKey:@"DYYYSpeedButtonSize"];
@@ -1563,201 +1577,477 @@ static void DYYYHandleCommittedSpeedAwemeChanged(id aweme) {
     }
 }
 
-static void DYYYScheduleCurrentAwemeTracking(id source, id fallbackAweme) {
-    __weak id weakSource = source;
-    void (^trackingBlock)(void) = ^{
-      AWEPlayInteractionViewController *visibleController = DYYYResolvePlaybackInteractionController(nil, nil, YES);
-      if (!visibleController) {
-          return;
-      }
-      AWEAwemeModel *candidateAweme = DYYYSpeedAwemeFromObject(weakSource);
-      if (!DYYYAwemeModelsMatch(candidateAweme, visibleController.model)) {
-          candidateAweme = DYYYSpeedAwemeFromObject(fallbackAweme);
-      }
-      if (DYYYAwemeModelsMatch(candidateAweme, visibleController.model)) {
-          DYYYHandleCurrentAwemeChanged(candidateAweme);
-      }
+static char kDYYYTrackingTicket;
+static void DYYYScheduleCurrentAwemeTracking(AWEPlayInteractionViewController *source, AWEAwemeModel *model) {
+    if (!source || !NSThread.isMainThread) return;
+    if (!model) {
+        objc_setAssociatedObject(source, &kDYYYTrackingTicket, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    NSObject *ticket = [NSObject new];
+    objc_setAssociatedObject(source, &kDYYYTrackingTicket, ticket, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak AWEPlayInteractionViewController *weakSource = source;
+    __weak AWEAwemeModel *weakModel = model;
+    NSString *item = [model.itemID copy];
+    void (^track)(void) = ^{
+        AWEPlayInteractionViewController *live = weakSource;
+        AWEAwemeModel *current = weakModel;
+        if (!live || !current || objc_getAssociatedObject(live, &kDYYYTrackingTicket) != ticket ||
+            live.model != current || !live.viewIfLoaded.window ||
+            (item.length && ![item isEqualToString:current.itemID])) return;
+        if (dyyyCurrentSpeedAweme != current) {
+            AWEPlayInteractionViewController *visible = DYYYResolvePlaybackInteractionController(nil, nil, YES);
+            if (!visible || !DYYYAwemeModelsMatch(current, visible.model)) return;
+            DYYYHandleCurrentAwemeChanged(current);
+        }
+        objc_setAssociatedObject(live, &kDYYYTrackingTicket, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     };
-    dispatch_async(dispatch_get_main_queue(), trackingBlock);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), trackingBlock);
+    dispatch_async(dispatch_get_main_queue(), track);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), track);
 }
 
 // v464: 4 处进度条分类声明已挪到 Sources/Core/AwemeHeaders.h
 // （给 %new 方法做前置声明，硬约束 12；@implementation 仍在本文件）
 
-@implementation UIView (DYYYProgressLabelLegacy)
+// v464: 进度条时长标签统一实现：控制器只提交一次，所有 UIView 滑块共用同一渲染器。
+// 仅持有本功能创建的 UILabel，不按 tag 搜索或删除宿主的其他标签。
+static char kDYYYScheduleLabelStateKey;
 
-- (NSString *)dyyy_legacyFormatTimeFromSeconds:(CGFloat)seconds {
-    CGFloat safeSeconds = seconds;
-    if (safeSeconds < 0) {
-        safeSeconds = 0;
+@interface DYYYScheduleLabelState : NSObject
+@property(nonatomic, weak) id source;
+@property(nonatomic, weak) UIView *parent;
+@property(nonatomic, weak) id model;
+@property(nonatomic, weak) id delegate;
+@property(nonatomic, weak) id delegateModel;
+@property(nonatomic, copy) NSString *modelID;
+@property(nonatomic, copy) NSString *delegateModelID;
+@property(nonatomic, strong) UILabel *leftLabel;
+@property(nonatomic, strong) UILabel *rightLabel;
+@property(nonatomic, assign) NSUInteger revision;
+@property(nonatomic, assign) NSUInteger submissionToken;
+@property(nonatomic, assign) BOOL hasSample;
+@property(nonatomic, assign) BOOL refreshQueued;
+@property(nonatomic, assign) CGFloat currentTime;
+@property(nonatomic, assign) CGFloat totalDuration;
+@end
+
+@implementation DYYYScheduleLabelState
+
+- (void)dealloc {
+    UILabel *leftLabel = _leftLabel;
+    UILabel *rightLabel = _rightLabel;
+    if ([NSThread isMainThread]) {
+        [leftLabel removeFromSuperview];
+        [rightLabel removeFromSuperview];
+    } else if (leftLabel || rightLabel) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [leftLabel removeFromSuperview];
+            [rightLabel removeFromSuperview];
+        });
     }
+}
 
+@end
+
+static DYYYScheduleLabelState *DYYYScheduleStateForSlider(UIView *slider, BOOL create) {
+    if (!slider) return nil;
+    DYYYScheduleLabelState *state = objc_getAssociatedObject(slider, &kDYYYScheduleLabelStateKey);
+    if (!state && create) {
+        @synchronized (slider) {
+            state = objc_getAssociatedObject(slider, &kDYYYScheduleLabelStateKey);
+            if (!state) {
+                state = [[DYYYScheduleLabelState alloc] init];
+                objc_setAssociatedObject(slider, &kDYYYScheduleLabelStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+        }
+    }
+    return state;
+}
+
+static NSUInteger DYYYScheduleNextSubmissionToken(DYYYScheduleLabelState *state) {
+    @synchronized (state) {
+        return ++state.submissionToken;
+    }
+}
+
+static BOOL DYYYScheduleTokenIsCurrent(DYYYScheduleLabelState *state, NSUInteger token) {
+    @synchronized (state) {
+        return state.submissionToken == token;
+    }
+}
+
+static NSString *DYYYScheduleObjectID(id object) {
+    if (!object) return nil;
+    for (NSString *key in @[@"itemID", @"awemeId"]) {
+        if (![object respondsToSelector:NSSelectorFromString(key)]) continue;
+        id value = [object valueForKey:key];
+        if ([value isKindOfClass:[NSString class]] && [value length] > 0) {
+            return [value copy];
+        }
+    }
+    return nil;
+}
+
+static id DYYYScheduleModelFromObject(id object, id fallback) {
+    if ([object respondsToSelector:@selector(model)]) {
+        return [object valueForKey:@"model"];
+    }
+    return fallback;
+}
+
+static id DYYYScheduleDelegateForSlider(UIView *slider) {
+    if (![slider respondsToSelector:@selector(progressSliderDelegate)]) return nil;
+    return [slider valueForKey:@"progressSliderDelegate"];
+}
+
+static CGFloat DYYYScheduleModelDuration(id model) {
+    if (!model || ![model respondsToSelector:@selector(videoDuration)]) return 0;
+    id rawValue = [model valueForKey:@"videoDuration"];
+    double milliseconds = [rawValue respondsToSelector:@selector(doubleValue)] ? [rawValue doubleValue] : 0;
+    if (!isfinite(milliseconds) || milliseconds <= 0) return 0;
+    return (CGFloat)(milliseconds / 1000.0);
+}
+
+static CGFloat DYYYSchedulePositiveDuration(CGFloat value) {
+    return isfinite(value) && value > 0 ? value : 0;
+}
+
+static NSString *DYYYScheduleFormatTime(CGFloat seconds) {
+    CGFloat safeSeconds = isfinite(seconds) && seconds > 0 && seconds < (CGFloat)NSIntegerMax ? seconds : 0;
     NSInteger total = (NSInteger)floor(safeSeconds);
     NSInteger hours = total / 3600;
     NSInteger minutes = (total % 3600) / 60;
     NSInteger secs = total % 60;
-
     if (hours > 0) {
         return [NSString stringWithFormat:@"%02ld:%02ld:%02ld", (long)hours, (long)minutes, (long)secs];
     }
     return [NSString stringWithFormat:@"%02ld:%02ld", (long)minutes, (long)secs];
 }
 
-- (CGFloat)dyyy_legacyScheduleVerticalOffset {
+static CGFloat DYYYScheduleVerticalOffset(void) {
     CGFloat verticalOffset = -12.5;
-    NSString *offsetValueString = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimelineVerticalPosition"];
-    if (offsetValueString.length > 0) {
-        CGFloat configuredOffset = [offsetValueString floatValue];
-        if (configuredOffset != 0) {
-            verticalOffset = configuredOffset;
-        }
+    NSString *value = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimelineVerticalPosition"];
+    if ([value isKindOfClass:NSString.class] && value.length > 0) {
+        CGFloat configured = [value floatValue];
+        if (isfinite(configured) && configured != 0) verticalOffset = configured;
     }
     return verticalOffset;
 }
 
-- (CGFloat)dyyy_legacyModelDurationInSeconds:(id)model {
-    if (!model || ![model respondsToSelector:@selector(videoDuration)]) {
-        return 0;
-    }
-
-    CGFloat videoDurationMs = [[model valueForKey:@"videoDuration"] doubleValue];
-    if (videoDurationMs <= 0) {
-        return 0;
-    }
-    return videoDurationMs / 1000.0;
+static BOOL DYYYScheduleStringsMatch(NSString *left, NSString *right) {
+    if (!left && !right) return YES;
+    return left && right && [left isEqualToString:right];
 }
 
-- (void)dyyy_updateScheduleLabelsLegacyWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration model:(id)model {
-    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
-        UIView *parentView = self.superview;
-        if (parentView) {
-            [[parentView viewWithTag:10001] removeFromSuperview];
-            [[parentView viewWithTag:10002] removeFromSuperview];
-        }
+static void DYYYClearScheduleLabels(DYYYScheduleLabelState *state) {
+    [state.leftLabel removeFromSuperview];
+    [state.rightLabel removeFromSuperview];
+    state.leftLabel = nil;
+    state.rightLabel = nil;
+    state.source = nil;
+    state.parent = nil;
+    state.model = nil;
+    state.delegate = nil;
+    state.delegateModel = nil;
+    state.modelID = nil;
+    state.delegateModelID = nil;
+    state.hasSample = NO;
+}
+
+static BOOL DYYYScheduleBindingMatches(DYYYScheduleLabelState *state,
+                                       UIView *slider,
+                                       UIView *parent,
+                                       id source,
+                                       id model,
+                                       id delegate,
+                                       id delegateModel) {
+    if (!parent || !source || state.source != source || state.parent != parent || state.model != model ||
+        state.delegate != delegate || state.delegateModel != delegateModel) {
+        return NO;
+    }
+    if (!DYYYScheduleStringsMatch(state.modelID, DYYYScheduleObjectID(model)) ||
+        !DYYYScheduleStringsMatch(state.delegateModelID, DYYYScheduleObjectID(delegateModel))) {
+        return NO;
+    }
+    return slider && slider.superview == parent;
+}
+
+static UILabel *DYYYEnsureScheduleLabel(DYYYScheduleLabelState *state,
+                                        UIView *parent,
+                                        BOOL left,
+                                        BOOL *created) {
+    UILabel *label = left ? state.leftLabel : state.rightLabel;
+    *created = NO;
+    if (!label) {
+        label = [[UILabel alloc] init];
+        label.backgroundColor = [UIColor clearColor];
+        label.tag = left ? 10001 : 10002;
+        if (left) state.leftLabel = label;
+        else state.rightLabel = label;
+        *created = YES;
+    }
+    if (label.superview != parent) [parent addSubview:label];
+    return label;
+}
+
+static void DYYYDropScheduleLabel(DYYYScheduleLabelState *state, BOOL left) {
+    UILabel *label = left ? state.leftLabel : state.rightLabel;
+    [label removeFromSuperview];
+    if (left) state.leftLabel = nil;
+    else state.rightLabel = nil;
+}
+
+static void DYYYRenderScheduleLabel(DYYYScheduleLabelState *state,
+                                    UIView *parent,
+                                    BOOL left,
+                                    NSString *text,
+                                    CGRect sliderFrame,
+                                    CGFloat y,
+                                    CGFloat height,
+                                    UIFont *font,
+                                    NSString *colorKey) {
+    if (!text) {
+        DYYYDropScheduleLabel(state, left);
         return;
     }
 
+    BOOL created = NO;
+    UILabel *label = DYYYEnsureScheduleLabel(state, parent, left, &created);
+    BOOL textChanged = ![label.text isEqualToString:text];
+    BOOL fontChanged = ![label.font isEqual:font];
+    if (textChanged) label.text = text;
+    if (fontChanged) label.font = font;
+    if (created || textChanged || fontChanged) [label sizeToFit];
+
+    CGFloat x = left ? CGRectGetMinX(sliderFrame) :
+        MAX(CGRectGetMaxX(sliderFrame) - CGRectGetWidth(label.bounds), CGRectGetMinX(sliderFrame));
+    CGRect frame = CGRectMake(x, y, CGRectGetWidth(label.bounds), height);
+    if (!CGRectEqualToRect(label.frame, frame)) label.frame = frame;
+    [DYYYUtils applyColorSettingsToLabel:label colorHexString:colorKey];
+}
+
+static void DYYYRenderScheduleLabels(UIView *slider, DYYYScheduleLabelState *state) {
+    UIView *parent = slider.superview;
+    if (!parent || !state.hasSample) return;
+
+    CGRect sliderFrame = [slider convertRect:slider.bounds toView:parent];
+    if (CGRectGetWidth(sliderFrame) <= 1.0 || CGRectGetHeight(sliderFrame) <= 1.0) {
+        DYYYClearScheduleLabels(state);
+        return;
+    }
+
+    NSString *style = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYScheduleStyle"];
+    BOOL rightRemaining = [style isEqualToString:@"进度条右侧剩余"];
+    BOOL rightComplete = [style isEqualToString:@"进度条右侧完整"];
+    BOOL leftRemaining = [style isEqualToString:@"进度条左侧剩余"];
+    BOOL leftComplete = [style isEqualToString:@"进度条左侧完整"];
+    BOOL showLeft = !rightRemaining && !rightComplete;
+    BOOL showRight = !leftRemaining && !leftComplete;
+
+    CGFloat current = state.currentTime;
+    CGFloat total = state.totalDuration;
+    NSString *currentText = DYYYScheduleFormatTime(current);
+    NSString *totalText = DYYYScheduleFormatTime(total);
+    NSString *remainingText = (rightRemaining || leftRemaining) ? DYYYScheduleFormatTime(MAX(total - current, 0)) : nil;
+    NSString *completeText = (rightComplete || leftComplete) ? [NSString stringWithFormat:@"%@/%@", currentText, totalText] : nil;
+    NSString *leftText = leftRemaining ? remainingText : (leftComplete ? completeText : currentText);
+    NSString *rightText = rightRemaining ? remainingText : (rightComplete ? completeText : totalText);
+    CGFloat y = CGRectGetMinY(sliderFrame) + DYYYScheduleVerticalOffset();
+    CGFloat height = 15.0;
+    UIFont *font = [UIFont systemFontOfSize:8];
+    NSString *colorKey = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYProgressLabelColor"];
+
+    if (showLeft) {
+        DYYYRenderScheduleLabel(state, parent, YES, leftText, sliderFrame, y, height, font, colorKey);
+    } else {
+        DYYYDropScheduleLabel(state, YES);
+    }
+    if (showRight) {
+        DYYYRenderScheduleLabel(state, parent, NO, rightText, sliderFrame, y, height, font, colorKey);
+    } else {
+        DYYYDropScheduleLabel(state, NO);
+    }
+}
+
+static void DYYYApplyScheduleUpdateOnMain(UIView *slider,
+                                          CGFloat currentTime,
+                                          CGFloat totalDuration,
+                                          id model,
+                                          id delegateModel,
+                                          id source,
+                                          NSUInteger token) {
+    if (!slider) return;
+    DYYYScheduleLabelState *state = DYYYScheduleStateForSlider(slider, YES);
+    if (!DYYYScheduleTokenIsCurrent(state, token)) return;
+    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
+        DYYYClearScheduleLabels(state);
+        return;
+    }
+
+    UIView *parent = slider.superview;
+    BOOL sourceHasModel = [source respondsToSelector:@selector(model)];
+    id liveModel = sourceHasModel ? [source valueForKey:@"model"] : model;
+    if (sourceHasModel && liveModel != model) {
+        if (state.source == source) DYYYClearScheduleLabels(state);
+        return;
+    }
+
+    id delegate = DYYYScheduleDelegateForSlider(slider);
+    BOOL delegateHasModel = [delegate respondsToSelector:@selector(model)];
+    id liveDelegateModel = delegateHasModel ? [delegate valueForKey:@"model"] : delegateModel;
+    if (delegateHasModel && liveDelegateModel != delegateModel) {
+        if (state.source == source) DYYYClearScheduleLabels(state);
+        return;
+    }
+    if (!parent) {
+        if (state.source == source) DYYYClearScheduleLabels(state);
+        return;
+    }
+    if (!DYYYScheduleBindingMatches(state, slider, parent, source, liveModel, delegate, liveDelegateModel)) {
+        if (state.hasSample) DYYYClearScheduleLabels(state);
+        state.source = source;
+        state.parent = parent;
+        state.model = liveModel;
+        state.delegate = delegate;
+        state.delegateModel = liveDelegateModel;
+        state.modelID = DYYYScheduleObjectID(liveModel);
+        state.delegateModelID = DYYYScheduleObjectID(liveDelegateModel);
+    }
+    CGFloat total = DYYYSchedulePositiveDuration(totalDuration);
+    if (total <= 0) total = DYYYScheduleModelDuration(liveModel);
+    if (total <= 0) total = DYYYScheduleModelDuration(liveDelegateModel);
+    CGFloat current = isfinite(currentTime) && currentTime > 0 ? currentTime : 0;
+    if (total > 0) current = MIN(current, total);
+    state.currentTime = current;
+    state.totalDuration = total;
+    state.hasSample = YES;
+    state.revision++;
+    DYYYRenderScheduleLabels(slider, state);
+}
+
+static void DYYYRequestScheduleLabelRefresh(UIView *slider) {
+    if (!slider) return;
+    DYYYScheduleLabelState *state = DYYYScheduleStateForSlider(slider, NO);
+    if (!state) return;
     if (![NSThread isMainThread]) {
-        __weak __typeof(self) weakSelf = self;
+        __weak UIView *weakSlider = slider;
         dispatch_async(dispatch_get_main_queue(), ^{
-          [weakSelf dyyy_updateScheduleLabelsLegacyWithCurrentTime:currentTime totalDuration:totalDuration model:model];
+            [weakSlider dyyy_refreshScheduleLabels];
         });
         return;
     }
-
-    UIView *parentView = self.superview;
-    if (!parentView) {
+    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
+        DYYYScheduleNextSubmissionToken(state);
+        DYYYClearScheduleLabels(state);
         return;
     }
-    [parentView layoutIfNeeded];
-    [self layoutIfNeeded];
-
-    NSString *scheduleStyle = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYScheduleStyle"];
-    BOOL showRightRemainingTime = [scheduleStyle isEqualToString:@"进度条右侧剩余"];
-    BOOL showRightCompleteTime = [scheduleStyle isEqualToString:@"进度条右侧完整"];
-    BOOL showLeftRemainingTime = [scheduleStyle isEqualToString:@"进度条左侧剩余"];
-    BOOL showLeftCompleteTime = [scheduleStyle isEqualToString:@"进度条左侧完整"];
-
-    BOOL shouldShowLeftLabel = !showRightRemainingTime && !showRightCompleteTime;
-    BOOL shouldShowRightLabel = !showLeftRemainingTime && !showLeftCompleteTime;
-
-    CGFloat modelDuration = [self dyyy_legacyModelDurationInSeconds:model];
-    CGFloat effectiveTotalDuration = totalDuration > 0 ? totalDuration : modelDuration;
-    if (effectiveTotalDuration < 0) {
-        effectiveTotalDuration = 0;
-    }
-
-    CGFloat effectiveCurrentTime = currentTime;
-    if (effectiveCurrentTime < 0) {
-        effectiveCurrentTime = 0;
-    }
-    if (effectiveTotalDuration > 0 && effectiveCurrentTime > effectiveTotalDuration) {
-        effectiveCurrentTime = effectiveTotalDuration;
-    }
-
-    CGRect sliderFrameInParent = [self convertRect:self.bounds toView:parentView];
-    if (CGRectGetWidth(sliderFrameInParent) <= 1.0 || CGRectGetHeight(sliderFrameInParent) <= 1.0) {
+    if (!state.hasSample) return;
+    id source = state.source;
+    id model = DYYYScheduleModelFromObject(source, state.model);
+    id delegate = DYYYScheduleDelegateForSlider(slider);
+    id delegateModel = DYYYScheduleModelFromObject(delegate, state.delegateModel);
+    if (!DYYYScheduleBindingMatches(state, slider, slider.superview, source, model, delegate, delegateModel)) {
+        DYYYScheduleNextSubmissionToken(state);
+        DYYYClearScheduleLabels(state);
         return;
     }
-    CGFloat labelYPosition = CGRectGetMinY(sliderFrameInParent) + [self dyyy_legacyScheduleVerticalOffset];
-    CGFloat labelHeight = 15.0;
-    UIFont *labelFont = [UIFont systemFontOfSize:8];
-    NSString *labelColorHex = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYProgressLabelColor"];
+    if (state.refreshQueued) return;
+    state.refreshQueued = YES;
+    NSUInteger revision = state.revision;
+    NSUInteger token = state.submissionToken;
+    __weak UIView *weakSlider = slider;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *liveSlider = weakSlider;
+        DYYYScheduleLabelState *liveState = DYYYScheduleStateForSlider(liveSlider, NO);
+        if (!liveState) return;
+        liveState.refreshQueued = NO;
+        id liveSource = liveState.source;
+        id liveModel = DYYYScheduleModelFromObject(liveSource, liveState.model);
+        id liveDelegate = DYYYScheduleDelegateForSlider(liveSlider);
+        id liveDelegateModel = DYYYScheduleModelFromObject(liveDelegate, liveState.delegateModel);
+        if (!DYYYGetBool(@"DYYYShowScheduleDisplay") || liveState.revision != revision ||
+            liveState.submissionToken != token || !liveState.hasSample ||
+            !DYYYScheduleBindingMatches(liveState, liveSlider, liveSlider.superview,
+                                        liveSource, liveModel, liveDelegate, liveDelegateModel)) {
+            if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) DYYYClearScheduleLabels(liveState);
+            return;
+        }
+        DYYYRenderScheduleLabels(liveSlider, liveState);
+    });
+}
 
-    UILabel *leftLabel = (UILabel *)[parentView viewWithTag:10001];
-    if (leftLabel && ![leftLabel isKindOfClass:[UILabel class]]) {
-        [leftLabel removeFromSuperview];
-        leftLabel = nil;
+@implementation UIView (DYYYProgressSchedule)
+
+- (void)dyyy_updateScheduleLabelsWithCurrentTime:(CGFloat)currentTime
+                                   totalDuration:(CGFloat)totalDuration
+                                            model:(id)model
+                                     delegateModel:(id)delegateModel
+                                            source:(id)source {
+    BOOL onMain = NSThread.isMainThread;
+    BOOL enabled = DYYYGetBool(@"DYYYShowScheduleDisplay");
+    DYYYScheduleLabelState *state = DYYYScheduleStateForSlider(self, enabled && onMain);
+    if (!state) return;
+    NSUInteger token = DYYYScheduleNextSubmissionToken(state);
+    if (!onMain) {
+        // 未建立绑定时等待下一次主线程刷新。不得把旧样本套在刚换绑的 delegate 上。
+        __weak UIView *weakSlider = self;
+        __weak id weakSource = source;
+        __weak id weakModel = model;
+        NSString *item = DYYYScheduleObjectID(model);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *slider = weakSlider;
+            id owner = weakSource;
+            id expected = weakModel;
+            if (!slider || !DYYYScheduleTokenIsCurrent(state, token)) return;
+            if (!enabled || !DYYYGetBool(@"DYYYShowScheduleDisplay")) {
+                DYYYClearScheduleLabels(state);
+                return;
+            }
+            if (!owner || state.source != owner || !state.hasSample) return;
+            id delegate = DYYYScheduleDelegateForSlider(slider);
+            id bound = DYYYScheduleModelFromObject(delegate, nil);
+            if (!expected || !item.length || !DYYYScheduleStringsMatch(item, DYYYScheduleObjectID(expected)) ||
+                ![owner respondsToSelector:@selector(progressSlider)] || [owner valueForKey:@"progressSlider"] != slider ||
+                !DYYYScheduleBindingMatches(state, slider, slider.superview, owner, expected, delegate, bound)) {
+                if (!DYYYScheduleBindingMatches(state, slider, slider.superview, owner,
+                        DYYYScheduleModelFromObject(owner, nil), delegate, bound)) DYYYClearScheduleLabels(state);
+                return;
+            }
+            DYYYApplyScheduleUpdateOnMain(slider, currentTime, totalDuration, expected, bound, owner, token);
+        });
+        return;
     }
-
-    if (shouldShowLeftLabel) {
-        if (!leftLabel) {
-            leftLabel = [[UILabel alloc] init];
-            leftLabel.backgroundColor = [UIColor clearColor];
-            leftLabel.tag = 10001;
-            [parentView addSubview:leftLabel];
-        }
-        leftLabel.font = labelFont;
-
-        NSString *newLeftText = nil;
-        if (showLeftRemainingTime) {
-            newLeftText = [self dyyy_legacyFormatTimeFromSeconds:MAX(effectiveTotalDuration - effectiveCurrentTime, 0)];
-        } else if (showLeftCompleteTime) {
-            newLeftText = [NSString stringWithFormat:@"%@/%@", [self dyyy_legacyFormatTimeFromSeconds:effectiveCurrentTime], [self dyyy_legacyFormatTimeFromSeconds:effectiveTotalDuration]];
-        } else {
-            newLeftText = [self dyyy_legacyFormatTimeFromSeconds:effectiveCurrentTime];
-        }
-
-        if (![leftLabel.text isEqualToString:newLeftText]) {
-            leftLabel.text = newLeftText;
-        }
-        [leftLabel sizeToFit];
-        leftLabel.frame = CGRectMake(CGRectGetMinX(sliderFrameInParent), labelYPosition, CGRectGetWidth(leftLabel.bounds), labelHeight);
-        [DYYYUtils applyColorSettingsToLabel:leftLabel colorHexString:labelColorHex];
-    } else {
-        [leftLabel removeFromSuperview];
+    if (!enabled) {
+        if (state.hasSample || state.leftLabel || state.rightLabel) DYYYClearScheduleLabels(state);
+        return;
     }
+    id delegate = DYYYScheduleDelegateForSlider(self);
+    id bound = DYYYScheduleModelFromObject(delegate, delegateModel);
+    DYYYApplyScheduleUpdateOnMain(self, currentTime, totalDuration, model, bound, source, token);
+}
 
-    UILabel *rightLabel = (UILabel *)[parentView viewWithTag:10002];
-    if (rightLabel && ![rightLabel isKindOfClass:[UILabel class]]) {
-        [rightLabel removeFromSuperview];
-        rightLabel = nil;
+- (void)dyyy_refreshScheduleLabels {
+    DYYYRequestScheduleLabelRefresh(self);
+}
+
+- (void)dyyy_removeScheduleLabels {
+    if (![NSThread isMainThread]) {
+        __weak UIView *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) [weakSelf dyyy_removeScheduleLabels];
+        });
+        return;
     }
-
-    if (shouldShowRightLabel) {
-        if (!rightLabel) {
-            rightLabel = [[UILabel alloc] init];
-            rightLabel.backgroundColor = [UIColor clearColor];
-            rightLabel.tag = 10002;
-            [parentView addSubview:rightLabel];
-        }
-        rightLabel.font = labelFont;
-
-        NSString *newRightText = nil;
-        if (showRightRemainingTime) {
-            newRightText = [self dyyy_legacyFormatTimeFromSeconds:MAX(effectiveTotalDuration - effectiveCurrentTime, 0)];
-        } else if (showRightCompleteTime) {
-            newRightText = [NSString stringWithFormat:@"%@/%@", [self dyyy_legacyFormatTimeFromSeconds:effectiveCurrentTime], [self dyyy_legacyFormatTimeFromSeconds:effectiveTotalDuration]];
-        } else {
-            newRightText = [self dyyy_legacyFormatTimeFromSeconds:effectiveTotalDuration];
-        }
-
-        if (![rightLabel.text isEqualToString:newRightText]) {
-            rightLabel.text = newRightText;
-        }
-        [rightLabel sizeToFit];
-        CGFloat rightLabelX = MAX(CGRectGetMaxX(sliderFrameInParent) - CGRectGetWidth(rightLabel.bounds), CGRectGetMinX(sliderFrameInParent));
-        rightLabel.frame = CGRectMake(rightLabelX, labelYPosition, CGRectGetWidth(rightLabel.bounds), labelHeight);
-        [DYYYUtils applyColorSettingsToLabel:rightLabel colorHexString:labelColorHex];
-    } else {
-        [rightLabel removeFromSuperview];
-    }
+    DYYYScheduleLabelState *state = DYYYScheduleStateForSlider(self, NO);
+    if (!state) return;
+    DYYYScheduleNextSubmissionToken(state);
+    DYYYClearScheduleLabels(state);
 }
 
 @end
 
 // 关闭不可见水印
+
 %hook AWEHPChannelInvisibleWaterMarkModel
 
 - (BOOL)isEnter {
@@ -4168,13 +4458,6 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
     for (UIView *v in bgViews) {
         v.backgroundColor = [UIColor clearColor];
     }
-
-
-    if (!DYYYGetBool(@"DYYYEnableFullScreen")) {
-        return;
-    }
-
-
 }
 
 %end
@@ -4191,6 +4474,7 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 - (void)layoutSubviews {
     %orig;
     DYYYApplyFloatClearProgressStateToView(self);
+    [self dyyy_refreshScheduleLabels];
 }
 
 - (void)setAlpha:(CGFloat)alpha {
@@ -4201,208 +4485,24 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
             %orig(1.0);
         }
     } else {
-        %orig;
-    }
-}
-
-%new
-- (NSString *)dyyy_formatTimeFromSeconds:(CGFloat)seconds {
-    CGFloat safeSeconds = seconds;
-    if (safeSeconds < 0) {
-        safeSeconds = 0;
-    }
-
-    NSInteger total = (NSInteger)floor(safeSeconds);
-    NSInteger hours = total / 3600;
-    NSInteger minutes = (total % 3600) / 60;
-    NSInteger secs = total % 60;
-
-    if (hours > 0) {
-        return [NSString stringWithFormat:@"%02ld:%02ld:%02ld", (long)hours, (long)minutes, (long)secs];
-    }
-    return [NSString stringWithFormat:@"%02ld:%02ld", (long)minutes, (long)secs];
-}
-
-%new
-- (CGFloat)dyyy_modelDurationInSeconds {
-    id delegate = self.progressSliderDelegate;
-    if (!delegate || ![delegate respondsToSelector:@selector(model)]) {
-        return 0;
-    }
-
-    id model = [delegate valueForKey:@"model"];
-    if (!model || ![model respondsToSelector:@selector(videoDuration)]) {
-        return 0;
-    }
-
-    CGFloat videoDurationMs = [[model valueForKey:@"videoDuration"] doubleValue];
-    if (videoDurationMs <= 0) {
-        return 0;
-    }
-    return videoDurationMs / 1000.0;
-}
-
-%new
-- (CGFloat)dyyy_scheduleVerticalOffset {
-    CGFloat verticalOffset = -12.5;
-    NSString *offsetValueString = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimelineVerticalPosition"];
-    if (offsetValueString.length > 0) {
-        CGFloat configuredOffset = [offsetValueString floatValue];
-        if (configuredOffset != 0) {
-            verticalOffset = configuredOffset;
-        }
-    }
-    return verticalOffset;
-}
-
-%new
-- (void)dyyy_removeScheduleLabels {
-    UIView *parentView = self.superview;
-    if (!parentView) {
-        return;
-    }
-    [parentView layoutIfNeeded];
-    [self layoutIfNeeded];
-    [[parentView viewWithTag:10001] removeFromSuperview];
-    [[parentView viewWithTag:10002] removeFromSuperview];
-}
-
-%new
-- (void)dyyy_updateScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration {
-    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
         [self dyyy_removeScheduleLabels];
-        return;
-    }
-
-    if (![NSThread isMainThread]) {
-        __weak __typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          [weakSelf dyyy_updateScheduleLabelsWithCurrentTime:currentTime totalDuration:totalDuration];
-        });
-        return;
-    }
-
-    UIView *parentView = self.superview;
-    if (!parentView) {
-        return;
-    }
-    [parentView layoutIfNeeded];
-    [self layoutIfNeeded];
-
-    NSString *scheduleStyle = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYScheduleStyle"];
-    BOOL showRightRemainingTime = [scheduleStyle isEqualToString:@"进度条右侧剩余"];
-    BOOL showRightCompleteTime = [scheduleStyle isEqualToString:@"进度条右侧完整"];
-    BOOL showLeftRemainingTime = [scheduleStyle isEqualToString:@"进度条左侧剩余"];
-    BOOL showLeftCompleteTime = [scheduleStyle isEqualToString:@"进度条左侧完整"];
-
-    BOOL shouldShowLeftLabel = !showRightRemainingTime && !showRightCompleteTime;
-    BOOL shouldShowRightLabel = !showLeftRemainingTime && !showLeftCompleteTime;
-
-    CGFloat modelDuration = [self dyyy_modelDurationInSeconds];
-    CGFloat effectiveTotalDuration = totalDuration > 0 ? totalDuration : modelDuration;
-    if (effectiveTotalDuration < 0) {
-        effectiveTotalDuration = 0;
-    }
-
-    CGFloat effectiveCurrentTime = currentTime;
-    if (effectiveCurrentTime < 0) {
-        effectiveCurrentTime = 0;
-    }
-    if (effectiveTotalDuration > 0 && effectiveCurrentTime > effectiveTotalDuration) {
-        effectiveCurrentTime = effectiveTotalDuration;
-    }
-
-    CGRect sliderFrameInParent = [self convertRect:self.bounds toView:parentView];
-    if (CGRectGetWidth(sliderFrameInParent) <= 1.0 || CGRectGetHeight(sliderFrameInParent) <= 1.0) {
-        return;
-    }
-    CGFloat labelYPosition = CGRectGetMinY(sliderFrameInParent) + [self dyyy_scheduleVerticalOffset];
-    CGFloat labelHeight = 15.0;
-    UIFont *labelFont = [UIFont systemFontOfSize:8];
-    NSString *labelColorHex = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYProgressLabelColor"];
-
-    UILabel *leftLabel = (UILabel *)[parentView viewWithTag:10001];
-    if (leftLabel && ![leftLabel isKindOfClass:[UILabel class]]) {
-        [leftLabel removeFromSuperview];
-        leftLabel = nil;
-    }
-
-    if (shouldShowLeftLabel) {
-        if (!leftLabel) {
-            leftLabel = [[UILabel alloc] init];
-            leftLabel.backgroundColor = [UIColor clearColor];
-            leftLabel.tag = 10001;
-            [parentView addSubview:leftLabel];
-        }
-
-        leftLabel.font = labelFont;
-        NSString *newLeftText = nil;
-        if (showLeftRemainingTime) {
-            newLeftText = [self dyyy_formatTimeFromSeconds:MAX(effectiveTotalDuration - effectiveCurrentTime, 0)];
-        } else if (showLeftCompleteTime) {
-            newLeftText = [NSString stringWithFormat:@"%@/%@", [self dyyy_formatTimeFromSeconds:effectiveCurrentTime], [self dyyy_formatTimeFromSeconds:effectiveTotalDuration]];
-        } else {
-            newLeftText = [self dyyy_formatTimeFromSeconds:effectiveCurrentTime];
-        }
-
-        if (![leftLabel.text isEqualToString:newLeftText]) {
-            leftLabel.text = newLeftText;
-        }
-        [leftLabel sizeToFit];
-        leftLabel.frame = CGRectMake(CGRectGetMinX(sliderFrameInParent), labelYPosition, CGRectGetWidth(leftLabel.bounds), labelHeight);
-        [DYYYUtils applyColorSettingsToLabel:leftLabel colorHexString:labelColorHex];
-    } else {
-        [leftLabel removeFromSuperview];
-    }
-
-    UILabel *rightLabel = (UILabel *)[parentView viewWithTag:10002];
-    if (rightLabel && ![rightLabel isKindOfClass:[UILabel class]]) {
-        [rightLabel removeFromSuperview];
-        rightLabel = nil;
-    }
-
-    if (shouldShowRightLabel) {
-        if (!rightLabel) {
-            rightLabel = [[UILabel alloc] init];
-            rightLabel.backgroundColor = [UIColor clearColor];
-            rightLabel.tag = 10002;
-            [parentView addSubview:rightLabel];
-        }
-
-        rightLabel.font = labelFont;
-        NSString *newRightText = nil;
-        if (showRightRemainingTime) {
-            newRightText = [self dyyy_formatTimeFromSeconds:MAX(effectiveTotalDuration - effectiveCurrentTime, 0)];
-        } else if (showRightCompleteTime) {
-            newRightText = [NSString stringWithFormat:@"%@/%@", [self dyyy_formatTimeFromSeconds:effectiveCurrentTime], [self dyyy_formatTimeFromSeconds:effectiveTotalDuration]];
-        } else {
-            newRightText = [self dyyy_formatTimeFromSeconds:effectiveTotalDuration];
-        }
-
-        if (![rightLabel.text isEqualToString:newRightText]) {
-            rightLabel.text = newRightText;
-        }
-        [rightLabel sizeToFit];
-        CGFloat rightLabelX = MAX(CGRectGetMaxX(sliderFrameInParent) - CGRectGetWidth(rightLabel.bounds), CGRectGetMinX(sliderFrameInParent));
-        rightLabel.frame = CGRectMake(rightLabelX, labelYPosition, CGRectGetWidth(rightLabel.bounds), labelHeight);
-        [DYYYUtils applyColorSettingsToLabel:rightLabel colorHexString:labelColorHex];
-    } else {
-        [rightLabel removeFromSuperview];
+        %orig;
     }
 }
 
 - (void)setLimitUpperActionArea:(BOOL)arg1 {
     %orig;
-    __weak __typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [weakSelf dyyy_updateScheduleLabelsWithCurrentTime:0 totalDuration:0];
-    });
+    // 这里只重排已有实时样本，不能用 0/0 伪造一次旧时长写回。
+    [self dyyy_refreshScheduleLabels];
 }
 
 - (void)setHidden:(BOOL)hidden {
     %orig;
     BOOL hideVideoProgress = DYYYGetBool(@"DYYYHideVideoProgress");
     BOOL showScheduleDisplay = DYYYGetBool(@"DYYYShowScheduleDisplay");
+    if (!showScheduleDisplay) {
+        [self dyyy_removeScheduleLabels];
+    }
     if (hideVideoProgress && showScheduleDisplay && !hidden) {
         self.alpha = 0;
     }
@@ -5501,62 +5601,34 @@ static void DYYYApplyPlayInteractionElementLayoutFromElement(id element, NSStrin
     return offset;
 }
 
-// v356: 进度条位置 -60（让首页全屏时进度条上移）
-
-
-%new
-- (void)dyyy_syncScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration {
-    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
-        return;
-    }
-
-    id progressSlider = self.progressSlider;
-    if (progressSlider && [progressSlider respondsToSelector:@selector(dyyy_updateScheduleLabelsWithCurrentTime:totalDuration:)]) {
-        [progressSlider dyyy_updateScheduleLabelsWithCurrentTime:currentTime totalDuration:totalDuration];
-    }
-
-    if ([progressSlider isKindOfClass:[UIView class]]) {
-        [(UIView *)progressSlider dyyy_updateScheduleLabelsLegacyWithCurrentTime:currentTime totalDuration:totalDuration model:self.model];
-    }
-}
-
 - (void)updateProgressSliderWithTime:(CGFloat)arg1 totalDuration:(CGFloat)arg2 {
     %orig;
-    [self dyyy_syncScheduleLabelsWithCurrentTime:arg1 totalDuration:arg2];
+    id progressSlider = self.progressSlider;
+    if ([progressSlider isKindOfClass:[UIView class]]) {
+        [(UIView *)progressSlider dyyy_updateScheduleLabelsWithCurrentTime:arg1
+                                                              totalDuration:arg2
+                                                                       model:self.model
+                                                                delegateModel:nil
+                                                                       source:self];
+    }
 }
-
-// v361: 直接改进度条 frame 返回值
-
 
 %end
 
 
 %hook AWEDProgressCoreContainer
 
-%new
-- (void)dyyy_syncScheduleLabelsWithCurrentTime:(CGFloat)currentTime totalDuration:(CGFloat)totalDuration {
-    if (!DYYYGetBool(@"DYYYShowScheduleDisplay")) {
-        return;
-    }
-
-    id progressSlider = self.progressSlider;
-    if (progressSlider && [progressSlider respondsToSelector:@selector(dyyy_updateScheduleLabelsWithCurrentTime:totalDuration:)]) {
-        [progressSlider dyyy_updateScheduleLabelsWithCurrentTime:currentTime totalDuration:totalDuration];
-    }
-
-    id model = nil;
-    if ([self respondsToSelector:@selector(model)]) {
-        model = [self valueForKey:@"model"];
-    }
-
-    if ([progressSlider isKindOfClass:[UIView class]]) {
-        [(UIView *)progressSlider dyyy_updateScheduleLabelsLegacyWithCurrentTime:currentTime totalDuration:totalDuration model:model];
-    }
-}
-
 - (void)updateProgressSliderWithTime:(CGFloat)arg1 totalDuration:(CGFloat)arg2 {
     %orig;
-    [self dyyy_syncScheduleLabelsWithCurrentTime:arg1 totalDuration:arg2];
+    id progressSlider = self.progressSlider;
+    id model = [self respondsToSelector:@selector(model)] ? [self valueForKey:@"model"] : nil;
+    if ([progressSlider isKindOfClass:[UIView class]]) {
+        [(UIView *)progressSlider dyyy_updateScheduleLabelsWithCurrentTime:arg1
+                                                              totalDuration:arg2
+                                                                       model:model
+                                                                delegateModel:nil
+                                                                       source:self];
+    }
 }
 
 %end
@@ -8264,19 +8336,12 @@ static BOOL DYYYCommentHeaderCellShouldCollapseForHide(UIView *cell, id model) {
     return NO;
 }
 
-static void DYYYSetCommentHeaderModelVerifiedCollapse(id model, BOOL shouldCollapse) {
-    if (!model) {
-        return;
-    }
-    objc_setAssociatedObject(model,
-                             &kDYYYCommentHeaderVerifiedCollapseModelKey,
-                             @(shouldCollapse),
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-
-static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
-    return DYYYGetBool(@"DYYYHideCommentViews") &&
-           [objc_getAssociatedObject(model, &kDYYYCommentHeaderVerifiedCollapseModelKey) boolValue];
+// 原生高度只计算一次。有效折叠 = 合集开关命中，或经本次 Cell 验证的标题隐藏。
+static char kDYYYCommentHeaderEffectiveCollapseKey;
+static BOOL DYYYShouldCollapseCommentHeaderModel(id model) {
+    return model && (DYYYCommentHeaderIsHiddenCollectionModel(model) ||
+        (DYYYGetBoolCached(@"DYYYHideCommentViews") &&
+         [objc_getAssociatedObject(model, &kDYYYCommentHeaderVerifiedCollapseModelKey) boolValue]));
 }
 
 %group CommentSearchAnchorGroup
@@ -8308,7 +8373,7 @@ static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
 
 - (CGSize)sizeForItemAtIndex:(NSInteger)index model:(id)model collectionViewSize:(CGSize)collectionViewSize {
     CGSize originalSize = %orig(index, model, collectionViewSize);
-    if (DYYYShouldVerifiedCollapseCommentHeaderModel(model)) {
+    if (DYYYShouldCollapseCommentHeaderModel(model)) {
         originalSize.height = 0.0;
     }
     return originalSize;
@@ -8324,7 +8389,7 @@ static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
 
     BOOL shouldRecalculate = NO;
     for (id model in (NSArray *)models) {
-        if (DYYYShouldVerifiedCollapseCommentHeaderModel(model)) {
+        if (DYYYShouldCollapseCommentHeaderModel(model)) {
             shouldRecalculate = YES;
             break;
         }
@@ -8350,16 +8415,23 @@ static BOOL DYYYShouldVerifiedCollapseCommentHeaderModel(id model) {
 }
 
 - (void)configCell:(id)cell index:(NSInteger)index model:(id)model {
+    UIView *view = [cell isKindOfClass:UIView.class] ? (UIView *)cell : nil;
+    if (view) DYYYApplyCommentHeaderCollectionCell(view, NO);
     %orig(cell, index, model);
-    BOOL shouldCollapse = [cell isKindOfClass:[UIView class]] &&
-                          DYYYCommentHeaderCellShouldCollapseForHide((UIView *)cell, model);
-    BOOL wasCollapsed = DYYYShouldVerifiedCollapseCommentHeaderModel(model);
-    DYYYSetCommentHeaderModelVerifiedCollapse(model, shouldCollapse);
-    if (shouldCollapse && !wasCollapsed) {
+    BOOL collection = DYYYCommentHeaderIsHiddenCollectionModel(model);
+    if (view && collection) DYYYApplyCommentHeaderCollectionCell(view, YES);
+    if (!model) return;
+    // 隐藏合集造成的空 Cell 不能反过来充当隐藏评论的依据。
+    BOOL verified = !collection && view && DYYYCommentHeaderCellShouldCollapseForHide(view, model);
+    BOOL collapsed = collection || verified;
+    BOOL before = [objc_getAssociatedObject(model, &kDYYYCommentHeaderEffectiveCollapseKey) boolValue];
+    objc_setAssociatedObject(model, &kDYYYCommentHeaderVerifiedCollapseModelKey,
+                             verified ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (before != collapsed) {
+        objc_setAssociatedObject(model, &kDYYYCommentHeaderEffectiveCollapseKey,
+                                 collapsed ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         id didUpdateHeight = DYYYKVCValueIfPossible(self, @"didUpdateHeight");
-        if (didUpdateHeight) {
-            ((void (^)(void))didUpdateHeight)();
-        }
+        if (didUpdateHeight) ((void (^)(void))didUpdateHeight)();
     }
 }
 
@@ -14225,7 +14297,46 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
 
 %end
 
-// setHidden 是转场时的高频钩子；周边已使用原生谓词，不再接入全局视图拦截。
+// 只对交互根的直接子视图取得显隐权。弱表不延长 cell 或子视图的生命周期。
+static NSHashTable<UIView *> *DYYYHiddenInteractionCovers;
+static BOOL DYYYIsInteractionCover(UIView *root, UIView *candidate) {
+    if (candidate.superview != root || candidate.class != UIView.class) return NO;
+    CGRect f = candidate.frame;
+    if (fabs(f.origin.x) >= 0.5 || fabs(f.origin.y) >= 0.5 ||
+        fabs(f.size.width - root.bounds.size.width) > 1.0 ||
+        fabs(f.size.width - UIScreen.mainScreen.bounds.size.width) > 1.0 ||
+        f.size.height < 40.0 || f.size.height > 80.0) return NO;
+    CGFloat r, g, b, a;
+    return [candidate.backgroundColor getRed:&r green:&g blue:&b alpha:&a] &&
+           r < 0.05 && g < 0.05 && b < 0.05 && a > 0.95;
+}
+
+static void DYYYReleaseInteractionCover(UIView *view) {
+    [DYYYHiddenInteractionCovers removeObject:view];
+    if (view.hidden) view.hidden = NO;
+}
+
+static void DYYYRefreshInteractionCovers(UIView *root) {
+    if (!root || !NSThread.isMainThread) return;
+    BOOL enabled = DYYYGetBoolCached(@"DYYYEnableCommentBlur") && root.window;
+    if (!enabled && !DYYYHiddenInteractionCovers.count) return;
+    for (UIView *sub in root.subviews) {
+        if (sub.class != UIView.class) continue;
+        BOOL owned = [DYYYHiddenInteractionCovers containsObject:sub];
+        if (sub.hidden && !owned) continue;
+        if (enabled && DYYYIsInteractionCover(root, sub)) {
+            if (!sub.hidden) {
+                sub.hidden = YES;
+                if (!DYYYHiddenInteractionCovers) DYYYHiddenInteractionCovers = [NSHashTable weakObjectsHashTable];
+                if (sub.hidden) [DYYYHiddenInteractionCovers addObject:sub];
+            }
+        } else if (owned) {
+            DYYYReleaseInteractionCover(sub);
+        }
+    }
+}
+
+// 全局 setter 只负责外部显隐写入时让权，不判定黑条或扫描层级。
 static BOOL DYYYViewHideGate(void) {
     static uint32_t gen = UINT32_MAX;
     static BOOL enabled = NO;
@@ -14244,6 +14355,8 @@ static BOOL DYYYViewHideGate(void) {
 - (void)setHidden:(BOOL)hidden {
     // 仅通知已有 right/music 物理隐藏令牌让权；不在全局 setter 决定或改写显隐。
     DYYYRightInteractionObserveHiddenWrite(self);
+    if (NSThread.isMainThread && DYYYHiddenInteractionCovers && self.class == UIView.class &&
+        [DYYYHiddenInteractionCovers containsObject:self]) [DYYYHiddenInteractionCovers removeObject:self];
     // 41.3 在作者详情分页后会重新显示评论栏的同尺寸深色兄弟背景；隐藏评论期间只拦这个精确对象。
     if (!hidden && DYYYIsCommentInputDarkReserveSibling(self)) {
         %orig(YES);
@@ -14257,30 +14370,6 @@ static BOOL DYYYViewHideGate(void) {
 
     BOOL shouldForceHidden = DYYYShouldForceAvatarActionViewHidden(self) || DYYYShouldForceHideFeedVideoCollectButtonView(self);
 
-    // v378: 黑条要显示时直接拒绝（frame={0,0,屏宽,40~80} + 颜色纯黑）
-    if (!hidden && !shouldForceHidden) {
-        if ([self isMemberOfClass:[UIView class]]) {
-            CGRect f = self.frame;
-            CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-            if (fabs(f.origin.x) < 0.5 && fabs(f.origin.y) < 0.5 &&
-                fabs(f.size.width - screenW) < 1.0 &&
-                f.size.height > 40.0 && f.size.height < 80.0) {
-                CGColorRef cg = self.backgroundColor.CGColor;
-                if (cg) {
-                    const CGFloat *comp = CGColorGetComponents(cg);
-                    size_t n = CGColorGetNumberOfComponents(cg);
-                    CGFloat r = 0, g = 0, b = 0, a = 1;
-                    if (n >= 4) { r = comp[0]; g = comp[1]; b = comp[2]; a = comp[3]; }
-                    else if (n == 2) { r = comp[0]; g = comp[0]; b = comp[0]; a = comp[1]; }
-                    if (r < 0.05 && g < 0.05 && b < 0.05 && a > 0.95) {
-                        %orig(YES);
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
     %orig(shouldForceHidden ? YES : hidden);
 }
 
@@ -14289,29 +14378,6 @@ static BOOL DYYYViewHideGate(void) {
 
     if (!subview) {
         return;
-    }
-
-    // v377: 黑条一被加到父视图就立即清（用 CGColorGetComponents 兼容灰度色空间）
-    if ([subview isMemberOfClass:[UIView class]]) {
-        CGRect f = subview.frame;
-        CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-        if (fabs(f.origin.x) < 0.5 && fabs(f.origin.y) < 0.5 &&
-            fabs(f.size.width - screenW) < 1.0 &&
-            f.size.height > 40.0 && f.size.height < 80.0) {
-            CGColorRef cg = subview.backgroundColor.CGColor;
-            if (cg) {
-                const CGFloat *comp = CGColorGetComponents(cg);
-                size_t n = CGColorGetNumberOfComponents(cg);
-                CGFloat r = 0, g = 0, b = 0, a = 1;
-                if (n >= 4) { r = comp[0]; g = comp[1]; b = comp[2]; a = comp[3]; }
-                else if (n == 2) { r = comp[0]; g = comp[0]; b = comp[0]; a = comp[1]; }
-                if (r < 0.05 && g < 0.05 && b < 0.05 && a > 0.95) {
-                    subview.backgroundColor = [UIColor clearColor];
-                    subview.layer.backgroundColor = [UIColor clearColor].CGColor;
-                    subview.hidden = YES;
-                }
-            }
-        }
     }
 
     if (DYYYShouldForceHideFeedVideoCollectButtonView(self)) {
@@ -14336,6 +14402,8 @@ static BOOL DYYYViewHideGate(void) {
 
 - (void)didMoveToWindow {
     %orig;
+    if (NSThread.isMainThread && DYYYHiddenInteractionCovers && !self.window &&
+        [DYYYHiddenInteractionCovers containsObject:self]) DYYYReleaseInteractionCover(self);
     if (!hideButton || !hideButton.isElementsHidden || DYYYShouldExemptClearTargetView(self)) {
         DYYYRestoreClearTargetViewStateIfNeeded(self);
     }
@@ -14386,69 +14454,29 @@ static BOOL DYYYViewHideGate(void) {
         return;
     }
 
-    // v417: 移除此处全局拦截，商品详情页不再冻屏
-
-
-    // v373: 拦截顶部 59px 黑占位 UIView 的背景色设置（抖音每帧重设黑，事后清无效）
-    // 判据：裸 UIView + 纯黑不透明 + frame={0,0,屏宽,40~80} + 响应链能追到 AWEPlayInteractionViewController
-    if (backgroundColor && [self isMemberOfClass:[UIView class]]) {
-        CGColorRef cg = backgroundColor.CGColor;
-        if (cg) {
-            const CGFloat *comp = CGColorGetComponents(cg);
-            size_t n = CGColorGetNumberOfComponents(cg);
-            CGFloat r = 0, g = 0, b = 0, a = 1;
-            if (n >= 4) { r = comp[0]; g = comp[1]; b = comp[2]; a = comp[3]; }
-            else if (n == 2) { r = comp[0]; g = comp[0]; b = comp[0]; a = comp[1]; }
-            if (r < 0.05 && g < 0.05 && b < 0.05 && a > 0.95) {
-                CGRect f = self.frame;
-                CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-                if (fabs(f.origin.x) < 0.5 && fabs(f.origin.y) < 0.5 &&
-                    fabs(f.size.width - screenW) < 1.0 &&
-                    f.size.height > 40.0 && f.size.height < 80.0) {
-                    UIResponder *rr = self.nextResponder;
-                    int guard = 0;
-                    while (rr && guard++ < 12) {
-                        if ([rr isKindOfClass:NSClassFromString(@"AWEPlayInteractionViewController")]) {
-                            %orig([UIColor clearColor]);
-                            return;
-                        }
-                        rr = rr.nextResponder;
-                    }
-                }
-            }
-        }
-    }
-
     %orig(backgroundColor);
 }
 
+// 非主线程只透传调用者的参数，不在异步块内向可能已复用的 view 回放旧值。
 - (void)setBounds:(CGRect)bounds {
-    if (![NSThread isMainThread]) {
-        __weak UIView *weakView = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ weakView.bounds = bounds; });
+    if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
+        %orig(bounds);
         return;
     }
     %orig([DYYYFullscreenCoordinator boundsForMediaHost:self proposed:bounds]);
 }
 
 - (void)setCenter:(CGPoint)center {
-    if (![NSThread isMainThread]) {
-        __weak UIView *weakView = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ weakView.center = center; });
+    if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
+        %orig(center);
         return;
     }
     %orig([DYYYFullscreenCoordinator centerForMediaHost:self proposed:center]);
 }
 
-// 仅已登记的视图可调整原生几何。
 - (void)setFrame:(CGRect)frame {
-    if (gDYYYSetFrameDepth > 0 || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
+    if (gDYYYSetFrameDepth > 0 || !NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
         %orig(frame);
-        return;
-    }
-    if (![NSThread isMainThread]) {
-        __weak UIView *view = self;
-        dispatch_async(dispatch_get_main_queue(), ^{ view.frame = frame; });
         return;
     }
     gDYYYSetFrameDepth++;
@@ -14458,33 +14486,17 @@ static BOOL DYYYViewHideGate(void) {
 
 %new
 - (void)dyyy_applyGlobalTransparency {
-    if ([NSThread isMainThread]) {
-        if (self.window && self.tag != DYYY_IGNORE_GLOBAL_ALPHA_TAG) {
-            NSNumber *stored = objc_getAssociatedObject(self, &kDYYYGlobalTransparencyBaseAlphaKey);
-            CGFloat baseAlpha = stored ? stored.floatValue : self.alpha;
-            if (!stored) {
-                objc_setAssociatedObject(self, &kDYYYGlobalTransparencyBaseAlphaKey, @(baseAlpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            }
-            CGFloat finalAlpha = baseAlpha;
-            if (gGlobalTransparency != kInvalidAlpha) {
-                CGFloat clampedAlpha = MIN(MAX(baseAlpha, 0.0), 1.0);
-                finalAlpha = clampedAlpha * gGlobalTransparency;
-            }
-            if (fabs(self.alpha - finalAlpha) >= 0.01) {
-                [UIView animateWithDuration:0.2
-                                 animations:^{
-                                   dyyyGlobalTransparencyMutationDepth++;
-                                   self.alpha = finalAlpha;
-                                   if (dyyyGlobalTransparencyMutationDepth > 0) {
-                                       dyyyGlobalTransparencyMutationDepth--;
-                                   }
-                                 }];
-            }
-        }
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          [self dyyy_applyGlobalTransparency];
-        });
+    if (!NSThread.isMainThread) {
+        __weak UIView *weakView = self;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakView dyyy_applyGlobalTransparency]; });
+        return;
+    }
+    if (!self.window || self.tag == DYYY_IGNORE_GLOBAL_ALPHA_TAG || DYYYClearForcesZeroAlpha(self)) return;
+    // 三个已接管的 setter 共用原始基准。只把未乘倍率的值交给它们。
+    CGFloat native = DYYYClearNativeAlpha(self, self.alpha);
+    CGFloat target = DYYYResolvedViewAlpha(self, native);
+    if (fabs(self.alpha - target) >= 0.01) {
+        [UIView animateWithDuration:0.2 animations:^{ self.alpha = native; }];
     }
 }
 
@@ -14564,12 +14576,24 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
     }
 }
 
-// 章节进度占位替换：按时间文本（如 "00:11"）识别，智能定位整个章节条容器
-// v368: 递归扫视图树，把边缘纯黑窄条透明（顶部/底部/左右）
-// 依据：实测确认黑条 {0,0,393,59} bg=纯黑挂在 HUD 根视图下（self.view 深 2 层），
-//       v367 只扫一层所以没命中；这里递归 5 层并覆盖四周。
-
-
+static char kDYYYAIParseWork;
+static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controller) {
+    if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYHideVideoAIParse")) return;
+    UIView *root = controller.viewIfLoaded;
+    if (!root.window || objc_getAssociatedObject(root, &kDYYYAIParseWork)) return;
+    objc_setAssociatedObject(root, &kDYYYAIParseWork, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    __weak AWEPlayInteractionViewController *weakController = controller;
+    __weak UIView *weakRoot = root;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIView *live = weakRoot;
+        if (!live) return;
+        objc_setAssociatedObject(live, &kDYYYAIParseWork, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // 不传入旧模型数据：只处理当前控制器仍在展示的内容。
+        if (weakController.viewIfLoaded == live && live.window && DYYYGetBoolCached(@"DYYYHideVideoAIParse")) {
+            DYYYHideVideoAIParseBar(live);
+        }
+    });
+}
 // v532: 类转储 AWEPlayInteractionViewController.h 里有 bottomContainerView，
 // 项目内 AwemeHeaders.h 未收录，这里补声明。
 @interface AWEPlayInteractionViewController (DYYYBottomContainer)
@@ -14664,29 +14688,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
         if (!CGRectIntersectsRect(earlyRect, earlyView.window.bounds)) return;
     }
 
-    // v723: 探针确认那条 59pt 黑条挂在 AWEPlayInteractionViewController 上（nearestVC），
-    // 只有视频帖有交互层、图文没有，所以只有视频看得到。这里只扫它的直接子视图，开销极小。
-    // v727: 这条 59pt 黑条只在「评论区磨砂」开启时出现（磨砂掀掉面板底色后露出交互层的黑色遮挡块），
-    // 所以归属磨砂开关，而不是全屏开关。
-    if (DYYYGetBoolCached(@"DYYYEnableCommentBlur")) {
-        CGFloat screenW = [UIScreen mainScreen].bounds.size.width;
-        for (UIView *sub in earlyView.subviews) {
-            if (![sub isMemberOfClass:[UIView class]] || sub.hidden) continue;
-            CGRect f = sub.frame;
-            if (fabs(f.origin.y) > 0.5 || fabs(f.size.width - screenW) > 1.0) continue;
-            if (f.size.height < 40.0 || f.size.height > 80.0) continue;
-            CGColorRef cg = sub.backgroundColor.CGColor;
-            if (!cg) continue;
-            const CGFloat *comp = CGColorGetComponents(cg);
-            size_t n = CGColorGetNumberOfComponents(cg);
-            CGFloat r = 0, g = 0, b = 0, a = 1;
-            if (n >= 4) { r = comp[0]; g = comp[1]; b = comp[2]; a = comp[3]; }
-            else if (n == 2) { r = comp[0]; g = comp[0]; b = comp[0]; a = comp[1]; }
-            if (r < 0.05 && g < 0.05 && b < 0.05 && a > 0.95) {
-                sub.hidden = YES;
-            }
-        }
-    }
+    DYYYRefreshInteractionCovers(earlyView);
 
     {
     // v637: 完全照搬参考的交互层全屏逻辑（去掉 DYYYFloatingButtonCoordinator 依赖）。
@@ -14752,9 +14754,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
     }
 
 
-    if (DYYYGetBool(@"DYYYHideVideoAIParse")) {
-        DYYYHideVideoAIParseBar(self.view);
-    }
+    DYYYRequestAIParseRefresh(self);
 
     if (self.view.window && !self.view.hidden) {
         dyyyInteractionViewVisible = YES;
@@ -14771,11 +14771,12 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
+    objc_setAssociatedObject(self, &kDYYYTrackingTicket, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (dyyyActivePlaybackInteractionController == self) {
         __weak AWEPlayInteractionViewController *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
           AWEPlayInteractionViewController *strongSelf = weakSelf;
-          if (!strongSelf) return;
+          if (!strongSelf || dyyyActivePlaybackInteractionController != strongSelf) return;
           
           // v487: 如果视图已经销毁或在后台，不要再去遍历全局 Window 树，避免 UIKit 死锁
           if (!strongSelf.viewIfLoaded || !strongSelf.viewIfLoaded.window) return;
@@ -15030,13 +15031,7 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    // AI 解析隐藏：布局完全稳定后执行一次，避免在 layout 过程中改视图导致上移
-    if (DYYYGetBool(@"DYYYHideVideoAIParse")) {
-        // 延迟一帧，确保所有布局完成
-        dispatch_async(dispatch_get_main_queue(), ^{
-            DYYYHideVideoAIParseBar(self.view);
-        });
-    }
+    DYYYRequestAIParseRefresh(self);
 }
 
 %end
@@ -15195,25 +15190,22 @@ static void DYYYHideVideoAIParseBar(UIView *view) {
 }
 %end
 
-%hook UIViewController
+// 只有清屏按钮消费这个防误触窗口；旧转场不能解锁新转场。
+static CFTimeInterval dyyyClearTransitionUntil;
+BOOL DYYYClearTransitionInProgress(void) {
+    return CACurrentMediaTime() < dyyyClearTransitionUntil;
+}
 
+%hook UIViewController
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    isAppInTransition = YES;
-    if (hideButton && hideButton.isElementsHidden) {
-        [hideButton hideUIElements];
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      isAppInTransition = NO;
-    });
+    dyyyClearTransitionUntil = CACurrentMediaTime() + 0.5;
+    if (hideButton && hideButton.isElementsHidden) [hideButton hideUIElements];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     %orig;
-    isAppInTransition = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      isAppInTransition = NO;
-    });
+    dyyyClearTransitionUntil = CACurrentMediaTime() + 0.5;
 }
 %end
 
@@ -15455,11 +15447,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 %hook AWEElementStackView
 
 - (void)setAlpha:(CGFloat)alpha {
-    BOOL isApplyingGlobal = (dyyyGlobalTransparencyMutationDepth > 0);
-    if (!isApplyingGlobal) {
-        objc_setAssociatedObject(self, &kDYYYGlobalTransparencyBaseAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
+    CGFloat finalAlpha = DYYYResolvedViewAlpha(self, alpha);
     // 纯净模式功能
     static AWMSafeDispatchTimer *pureModeTimer = nil;
     static int attempts = 0;
@@ -15537,17 +15525,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
     attempts = 0;
     pureModeSet = NO;
 
-    // 值守全局透明度
-    CGFloat finalAlpha = alpha;
-    if (!isApplyingGlobal && self.tag != DYYY_IGNORE_GLOBAL_ALPHA_TAG && gGlobalTransparency != kInvalidAlpha) {
-        CGFloat clampedAlpha = MIN(MAX(alpha, 0.0), 1.0);
-        finalAlpha = clampedAlpha * gGlobalTransparency;
-    }
-
-    // 统一应用透明度
-    if (fabs(self.alpha - finalAlpha) >= 0.01) {
-        %orig(finalAlpha);
-    }
+    if (self.alpha != finalAlpha) %orig(finalAlpha);
 }
 
 - (void)didMoveToWindow {
@@ -15669,20 +15647,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 %hook IESLiveStackView
 
 - (void)setAlpha:(CGFloat)alpha {
-    BOOL isApplyingGlobal = (dyyyGlobalTransparencyMutationDepth > 0);
-    if (!isApplyingGlobal) {
-        objc_setAssociatedObject(self, &kDYYYGlobalTransparencyBaseAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    CGFloat finalAlpha = alpha;
-    if (!isApplyingGlobal && self.tag != DYYY_IGNORE_GLOBAL_ALPHA_TAG && gGlobalTransparency != kInvalidAlpha) {
-        CGFloat clampedAlpha = MIN(MAX(alpha, 0.0), 1.0);
-        finalAlpha = clampedAlpha * gGlobalTransparency;
-    }
-
-    if (fabs(self.alpha - finalAlpha) >= 0.01) {
-        %orig(finalAlpha);
-    }
+    CGFloat finalAlpha = DYYYResolvedViewAlpha(self, alpha);
+    if (self.alpha != finalAlpha) %orig(finalAlpha);
 }
 
 - (void)didMoveToWindow {
@@ -15762,7 +15728,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
     }
 
     // 与上游 DYYY 一样，只允许首页或作者主页进入自定义布局路径。
-    if (!isHome && !isAuthorProfile) return;
+    // 保留作者主页原有独立补偿，不把未初始化的 -1 当作栏高。
+    if (!isAuthorProfile || !isfinite(gCurrentTabBarHeight) || gCurrentTabBarHeight <= 0.0) return;
 
     for (UIView *subview in self.subviews) {
         if (![subview isKindOfClass:[UIView class]]) continue;
@@ -15771,7 +15738,6 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
         if (isHome && [subviewResponder isKindOfClass:%c(AWEPlayInteractionViewController)]) {
             continue;
         }
-        if (!isAuthorProfile) continue;
 
         BOOL isWorkImage = NO;
         for (UIView *childView in subview.subviews) {
@@ -15879,20 +15845,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 %hook AWELandscapeFeedEntryView
 
 - (void)setAlpha:(CGFloat)alpha {
-    BOOL isApplyingGlobal = (dyyyGlobalTransparencyMutationDepth > 0);
-    if (!isApplyingGlobal) {
-        objc_setAssociatedObject(self, &kDYYYGlobalTransparencyBaseAlphaKey, @(alpha), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-
-    CGFloat finalAlpha = alpha;
-    if (!isApplyingGlobal && self.tag != DYYY_IGNORE_GLOBAL_ALPHA_TAG && gGlobalTransparency != kInvalidAlpha) {
-        CGFloat clampedAlpha = MIN(MAX(alpha, 0.0), 1.0);
-        finalAlpha = clampedAlpha * gGlobalTransparency;
-    }
-
-    if (fabs(self.alpha - finalAlpha) >= 0.01) {
-        %orig(finalAlpha);
-    }
+    CGFloat finalAlpha = DYYYResolvedViewAlpha(self, alpha);
+    if (self.alpha != finalAlpha) %orig(finalAlpha);
 }
 
 - (void)didMoveToWindow {
@@ -15937,8 +15891,6 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 }
 
 %end
-
-static char kDYYYV29DoneKey; // v439
 
 %hook AWEAwemeDetailTableView
 
@@ -16626,27 +16578,16 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
 }
 
 
-// 写沙盒日志（动态路径，不写死）
-// ============================================================
-// v179: DCV 布局完成后把 RC.view 拉回 852（父改子，不循环）
-// ============================================================
-static void (*v179_orig_dcvLayout)(id, SEL) = NULL;
-
-static void v179_dcvLayout(id self, SEL _cmd) {
-    if (v179_orig_dcvLayout) v179_orig_dcvLayout(self, _cmd);
+// 详情 Cell 只负责转交子容器；屏幕坐标兜底仅对旧图文布局生效。
+static IMP DYYYOriginalDetailCellLayout;
+static void DYYYDetailCellLayout(id self, SEL _cmd) {
+    if (DYYYOriginalDetailCellLayout) ((void (*)(id, SEL))DYYYOriginalDetailCellLayout)(self, _cmd);
     @try {
         if (![self isKindOfClass:[UIViewController class]]) return;
         UIViewController *vc = (UIViewController *)self;
 
-        // v726: 这套「强拉全屏」（图文容器 + Merge/PlayVideo）也归总开关管。
-        // 关掉全屏时必须原样走原生，不再改任何 frame。
-        if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return;
-
-        // v414: 原地修复，只要不是主播放页的图文，直接放行。避免卡顿并恢复搜索页全屏。
-        NSString *clsName = NSStringFromClass([vc class]);
-        if (![clsName containsString:@"AwemeDetailCell"] && 
-            ![clsName containsString:@"AwemeDetailTable"]) return;
-
+        if (!NSThread.isMainThread || !vc.viewIfLoaded.window) return;
+        BOOL enabled = DYYYGetBoolCached(@"DYYYEnableFullScreen");
         // v179fix: 评论面板打开时不动 RC.view（避免评论背景变透明）
         id ic = nil;
         @try { ic = [vc valueForKey:@"interactionController"]; } @catch (NSException *e) {}
@@ -16666,90 +16607,53 @@ static void v179_dcvLayout(id self, SEL _cmd) {
             } @catch (NSException *e) {}
         }
 
-        CGFloat w = [UIScreen mainScreen].bounds.size.width;
-        CGFloat h = [UIScreen mainScreen].bounds.size.height;
-
         for (UIViewController *child in vc.childViewControllers) {
-            NSString *cn = NSStringFromClass([child class]);
-            // v643: 41.0 图文容器改名 RichContentNewListViewController（旧名 RichContentContainer），
-            // 用 "RichContent" 同时覆盖两代类名，让图文与视频走同一套强改路径。
-            if ([cn containsString:@"RichContent"]) {
-                UIView *cv = child.view;
-                if (!cv) continue;
-                CGRect f = cv.frame;
-                if (fabs(f.size.height - h) > 1.0 || fabs(f.origin.y) > 1.0) {
-                    cv.frame = CGRectMake(0, 0, w, h);
-                }
-                cv.clipsToBounds = NO;
-            }
-        }
-
-        // v642: 视频容器按同样方式设置——Merge / 播放视频视图也拉到全屏 frame
-        for (UIViewController *child in vc.childViewControllers) {
-            NSString *cn = NSStringFromClass([child class]);
+            NSString *cn = NSStringFromClass(child.class);
             if ([cn containsString:@"Merge"] || [cn containsString:@"PlayVideoViewController"]) {
-                UIView *cv = child.view;
+                // 关态也交还给原写者，由它在同一有效绑定下撤销自己的调整。
+                [DYYYFullscreenCoordinator layoutDetailVideoContainer:child];
+            } else if (enabled && [cn containsString:@"RichContent"]) {
+                UIView *cv = child.viewIfLoaded;
                 if (!cv) continue;
                 CGRect f = cv.frame;
-                if (fabs(f.size.height - h) > 1.0 || fabs(f.origin.y) > 1.0) {
-                    cv.frame = CGRectMake(0, 0, w, h);
+                CGSize size = UIScreen.mainScreen.bounds.size;
+                if (fabs(f.size.height - size.height) > 1.0 || fabs(f.origin.y) > 1.0) {
+                    cv.frame = (CGRect){CGPointZero, size};
                 }
                 cv.clipsToBounds = NO;
             }
         }
-    } @catch (NSException *e) {}
+    } @catch (__unused NSException *e) {}
 }
 
-%ctor {
-
-    @autoreleasepool {
-        Class cls = objc_getClass("AWEAwemeDetailCellViewController");
-        if (!cls) { return; }
-        Method m = class_getInstanceMethod(cls, @selector(viewDidLayoutSubviews));
-        if (m) {
-            v179_orig_dcvLayout = (void (*)(id, SEL))method_getImplementation(m);
-            method_setImplementation(m, (IMP)v179_dcvLayout);
-        }
-    }
-
-}
-
-// v212: 评论面板内 section bg 强制透明（保 DYYY 原版毛玻璃可见）
-static void (*v212_orig_setBg)(id, SEL, id) = NULL;
-
-static BOOL v212_inCommentPanel(UIResponder *r) {
-    int n = 0;
-    while (r && n++ < 30) {
-        Class a = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
-        Class b = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewController");
-        if ((a && [r isKindOfClass:a]) || (b && [r isKindOfClass:b])) return YES;
-        r = r.nextResponder;
+// 仅处理评论列表本类，不在全局 UIView 背景写入路径遍历响应链。
+static IMP DYYYOriginalCommentSectionBackground;
+static BOOL DYYYIsInsideCommentPanel(UIResponder *r) {
+    Class inner = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
+    Class panel = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewController");
+    for (NSUInteger depth = 0; r && depth < 30; ++depth, r = r.nextResponder) {
+        if ((inner && [r isKindOfClass:inner]) || (panel && [r isKindOfClass:panel])) return YES;
     }
     return NO;
 }
-
-static void v212_setBg(id self, SEL _cmd, id color) {
-    if (DYYYGetBool(@"DYYYEnableCommentBlur") && v212_inCommentPanel(((UIView *)self).nextResponder)) {
-        if (v212_orig_setBg) v212_orig_setBg(self, _cmd, [UIColor clearColor]);
-        [(UIView *)self setValue:@NO forKey:@"opaque"];
-        return;
-    }
-    if (v212_orig_setBg) v212_orig_setBg(self, _cmd, color);
+static void DYYYCommentSectionBackground(UIView *view, SEL cmd, UIColor *color) {
+    if (!DYYYOriginalCommentSectionBackground) return;
+    BOOL clear = NSThread.isMainThread && DYYYGetBoolCached(@"DYYYEnableCommentBlur") &&
+                 DYYYIsInsideCommentPanel(view.nextResponder);
+    ((void (*)(id, SEL, id))DYYYOriginalCommentSectionBackground)(view, cmd, clear ? UIColor.clearColor : color);
 }
 
-
 %ctor {
-
     @autoreleasepool {
-        Class cls = objc_getClass("AWEBaseListSectionBackgroundView");
-        if (!cls) { return; }
-        Method m = class_getInstanceMethod(cls, @selector(setBackgroundColor:));
-        if (m) {
-            v212_orig_setBg = (void (*)(id, SEL, id))method_getImplementation(m);
-            method_setImplementation(m, (IMP)v212_setBg);
-        }
+        static const char *const layout[] = {"v16@0:8"};
+        static const char *const background[] = {"v24@0:8@16"};
+        DYYYRuntimeHookRequest cell = {"detail.cell.layout", objc_getClass("AWEAwemeDetailCellViewController"),
+            @selector(viewDidLayoutSubviews), NO, (IMP)DYYYDetailCellLayout, layout, 1, &DYYYOriginalDetailCellLayout};
+        DYYYRuntimeHookRequest section = {"comment.section.background", objc_getClass("AWEBaseListSectionBackgroundView"),
+            @selector(setBackgroundColor:), NO, (IMP)DYYYCommentSectionBackground, background, 1, &DYYYOriginalCommentSectionBackground};
+        DYYYInstallRuntimeHook(cell);
+        DYYYInstallRuntimeHook(section);
     }
-
 }
 
 // ==================== 评论区图片清理底栏 ====================
@@ -17397,10 +17301,6 @@ static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
 
 %end
 
-
-%hook AWEAwemePlayVideoViewController
-
-%end
 
 
 %ctor {

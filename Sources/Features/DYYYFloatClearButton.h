@@ -10,13 +10,19 @@ extern HideUIButton *hideButton;
 extern BOOL isPureViewVisible;
 extern BOOL isAppActive;
 extern BOOL dyyyIsPerformingFloatClearOperation;
-extern BOOL isAppInTransition;
+BOOL DYYYClearTransitionInProgress(void);
 extern NSArray *targetClassNames;
 extern BOOL dyyyInteractionViewVisible;
 extern BOOL dyyyCommentViewVisible;
 extern char dyyyClearOriginalAlphaKey;
 
 BOOL DYYYIsDynamicAlphaView(UIView *view);
+// 仅按当前物理视图的清屏捕获状态查询，不依赖按钮全局开关。
+BOOL DYYYClearForcesZeroAlpha(UIView *view);
+// 仅在本模块同步写入该视图的 alpha=0 时成立。
+BOOL DYYYClearWritingAlpha(UIView *view);
+// 由 DYYY.xm 提供；fallback 为当前有效 alpha 或本轮捕获的原生基值。
+CGFloat DYYYClearNativeAlpha(UIView *view, CGFloat fallback);
 BOOL DYYYShouldExemptClearTargetView(UIView *view);
 void DYYYApplyClearTargetViewHiddenState(UIView *view);
 void DYYYRestoreClearTargetViewStateIfNeeded(UIView *view);
