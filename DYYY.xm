@@ -39,6 +39,7 @@
 #import "AwemeHeaders.h"
 #import "DYYYFullscreenCoordinator.h"
 #import "DYYYCommentGlass.h"
+#import "DYYYCommentMetadataGlass.h"
 #import "DYYYNativeAutoPlay.h"
 #import "DYYYAvatarSurroundingPolicy.h"
 #import "DYYYLikeLongPressSave.h"
@@ -3058,6 +3059,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
 - (void)setText:(NSString *)text {
     %orig(text); // 先让系统把文本赋上去
+    DYYYCommentMetadataObserveLabel((UILabel *)self);
 
     if (!DYYYGetBool(@"DYYYCommentExactTime")) {
         return;
@@ -4062,20 +4064,6 @@ static void DYYYSyncHiddenFeedAnchorArrangedView(UIView *inner);
 }
 
 %end
-
-%end
-
-%hook AWEBaseListViewController
-- (void)viewDidLayoutSubviews {
-    %orig;
-
-    [self applyBlurEffectIfNeeded];
-}
-
-%new
-- (void)applyBlurEffectIfNeeded {
-    DYYYCommentGlassLayout(self);
-}
 
 %end
 
@@ -14209,7 +14197,6 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
 - (void)viewDidLayoutSubviews {
     %orig;
     [DYYYFullscreenCoordinator commentController:self visible:YES];
-    DYYYCommentGlassRefresh(self);
 
     if (!DYYYGetBool(@"DYYYEnableCommentBlur")) {
         DYYYUpdateDanmuCommentBackdrops(self, nil);

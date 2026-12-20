@@ -1,127 +1,86 @@
 #import "DYYYCommentGlass.h"
 #import "DYYYCommentGlassPolicy.h"
 #import "DYYYCommentMetadataGlass.h"
+#import "DYYYCommentReplyGlass.h"
 #import "DYYYFullscreenCoordinator.h"
 #import "DYYYRuntimeHookInstaller.h"
 #import "DYYYUtils.h"
 #import "AwemeHeaders.h"
 #import <objc/message.h>
+#import <objc/runtime.h>
+#import <math.h>
+#import <string.h>
 
-// 41.6: the inner panel owns the blur. A scrollable child and the nested
-// CommentViewController list cover it. Neither the player nor the tab host
-// is a background surface owned by this feature.
-static Class innerClass, outerClass, listClass, magicClass, bodyClass, cellClass;
-static Class nativeFullClass, buttonsClass, tabListClass;
-static char stateKey;
-static IMP origLayout, origReuse, origEnter, origExit, origClose, origHeight;
+// Bind only objects passed by the exact inner/section/list callbacks. No UIKit
+// tree walk, responder walk, child-controller search, or visible-cell scan.
+static Class innerClass, outerClass, listClass, cellClass, magicClass;
+static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass;
+static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey;
+static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerSectionCreated;
+static IMP origSectionItemController, origSectionConfigCell, origSectionHeight;
+static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origButtonLayout;
+static IMP origEnter, origExit, origClose;
 static BOOL metadataReady, expansionReady;
+// Synchronous native section callback scope: lets a list setup nested inside
+// the native item-controller callback be confirmed against its actual return.
+static id pendingSectionState, pendingSection, pendingTab, pendingListController, pendingListCollection;
+static long long pendingTabIndex;
 
 @interface DYYYPanelGlass : NSObject
 @property(nonatomic, weak) UIViewController *outer, *inner;
 @property(nonatomic, weak) UIView *root, *host;
 @property(nonatomic, weak) UIWindow *window;
 @property(nonatomic, weak) UICollectionView *shell, *list;
+@property(nonatomic, weak) UIViewController *listController;
+@property(nonatomic, weak) id tabController, sectionController;
+@property(nonatomic, weak) UIView *bodyCell;
+@property(nonatomic, weak) UIScrollView *tabContentScrollView;
 @property(nonatomic, weak) UIVisualEffectView *effect;
+@property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, strong) NSMapTable<UIView *, UIColor *> *colors;
 @property(nonatomic, strong) NSHashTable<UICollectionViewCell *> *cells;
 @property(nonatomic, weak) id model;
 @property(nonatomic, copy) NSString *item;
 @property(nonatomic, weak) UIViewController *player;
 @property(nonatomic, weak) UIButton *magnify, *shrink;
+@property(nonatomic) long long tabIndex;
 @property(nonatomic) CGRect folded, target, hostBounds;
 @property(nonatomic) CGFloat foldedBody, targetBody;
-@property(nonatomic) BOOL expanded, busy, dark;
+@property(nonatomic) BOOL expanded, busy, dark, hasTabIndex;
 @property(nonatomic) float alpha;
 @end
 @implementation DYYYPanelGlass
 @end
 
-static id ReadObject(id obj, SEL sel) {
-    if (!obj) return nil;
-    Method m = class_getInstanceMethod(object_getClass(obj), sel);
-    const char *types = m ? method_getTypeEncoding(m) : NULL;
-    if (!types || strcmp(types, "@16@0:8")) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
-}
-static UIViewController *Owner(UIResponder *obj, Class cls) {
-    if (!cls) return nil;
-    for (int n = 0; obj && n < 32; ++n, obj = obj.nextResponder)
-        if ([obj isKindOfClass:cls]) return (UIViewController *)obj;
-    return nil;
-}
 static DYYYPanelGlass *State(UIViewController *outer) {
     return outer ? objc_getAssociatedObject(outer, &stateKey) : nil;
 }
-static BOOL Attached(DYYYPanelGlass *s) {
-    return s.window && s.root && s.host && s.root.window == s.window &&
-           s.root == s.inner.viewIfLoaded && s.inner.parentViewController == s.outer &&
-           s.root.superview == s.host && s.outer.viewIfLoaded == s.host &&
-           s.shell && s.shell.superview == s.root && !s.root.hidden && !s.shell.hidden &&
-           ![s.outer.parentViewController isKindOfClass:nativeFullClass];
+static id ReadObject(id obj, SEL sel) {
+    if (!obj) return nil;
+    Method method = class_getInstanceMethod(object_getClass(obj), sel);
+    const char *types = method ? method_getTypeEncoding(method) : NULL;
+    if (!types || strcmp(types, "@16@0:8")) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
-static BOOL Clear(UIColor *c) { return c && CGColorGetAlpha(c.CGColor) == 0; }
-static UIColor *PanelColor(DYYYPanelGlass *s) {
-    UIColor *base = [s.colors objectForKey:s.root] ?: [s.colors objectForKey:s.shell];
-    return base ?: (s.list ? [s.colors objectForKey:s.list] : nil);
+static BOOL ReadLongLong(id obj, SEL sel, long long *value) {
+    if (!obj || !value) return NO;
+    Method method = class_getInstanceMethod(object_getClass(obj), sel);
+    const char *types = method ? method_getTypeEncoding(method) : NULL;
+    if (!types || strcmp(types, "q16@0:8")) return NO;
+    *value = ((long long (*)(id, SEL))objc_msgSend)(obj, sel);
+    return YES;
 }
-static void ClearPlate(DYYYPanelGlass *s, UIView *v) {
-    UIColor *native = v.backgroundColor;
-    if (!native || Clear(native)) return;
-    [s.colors setObject:native forKey:v];
-    v.backgroundColor = UIColor.clearColor;
-}
-static void ReturnPlate(DYYYPanelGlass *s, UIView *v) {
-    if (!v) return;
-    UIColor *color = [s.colors objectForKey:v];
-    [s.colors removeObjectForKey:v];
-    if (color && Clear(v.backgroundColor)) v.backgroundColor = color;
-}
-static void ReleaseCells(DYYYPanelGlass *s) {
-    for (UICollectionViewCell *c in s.cells.allObjects) {
-        if (s.list && [c isDescendantOfView:s.list]) DYYYCommentMetadataRelease(c);
-    }
-    [s.cells removeAllObjects];
-}
-static BOOL OwnList(DYYYPanelGlass *s, UICollectionView *list) {
-    return list && [list isKindOfClass:magicClass] && list.window == s.window &&
-        [list isDescendantOfView:s.shell] && Owner(list, listClass) && Owner(list, innerClass) == s.inner;
-}
-static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *c) {
-    if (!metadataReady || ![c isKindOfClass:cellClass] || !c.window || c.window != s.window ||
-        ![c isDescendantOfView:s.list]) return;
-    UIColor *color = PanelColor(s);
-    if (color && CGColorGetAlpha(color.CGColor) >= 0.99) {
-        [s.cells addObject:c];
-        DYYYCommentMetadataApply(c, color);
-    }
-}
-static void ReconcileList(DYYYPanelGlass *s, UICollectionView *list) {
-    if (!OwnList(s, list) || list.hidden || list.alpha < 0.01) return;
-    if (s.list != list) {
-        ReleaseCells(s);
-        if ([s.list isDescendantOfView:s.shell]) ReturnPlate(s, s.list);
-        s.list = list;
-    }
-    ClearPlate(s, list);
-}
-
-// Search the active tab path only at panel attachment/replacement. No global
-// UIView setter or recursive clearing of cells, badges or input controls.
-static UIView *FindBodyView(UIView *v, Class cls, NSUInteger depth) {
-    if (!cls || !depth || v.hidden || v.alpha < 0.01) return nil;
-    if ([v isKindOfClass:cls]) return v;
-    if ([v isKindOfClass:magicClass] || [v isKindOfClass:UIVisualEffectView.class]) return nil;
-    NSArray *children = [v isKindOfClass:UICollectionView.class] ? [(UICollectionView *)v visibleCells] : v.subviews;
-    for (UIView *child in children) {
-        UIView *match = FindBodyView(child, cls, depth - 1);
-        if (match) return match;
-    }
-    return nil;
-}
-
 static BOOL SameRect(CGRect a, CGRect b) {
-    return fabs(a.origin.x - b.origin.x) < .5 && fabs(a.origin.y - b.origin.y) < .5 &&
-           fabs(a.size.width - b.size.width) < .5 && fabs(a.size.height - b.size.height) < .5;
+    return fabs(a.origin.x-b.origin.x) < .5 && fabs(a.origin.y-b.origin.y) < .5 &&
+           fabs(a.size.width-b.size.width) < .5 && fabs(a.size.height-b.size.height) < .5;
+}
+static BOOL Clear(UIColor *color) { return color && CGColorGetAlpha(color.CGColor) == 0; }
+static BOOL Attached(DYYYPanelGlass *s) {
+    return s && s.outer && s.inner && s.root && s.host && s.shell && s.window &&
+        s.inner.parentViewController == s.outer && s.root == s.inner.viewIfLoaded &&
+        s.root.superview == s.host && s.host == s.outer.viewIfLoaded && s.shell.superview == s.root &&
+        s.root.window == s.window && !s.root.hidden && !s.shell.hidden &&
+        ![s.outer.parentViewController isKindOfClass:nativeFullClass];
 }
 static BOOL SameMedia(DYYYPanelGlass *s) {
     if (!s.model || !s.player || !s.item.length) return NO;
@@ -130,237 +89,431 @@ static BOOL SameMedia(DYYYPanelGlass *s) {
            ReadObject(s.player, @selector(model)) == s.model &&
            [s.item isEqual:ReadObject(s.model, @selector(itemID))];
 }
+static void ReleaseCells(DYYYPanelGlass *s) {
+    if (!s || !s.cells) return;
+    // This is only the plugin's own registration table, not a UIKit view scan.
+    for (UICollectionViewCell *cell in s.cells.allObjects) DYYYCommentMetadataRelease(cell);
+    [s.cells removeAllObjects];
+}
+static UIColor *PanelColor(DYYYPanelGlass *s) {
+    if (!s) return nil;
+    UIColor *color = [s.colors objectForKey:s.root] ?: [s.colors objectForKey:s.shell];
+    return color ?: (s.list ? [s.colors objectForKey:s.list] : nil);
+}
+static void ClearPlate(DYYYPanelGlass *s, UIView *view) {
+    UIColor *native = view.backgroundColor;
+    if (!native || Clear(native)) return;
+    [s.colors setObject:native forKey:view];
+    view.backgroundColor = UIColor.clearColor;
+}
+static void ReturnPlate(DYYYPanelGlass *s, UIView *view) {
+    if (!s || !view) return;
+    UIColor *native = [s.colors objectForKey:view];
+    [s.colors removeObjectForKey:view];
+    if (native && Clear(view.backgroundColor)) view.backgroundColor = native;
+}
+static BOOL OwnList(DYYYPanelGlass *s, UICollectionView *list) {
+    if (!s || !list || !magicClass || ![list isKindOfClass:magicClass] || s.list != list ||
+        objc_getAssociatedObject(list, &listStateKey) != s || list.window != s.window ||
+        !Attached(s) || !s.sectionController || objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s ||
+        !s.listController || objc_getAssociatedObject(s.listController, &listControllerStateKey) != s) return NO;
+    long long selected = 0;
+    return s.hasTabIndex && ReadLongLong(s.sectionController, @selector(selectedIndex), &selected) &&
+           selected == s.tabIndex && ReadObject(s.sectionController, @selector(tabContentViewController)) == s.tabController;
+}
+static void ReconcileList(DYYYPanelGlass *s, UICollectionView *list) {
+    if (!OwnList(s, list)) return;
+    ClearPlate(s, list);
+}
+static void CaptureSection(DYYYPanelGlass *s, id section) {
+    if (!s || !sectionClass || ![section isKindOfClass:sectionClass]) return;
+    if (s.sectionController != section) {
+        if (s.sectionController && objc_getAssociatedObject(s.sectionController, &sectionStateKey) == s)
+            objc_setAssociatedObject(s.sectionController, &sectionStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+            objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
+            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ReturnPlate(s, s.list);
+        }
+        ReleaseCells(s);
+        s.sectionController = section; s.list = nil; s.listController = nil;
+        s.tabController = nil; s.bodyCell = nil; s.hasTabIndex = NO;
+    }
+    objc_setAssociatedObject(section, &sectionStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+static void CaptureShell(DYYYPanelGlass *s, id candidate) {
+    if (!s || !candidate || ![candidate isKindOfClass:UICollectionView.class] ||
+        ((UIView *)candidate).superview != s.root) return;
+    if (s.shell != candidate) {
+        if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+            objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
+            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ReturnPlate(s, s.list);
+        }
+        ReleaseCells(s);
+        s.list = nil; s.listController = nil; s.tabController = nil; s.hasTabIndex = NO;
+        if (s.shell) ReturnPlate(s, s.shell);
+        s.shell = candidate;
+    }
+}
+static DYYYPanelGlass *PrepareInner(UIViewController *inner) {
+    if (!innerClass || !outerClass || ![inner isKindOfClass:innerClass]) return nil;
+    UIViewController *outer = inner.parentViewController;
+    if (![outer isKindOfClass:outerClass]) return nil;
+    UIView *root = inner.viewIfLoaded;
+    if (!root || root.superview != outer.viewIfLoaded) return nil;
+    DYYYPanelGlass *s = State(outer);
+    if (s && (s.inner != inner || s.root != root ||
+              (s.window && root.window && s.window != root.window))) { DYYYCommentGlassEnd(outer); s = nil; }
+    if (!s) {
+        s = [DYYYPanelGlass new]; s.outer = outer; s.inner = inner; s.root = root; s.host = root.superview;
+        s.colors = [NSMapTable weakToStrongObjectsMapTable]; s.cells = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(outer, &stateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    objc_setAssociatedObject(root, &rootStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (root.window) s.window = root.window;
+    return s;
+}
+static void CaptureListCollection(UIViewController *controller, id candidate) {
+    DYYYPanelGlass *s = controller ? objc_getAssociatedObject(controller, &listControllerStateKey) : nil;
+    if (!s || s.listController != controller || !magicClass || ![candidate isKindOfClass:magicClass]) return;
+    UICollectionView *list = candidate;
+    if (s.list && s.list != list) {
+        ReleaseCells(s);
+        if (objc_getAssociatedObject(s.list, &listStateKey) == s)
+            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ReturnPlate(s, s.list);
+    }
+    s.list = list;
+    objc_setAssociatedObject(list, &listStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BOOL active = DYYYGetBoolCached(@"DYYYEnableCommentBlur") && OwnList(s, list);
+    DYYYCommentReplyGlassSetList(list, active);
+    if (active) ReconcileList(s, list);
+}
+static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    if (!s || !cellClass || ![cell isKindOfClass:cellClass] || !OwnList(s, s.list) ||
+        cell.superview != s.list || cell.window != s.window) return;
+    UIColor *color = PanelColor(s);
+    if (color && CGColorGetAlpha(color.CGColor) >= .99) {
+        [s.cells addObject:cell];
+        DYYYCommentMetadataApply(cell, color);
+    }
+}
+
+static void EnsurePanelEffect(DYYYPanelGlass *s, float alpha, BOOL dark) {
+    if (!s || !s.root) return;
+    UIBlurEffectStyle style = dark ? UIBlurEffectStyleDark : UIBlurEffectStyleLight;
+    if (!s.effect || s.effect.superview != s.root) {
+        UIVisualEffectView *effect = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:style]];
+        effect.tag = 999; effect.frame = s.root.bounds;
+        effect.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        effect.alpha = alpha; effect.userInteractionEnabled = NO;
+        UIView *overlay = [[UIView alloc] initWithFrame:effect.contentView.bounds];
+        overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        overlay.backgroundColor = [UIColor colorWithWhite:(dark ? 0 : 1) alpha:(dark ? .2 : .1)];
+        [effect.contentView addSubview:overlay];
+        [s.root insertSubview:effect atIndex:0];
+        s.effect = effect; s.overlay = overlay;
+    } else if (s.alpha != alpha || s.dark != dark) {
+        s.effect.effect = [UIBlurEffect effectWithStyle:style];
+        s.effect.alpha = alpha;
+        s.overlay.backgroundColor = [UIColor colorWithWhite:(dark ? 0 : 1) alpha:(dark ? .2 : .1)];
+    }
+    s.alpha = alpha; s.dark = dark;
+    if (!SameRect(s.effect.frame, s.root.bounds)) s.effect.frame = s.root.bounds;
+}
 BOOL DYYYCommentGlassOwnsExpansion(UIViewController *inner, UIViewController *outer) {
     if (!NSThread.isMainThread) return NO;
     DYYYPanelGlass *s = State(outer);
     return s.expanded && s.inner == inner && Attached(s) && SameMedia(s) &&
-           s.player.viewIfLoaded.window == s.window && SameRect(s.root.frame,s.target) &&
+           s.player.viewIfLoaded.window == s.window && SameRect(s.root.frame, s.target) &&
            DYYYGetBoolCached(@"DYYYEnableFullScreen") && DYYYGetBoolCached(@"DYYYEnableCommentBlur");
 }
+static BOOL SameSectionBinding(DYYYPanelGlass *s) {
+    if (!s || !s.sectionController || !s.tabController || !s.hasTabIndex ||
+        objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s) return NO;
+    long long selected = 0;
+    return ReadLongLong(s.sectionController, @selector(selectedIndex), &selected) &&
+           selected == s.tabIndex &&
+           ReadObject(s.sectionController, @selector(tabContentViewController)) == s.tabController;
+}
 static void Reflow(DYYYPanelGlass *s, CGRect frame) {
-    // The shell and each tab cache item heights independently. Recalculate
-    // their own layouts once, without changing data, offsets or cell frames.
-    UIView *root = s.root;
-    root.frame = frame;
-    [root setNeedsLayout];
-    [root layoutIfNeeded];
-    [s.shell.collectionViewLayout invalidateLayout];
-    [s.shell layoutIfNeeded];
-    UICollectionView *tabs = (id)FindBodyView(s.shell, tabListClass, 7);
-    [tabs.collectionViewLayout invalidateLayout];
-    [tabs layoutIfNeeded];
-    if (s.list && [s.list isDescendantOfView:tabs]) {
-        [s.list.superview setNeedsLayout];
-        [s.list.superview layoutIfNeeded];
-        [s.list setNeedsLayout];
-        [s.list layoutIfNeeded];
+    // Only the known panel, section and active list are invalidated. No player
+    // geometry, item data, content offset, or cell frame is written here.
+    s.root.frame = frame;
+    [s.root setNeedsLayout]; [s.root layoutIfNeeded];
+    [s.shell.collectionViewLayout invalidateLayout]; [s.shell layoutIfNeeded];
+    id content = ReadObject(s.sectionController, @selector(contentScrollView));
+    if ([content isKindOfClass:UICollectionView.class]) {
+        s.tabContentScrollView = content;
+        UICollectionView *tabs = content;
+        [tabs.collectionViewLayout invalidateLayout]; [tabs layoutIfNeeded];
+    } else if ([content isKindOfClass:UIScrollView.class]) {
+        s.tabContentScrollView = content;
+        [content setNeedsLayout]; [content layoutIfNeeded];
     }
+    if (s.list && OwnList(s, s.list)) { [s.list setNeedsLayout]; [s.list layoutIfNeeded]; }
 }
 static void Collapse(DYYYPanelGlass *s) {
-    if (!s.expanded) return;
+    if (!s || !s.expanded) return;
     BOOL bound = s.root && s.inner.viewIfLoaded == s.root && s.root.superview == s.host &&
-         s.host == s.outer.viewIfLoaded && s.shell.superview == s.root && SameMedia(s);
+        s.host == s.outer.viewIfLoaded && s.shell.superview == s.root && SameMedia(s);
     s.expanded = NO;
-    BOOL busy = s.busy;
-    s.busy = YES;
+    BOOL busy = s.busy; s.busy = YES;
     if (bound) {
         if (s.magnify.superview == s.root && s.magnify.hidden) s.magnify.hidden = NO;
         if (s.shrink.superview == s.root && !s.shrink.hidden) s.shrink.hidden = YES;
-        if (SameRect(s.root.frame,s.target) && SameRect(s.host.bounds,s.hostBounds)) Reflow(s,s.folded);
+        if (SameRect(s.root.frame, s.target) && SameRect(s.host.bounds, s.hostBounds)) Reflow(s, s.folded);
     }
-    s.magnify = nil; s.shrink = nil; s.player = nil; s.model = nil; s.item = nil;
+    s.player = nil; s.model = nil; s.item = nil;
     s.busy = busy;
 }
 static BOOL Expand(DYYYPanelGlass *s) {
     if (!expansionReady || !Attached(s) || s.busy || s.expanded || !s.effect ||
         !DYYYGetBool(@"DYYYEnableFullScreen") || !DYYYGetBool(@"DYYYEnableCommentBlur") ||
-        !OwnList(s,s.list) || s.host.window != s.window ||
-        !CGAffineTransformIsIdentity(s.root.transform) || !CGAffineTransformIsIdentity(s.host.transform)) return NO;
-    UIViewController *player = ReadObject(s.outer,@selector(videoPlayer));
-    id model = ReadObject(s.outer,@selector(model));
-    NSString *item = ReadObject(model,@selector(itemID));
+        !OwnList(s, s.list) || !SameSectionBinding(s) || !s.bodyCell ||
+        s.bodyCell.superview != s.shell || ![s.bodyCell isKindOfClass:bodyClass] ||
+        s.host.window != s.window || !CGAffineTransformIsIdentity(s.root.transform) ||
+        !CGAffineTransformIsIdentity(s.host.transform)) return NO;
+    UIViewController *player = ReadObject(s.outer, @selector(videoPlayer));
+    id model = ReadObject(s.outer, @selector(model));
+    NSString *item = ReadObject(model, @selector(itemID));
     if (![player isKindOfClass:UIViewController.class] || player.viewIfLoaded.window != s.window ||
-        ![item isKindOfClass:NSString.class] || !item.length || ReadObject(player,@selector(model)) != model ||
+        ![item isKindOfClass:NSString.class] || !item.length || ReadObject(player, @selector(model)) != model ||
         s.outer.navigationController.transitionCoordinator || s.outer.presentedViewController) return NO;
-    UIButton *grow = nil, *shrink = nil;
-    for (UIView *v in s.root.subviews) {
-        if (![v isKindOfClass:buttonsClass]) continue;
-        if ([v.accessibilityIdentifier isEqualToString:@"CommentPanelMagnifyButton"]) grow = (id)v;
-        if ([v.accessibilityIdentifier isEqualToString:@"CommentPanelShrinkButton"]) shrink = (id)v;
-    }
-    if (!grow || !shrink || grow.hidden || !shrink.hidden || !SameRect(grow.frame,shrink.frame)) return NO;
-    UIView *body = FindBodyView(s.shell, bodyClass, 2);
-    if (!body || ![s.list isDescendantOfView:body]) return NO;
+    UIButton *grow = s.magnify, *shrink = s.shrink;
+    if (!grow || !shrink || grow.superview != s.root || shrink.superview != s.root ||
+        grow.hidden || !shrink.hidden || !SameRect(grow.frame, shrink.frame)) return NO;
     CGRect original = s.root.frame, host = s.host.bounds;
-    CGFloat top = [s.host convertPoint:CGPointMake(0,s.window.safeAreaInsets.top) fromView:s.window].y;
+    CGFloat top = [s.host convertPoint:CGPointMake(0, s.window.safeAreaInsets.top) fromView:s.window].y;
     CGFloat delta = CGRectGetMinY(original) - top;
-    if (!isfinite(delta) || top < 0 || delta <= 1 || CGRectGetWidth(host) >= CGRectGetHeight(host) ||
-        fabs(CGRectGetMaxY(original) - CGRectGetMaxY(host)) > 1 ||
-        fabs(CGRectGetWidth(original) - CGRectGetWidth(host)) > 1 ||
-        !SameRect(s.shell.frame,s.root.bounds) || CGRectGetHeight(body.bounds) <= 0 ||
-        fabs(CGRectGetMaxY(body.frame)-CGRectGetHeight(original)) > 1) return NO;
+    CGFloat bodyHeight = s.bodyCell.bounds.size.height;
+    if (!isfinite(delta) || !isfinite(bodyHeight) || top < 0 || delta <= 1 || bodyHeight <= 0 ||
+        CGRectGetWidth(host) >= CGRectGetHeight(host) || fabs(CGRectGetMaxY(original)-CGRectGetMaxY(host)) > 1 ||
+        fabs(CGRectGetWidth(original)-CGRectGetWidth(host)) > 1 || !SameRect(s.shell.frame, s.root.bounds)) return NO;
     s.folded = original; s.hostBounds = host;
-    s.target = CGRectMake(original.origin.x,top,original.size.width,original.size.height+delta);
-    s.foldedBody = body.bounds.size.height; s.targetBody = s.foldedBody + delta;
-    s.magnify = grow; s.shrink = shrink;
+    s.target = CGRectMake(original.origin.x, top, original.size.width, original.size.height + delta);
+    s.foldedBody = bodyHeight; s.targetBody = bodyHeight + delta;
     s.player = player; s.model = model; s.item = item;
     s.busy = YES; s.expanded = YES;
-    Reflow(s,s.target);
-    // An outer shell can grow while the inner tab still uses cached heights.
-    // Do not swallow native navigation if the actual comments did not fit.
+    Reflow(s, s.target);
+    // The section cell is the measured body contract. Reject when the exact
+    // native callback did not resize it or the active comment list no longer fits.
     CGRect rows = [s.list convertRect:s.list.bounds toView:s.root];
-    if (!DYYYCommentGlassOwnsExpansion(s.inner,s.outer) || !OwnList(s,s.list) ||
-        fabs(body.bounds.size.height - s.targetBody) > 1 ||
-        fabs(CGRectGetMaxY(rows) - CGRectGetMaxY(s.root.bounds)) > 1 ||
-        CGRectGetHeight(rows) < s.targetBody - 1) {
+    if (!DYYYCommentGlassOwnsExpansion(s.inner, s.outer) || !OwnList(s, s.list) ||
+        !SameSectionBinding(s) || fabs(s.bodyCell.bounds.size.height-s.targetBody) > 1 ||
+        fabs(CGRectGetMaxY(rows)-CGRectGetMaxY(s.root.bounds)) > 1 ||
+        CGRectGetHeight(rows) < s.targetBody-1) {
         Collapse(s); s.busy = NO; return NO;
     }
     grow.hidden = YES; shrink.hidden = NO; s.busy = NO;
     return YES;
 }
-
 void DYYYCommentGlassEnd(UIViewController *outer) {
     if (!NSThread.isMainThread) return;
     DYYYPanelGlass *s = State(outer);
     if (!s || s.busy) return;
     s.busy = YES;
+    DYYYCommentReplyGlassSetList(nil, NO);
     Collapse(s);
     ReleaseCells(s);
     if (s.effect.superview == s.root) [s.effect removeFromSuperview];
-    if ([s.list isDescendantOfView:s.shell]) ReturnPlate(s, s.list);
-    if (s.shell.superview == s.root) ReturnPlate(s, s.shell);
-    if (s.root == s.inner.viewIfLoaded) ReturnPlate(s, s.root);
-    objc_setAssociatedObject(outer,&stateKey,nil,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-}
-static UICollectionView *PanelShell(UIView *root) {
-    UICollectionView *match = nil;
-    for (UIView *child in root.subviews) {
-        if (child.hidden || ![child isKindOfClass:UICollectionView.class]) continue;
-        if (match) return nil;
-        match = (UICollectionView *)child;
-    }
-    return match;
-}
-static UIVisualEffectView *PanelEffect(UIView *root) {
-    for (UIView *child in root.subviews)
-        if (child.tag == 999 && [child isKindOfClass:UIVisualEffectView.class]) return (id)child;
-    return nil;
+    if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s)
+        objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (s.sectionController && objc_getAssociatedObject(s.sectionController, &sectionStateKey) == s)
+        objc_setAssociatedObject(s.sectionController, &sectionStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (s.root && objc_getAssociatedObject(s.root, &rootStateKey) == s)
+        objc_setAssociatedObject(s.root, &rootStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ReturnPlate(s, s.list); ReturnPlate(s, s.shell); ReturnPlate(s, s.root);
+    objc_setAssociatedObject(outer, &stateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 void DYYYCommentGlassLayout(UIViewController *inner) {
-    if (!NSThread.isMainThread || ![inner isKindOfClass:innerClass]) return;
+    if (!NSThread.isMainThread || !innerClass || ![inner isKindOfClass:innerClass]) return;
     UIViewController *outer = inner.parentViewController;
     if (![outer isKindOfClass:outerClass]) return;
-    DYYYPanelGlass *s = State(outer);
-    if (s.busy) return;
-    UIView *root = inner.viewIfLoaded;
+    DYYYPanelGlass *s = PrepareInner(inner);
+    if (!s || s.busy) return;
     if (!DYYYGetBool(@"DYYYEnableCommentBlur") || [outer.parentViewController isKindOfClass:nativeFullClass]) {
         DYYYCommentGlassEnd(outer); return;
     }
-    if (!root.window || root.hidden || root.superview != outer.viewIfLoaded || CGRectIsEmpty(root.bounds)) return;
-    UICollectionView *shell = PanelShell(root);
-    if (s && (s.inner != inner || s.root != root || s.shell != shell || !Attached(s))) {
-        DYYYCommentGlassEnd(outer); s = nil;
-    }
-    if (!shell) return;
-    UIVisualEffectView *existing = PanelEffect(root);
-    if (existing && existing != s.effect) { DYYYCommentGlassEnd(outer); return; }
-    if (!s) {
-        s = [DYYYPanelGlass new]; s.outer = outer; s.inner = inner; s.root = root;
-        s.window = root.window; s.host = root.superview; s.shell = shell;
-        s.colors = [NSMapTable weakToStrongObjectsMapTable]; s.cells = [NSHashTable weakObjectsHashTable];
-        objc_setAssociatedObject(outer,&stateKey,s,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-    if (s.expanded && (!DYYYCommentGlassOwnsExpansion(inner,outer) || !SameRect(s.host.bounds,s.hostBounds))) Collapse(s);
+    if (!s.root.window || s.root.hidden || CGRectIsEmpty(s.root.bounds) || !s.shell || s.shell.superview != s.root) return;
+    if (s.expanded && (!DYYYCommentGlassOwnsExpansion(inner, outer) || !SameRect(s.host.bounds, s.hostBounds))) Collapse(s);
+    s.window = s.root.window;
     s.busy = YES;
-    ClearPlate(s,root);
+    ClearPlate(s, s.root);
     float alpha = DYYYGetFloat(@"DYYYCommentBlurTransparent");
-    if (!isfinite(alpha) || alpha <= 0 || alpha > 1) alpha = 0.9f;
-    BOOL dark = [DYYYUtils isDarkMode];
-    if (!existing || !existing.effect || s.alpha != alpha || s.dark != dark) {
-        [DYYYUtils applyBlurEffectToView:root transparency:alpha blurViewTag:999];
-        s.alpha = alpha; s.dark = dark; s.effect = PanelEffect(root);
-        s.effect.userInteractionEnabled = NO;
-    }
-    if (!s.effect) { s.busy = NO; DYYYCommentGlassEnd(outer); return; }
-    if (s.effect != root.subviews.firstObject) [root sendSubviewToBack:s.effect];
-    if (!SameRect(s.effect.frame,root.bounds)) s.effect.frame = root.bounds;
-    ClearPlate(s,shell);
-    UICollectionView *body = s.list;
-    if (!OwnList(s,body) || body.hidden) body = (id)FindBodyView(shell,magicClass,12);
-    if (body) {
-        ReconcileList(s,body);
-        if (s.list == body) for (UICollectionViewCell *c in body.visibleCells) ApplyCell(s,c);
-    }
+    if (!isfinite(alpha) || alpha <= 0 || alpha > 1) alpha = .9f;
+    EnsurePanelEffect(s, alpha, [DYYYUtils isDarkMode]);
+    ClearPlate(s, s.shell);
+    if (s.list && OwnList(s, s.list)) ReconcileList(s, s.list);
     s.busy = NO;
 }
 void DYYYCommentGlassRefresh(UIViewController *outer) {
-    if (!NSThread.isMainThread) return;
+    if (!NSThread.isMainThread || ![outer isKindOfClass:outerClass]) return;
     if (!DYYYGetBool(@"DYYYEnableCommentBlur")) { DYYYCommentGlassEnd(outer); return; }
-    for (UIViewController *vc in outer.childViewControllers) {
-        if ([vc isKindOfClass:innerClass] && vc.viewIfLoaded.window && !vc.viewIfLoaded.hidden) {
-            DYYYCommentGlassLayout(vc); return;
-        }
-    }
+    DYYYPanelGlass *s = State(outer);
+    if (s && s.inner) DYYYCommentGlassLayout(s.inner);
 }
 BOOL DYYYCommentGlassListLayout(UICollectionView *list) {
-    if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") || !list.window) return NO;
-    UIViewController *inner = Owner(list,innerClass);
-    DYYYPanelGlass *s = State(inner.parentViewController);
-    if (!s || !Attached(s) || s.inner != inner || !OwnList(s,list)) return NO;
-    if (!s.busy) ReconcileList(s,list);
-    return list == s.list;
+    if (!NSThread.isMainThread || !list) return NO;
+    DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
+    BOOL active = DYYYGetBoolCached(@"DYYYEnableCommentBlur") && OwnList(s, list);
+    DYYYCommentReplyGlassSetList(list, active);
+    if (!active) return NO;
+    if (!s.busy) ReconcileList(s, list);
+    return YES;
+}
+UIColor *DYYYCommentGlassPanelColorForCell(UICollectionViewCell *cell) {
+    if (!NSThread.isMainThread || !cell || !cellClass || ![cell isKindOfClass:cellClass]) return nil;
+    UICollectionView *list = (id)cell.superview;
+    if (!list || !magicClass || ![list isKindOfClass:magicClass]) return nil;
+    DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
+    if (!OwnList(s, list) || cell.window != s.window) return nil;
+    [s.cells addObject:cell];
+    return PanelColor(s);
 }
 
-static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
-    ((void (*)(id,SEL))origLayout)(cell,cmd);
-    if (!metadataReady || !NSThread.isMainThread) return;
-    UIViewController *inner = Owner(cell,innerClass);
+static void InnerLoaded(UIViewController *inner, SEL cmd) {
+    ((void (*)(id, SEL))origInnerLoaded)(inner, cmd);
+    PrepareInner(inner);
+}
+static void InnerLayout(UIViewController *inner, SEL cmd) {
+    ((void (*)(id, SEL))origInnerLayout)(inner, cmd);
+    DYYYCommentGlassLayout(inner);
+}
+static void InnerSetupCollection(UIViewController *inner, SEL cmd, id collection) {
+    ((void (*)(id, SEL, id))origInnerSetup)(inner, cmd, collection);
+    CaptureShell(PrepareInner(inner), collection);
+}
+static void InnerSectionCreated(UIViewController *inner, SEL cmd, id section, id model) {
+    CaptureSection(PrepareInner(inner), section);
+    ((void (*)(id, SEL, id, id))origInnerSectionCreated)(inner, cmd, section, model);
+    CaptureSection(PrepareInner(inner), section);
+}
+static id SectionItemController(id section, SEL cmd, id tabController, long long index) {
+    DYYYPanelGlass *s = objc_getAssociatedObject(section, &sectionStateKey);
+    long long selected = 0;
+    BOOL bindScope = NSThread.isMainThread && s && s.sectionController == section && tabController &&
+        ReadObject(section, @selector(tabContentViewController)) == tabController &&
+        ReadLongLong(section, @selector(selectedIndex), &selected) && selected == index;
+    id oldState = pendingSectionState, oldSection = pendingSection, oldTab = pendingTab;
+    id oldListController = pendingListController, oldCollection = pendingListCollection;
+    long long oldIndex = pendingTabIndex;
+    if (bindScope) {
+        pendingSectionState = s; pendingSection = section; pendingTab = tabController;
+        pendingTabIndex = index; pendingListController = nil; pendingListCollection = nil;
+    }
+    id result = ((id (*)(id, SEL, id, long long))origSectionItemController)(section, cmd, tabController, index);
+    id capturedController = bindScope ? pendingListController : nil;
+    id capturedCollection = bindScope ? pendingListCollection : nil;
+    if (bindScope) {
+        pendingSectionState = oldState; pendingSection = oldSection; pendingTab = oldTab;
+        pendingListController = oldListController; pendingListCollection = oldCollection; pendingTabIndex = oldIndex;
+    }
+    if (!bindScope || !listClass || ![result isKindOfClass:listClass]) return result;
+    if (s.listController && s.listController != result &&
+        objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
+        ReleaseCells(s);
+        objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ReturnPlate(s, s.list);
+    }
+    s.list = nil; s.listController = result; s.tabController = tabController;
+    s.tabIndex = index; s.hasTabIndex = YES;
+    objc_setAssociatedObject(result, &listControllerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (capturedController == result && capturedCollection) CaptureListCollection(result, capturedCollection);
+    return result;
+}
+static void SectionConfigCell(id section, SEL cmd, id cell, long long index, id model) {
+    ((void (*)(id, SEL, id, long long, id))origSectionConfigCell)(section, cmd, cell, index, model);
+    DYYYPanelGlass *s = objc_getAssociatedObject(section, &sectionStateKey);
+    if (s && s.sectionController == section && bodyClass && [cell isKindOfClass:bodyClass]) s.bodyCell = cell;
+}
+static double SectionHeight(UIViewController *inner, SEL cmd, id section) {
+    double native = ((double (*)(id, SEL, id))origSectionHeight)(inner, cmd, section);
+    if (!NSThread.isMainThread) return native;
     DYYYPanelGlass *s = State(inner.parentViewController);
-    if (s.list && Attached(s) && s.inner == inner && DYYYGetBoolCached(@"DYYYEnableCommentBlur") &&
-        cell.window == s.window && [cell isDescendantOfView:s.list]) ApplyCell(s,cell);
+    if (!s.expanded || s.inner != inner || section != s.sectionController ||
+        !SameSectionBinding(s) || !SameMedia(s) || !Attached(s)) return native;
+    return DYYYCommentGlassSectionHeight(native, s.foldedBody, s.targetBody);
+}
+static void ListSetupCollection(UIViewController *controller, SEL cmd, id collection) {
+    ((void (*)(id, SEL, id))origListSetup)(controller, cmd, collection);
+    if (NSThread.isMainThread && pendingSectionState && pendingSection && [controller isKindOfClass:listClass]) {
+        pendingListController = controller; pendingListCollection = collection; return;
+    }
+    CaptureListCollection(controller, collection);
+}
+static void ListCustomLayoutCollection(UIViewController *controller, SEL cmd, id collection) {
+    ((void (*)(id, SEL, id))origListCustomLayout)(controller, cmd, collection);
+    if (NSThread.isMainThread && pendingSectionState && pendingSection && [controller isKindOfClass:listClass]) {
+        pendingListController = controller; pendingListCollection = collection; return;
+    }
+    CaptureListCollection(controller, collection);
+}
+static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
+    ((void (*)(id, SEL))origCellLayout)(cell, cmd);
+    if (!metadataReady || !NSThread.isMainThread || !cellClass || ![cell isKindOfClass:cellClass]) return;
+    UICollectionView *list = (id)cell.superview;
+    if (!list || !magicClass || ![list isKindOfClass:magicClass]) {
+        DYYYCommentMetadataRelease(cell); return;
+    }
+    DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
+    if (OwnList(s, list) && cell.window == s.window) ApplyCell(s, cell);
     else DYYYCommentMetadataRelease(cell);
 }
 static void CellReuse(UICollectionViewCell *cell, SEL cmd) {
     if (metadataReady && NSThread.isMainThread) {
-        DYYYPanelGlass *s = State(Owner(cell,innerClass).parentViewController);
+        UICollectionView *list = (id)cell.superview;
+        DYYYPanelGlass *s = list && [list isKindOfClass:magicClass] ?
+            objc_getAssociatedObject(list, &listStateKey) : nil;
         [s.cells removeObject:cell];
         DYYYCommentMetadataRelease(cell);
     }
-    ((void (*)(id,SEL))origReuse)(cell,cmd);
+    ((void (*)(id, SEL))origCellReuse)(cell, cmd);
+}
+static void PanelButtonLayout(UIView *button, SEL cmd) {
+    ((void (*)(id, SEL))origButtonLayout)(button, cmd);
+    if (!NSThread.isMainThread || !buttonsClass || ![button isKindOfClass:buttonsClass]) return;
+    DYYYCommentReplyGlassObserveButton((UIButton *)button);
+    UIView *root = button.superview;
+    DYYYPanelGlass *s = root ? objc_getAssociatedObject(root, &rootStateKey) : nil;
+    if (!s || root != s.root) return;
+    NSString *identifier = button.accessibilityIdentifier;
+    if ([identifier isEqualToString:@"CommentPanelMagnifyButton"]) s.magnify = (id)button;
+    else if ([identifier isEqualToString:@"CommentPanelShrinkButton"]) s.shrink = (id)button;
 }
 static DYYYPanelGlass *ForHolder(id holder) {
-    if (!NSThread.isMainThread || !expansionReady) return nil;
+    if (!NSThread.isMainThread || !expansionReady || !holderClass || ![holder isKindOfClass:holderClass]) return nil;
     UIView *root = ReadObject(holder, @selector(view));
-    if (![root isKindOfClass:UIView.class]) return nil;
-    UIViewController *inner = Owner(root,innerClass);
-    DYYYPanelGlass *s = State(inner.parentViewController);
-    return s && s.inner == inner && s.root == root && ReadObject(inner,@selector(viewHolder)) == holder ? s : nil;
+    DYYYPanelGlass *s = root ? objc_getAssociatedObject(root, &rootStateKey) : nil;
+    return s && s.root == root && s.inner.viewIfLoaded == root ? s : nil;
 }
 static void Enter(id holder, SEL cmd) {
     DYYYPanelGlass *s = ForHolder(holder);
     if (s && !s.busy && (s.expanded || Expand(s))) return;
-    ((void (*)(id,SEL))origEnter)(holder,cmd);
+    ((void (*)(id, SEL))origEnter)(holder, cmd);
 }
 static void Exit(id holder, SEL cmd) {
     DYYYPanelGlass *s = ForHolder(holder);
-    if (s.expanded && !s.busy) { Collapse(s); return; }
-    ((void (*)(id,SEL))origExit)(holder,cmd);
+    if (s && s.expanded && !s.busy) { Collapse(s); return; }
+    ((void (*)(id, SEL))origExit)(holder, cmd);
 }
 static void Close(id holder, SEL cmd) {
     DYYYPanelGlass *s = ForHolder(holder);
-    if (s.expanded && !s.busy) Collapse(s);
-    ((void (*)(id,SEL))origClose)(holder,cmd);
+    if (s && s.expanded && !s.busy) Collapse(s);
+    ((void (*)(id, SEL))origClose)(holder, cmd);
 }
-static double SectionHeight(UIViewController *inner, SEL cmd, id section) {
-    double native = ((double (*)(id,SEL,id))origHeight)(inner,cmd,section);
-    if (!NSThread.isMainThread || ![section isKindOfClass:NSClassFromString(@"AWETabContainerSectionController")]) return native;
-    DYYYPanelGlass *s = State(inner.parentViewController);
-    if (!s.expanded || s.inner != inner || !SameMedia(s) || !Attached(s)) return native;
-    return DYYYCommentGlassSectionHeight(native,s.foldedBody,s.targetBody);
-}
-static BOOL Install(Class c, const char *key, const char *sel, const char *abi, IMP replacement, IMP *old) {
-    DYYYRuntimeHookRequest req = {key,c,sel_registerName(sel),NO,replacement,&abi,1,old};
-    return c && DYYYInstallRuntimeHook(req).status == DYYYRuntimeHookInstallStatusInstalled && *old;
+static BOOL Install(Class cls, const char *key, const char *selector, const char *abi,
+                    IMP replacement, IMP *original) {
+    DYYYRuntimeHookRequest request = {key, cls, sel_registerName(selector), NO,
+                                      replacement, &abi, 1, original};
+    return cls && DYYYInstallRuntimeHook(request).status == DYYYRuntimeHookInstallStatusInstalled && *original;
 }
 void DYYYCommentGlassInstall(void) {
     innerClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
@@ -369,17 +522,39 @@ void DYYYCommentGlassInstall(void) {
     cellClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentNewCell");
     magicClass = NSClassFromString(@"AWEListKitMagicCollectionView");
     nativeFullClass = NSClassFromString(@"AWECommentFullScreenContainerViewController");
-    tabListClass = NSClassFromString(@"AWEListKitTabContentCollectionView");
-    bodyClass = NSClassFromString(@"AWETabContainerSectionCell");
     buttonsClass = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseButton");
-    Class holder = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewHolder");
-    const char *v = "v16@0:8";
-    metadataReady = Install(cellClass,"comment.glass.reuse","prepareForReuse",v,(IMP)CellReuse,&origReuse) &&
-                    Install(cellClass,"comment.glass.cell","layoutSubviews",v,(IMP)CellLayout,&origLayout);
-    // Do not intercept entry unless both the height and all exits are usable.
-    expansionReady = nativeFullClass && bodyClass && tabListClass && buttonsClass &&
-        Install(innerClass,"comment.glass.body","heightForSectionController:","d24@0:8@16",(IMP)SectionHeight,&origHeight) &&
-        Install(holder,"comment.glass.exit","exitFullScreen",v,(IMP)Exit,&origExit) &&
-        Install(holder,"comment.glass.close","closeBtnClicked",v,(IMP)Close,&origClose) &&
-        Install(holder,"comment.glass.enter","enterFullScreen",v,(IMP)Enter,&origEnter);
+    bodyClass = NSClassFromString(@"AWETabContainerSectionCell");
+    sectionClass = NSClassFromString(@"AWETabContainerSectionController");
+    holderClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewHolder");
+    const char *v16 = "v16@0:8", *v24 = "v24@0:8@16";
+    const char *v32 = "v32@0:8@16@24", *v40 = "v40@0:8@16q24@32";
+    BOOL innerReady =
+        Install(innerClass, "comment.glass.inner.loaded", "viewDidLoad", v16, (IMP)InnerLoaded, &origInnerLoaded) &&
+        Install(innerClass, "comment.glass.inner.layout", "viewDidLayoutSubviews", v16, (IMP)InnerLayout, &origInnerLayout) &&
+        Install(innerClass, "comment.glass.inner.setup", "setupCollectionView:", v24, (IMP)InnerSetupCollection, &origInnerSetup) &&
+        Install(innerClass, "comment.glass.inner.section", "dataSourceDidCreateSectionController:forSectionViewModel:", v32,
+                (IMP)InnerSectionCreated, &origInnerSectionCreated);
+    BOOL sectionItem = Install(sectionClass, "comment.glass.section.item", "itemViewControllerForTabContentViewController:atIndex:",
+                               "@32@0:8@16q24", (IMP)SectionItemController, &origSectionItemController);
+    BOOL sectionCell = Install(sectionClass, "comment.glass.section.cell", "configCell:index:model:", v40,
+                               (IMP)SectionConfigCell, &origSectionConfigCell);
+    BOOL listSetup = Install(listClass, "comment.glass.list.setup", "setupCollectionView:", v24,
+                             (IMP)ListSetupCollection, &origListSetup);
+    BOOL listCustom = Install(listClass, "comment.glass.list.custom", "customLayoutCollectionView:", v24,
+                              (IMP)ListCustomLayoutCollection, &origListCustomLayout);
+    metadataReady = Install(cellClass, "comment.glass.cell.layout", "layoutSubviews", v16,
+                            (IMP)CellLayout, &origCellLayout) &&
+                    Install(cellClass, "comment.glass.cell.reuse", "prepareForReuse", v16,
+                            (IMP)CellReuse, &origCellReuse);
+    BOOL buttonReady = Install(buttonsClass, "comment.glass.button.layout", "layoutSubviews", v16,
+                               (IMP)PanelButtonLayout, &origButtonLayout);
+    expansionReady = innerReady && sectionItem && sectionCell && (listSetup || listCustom) && metadataReady &&
+        buttonReady && nativeFullClass && bodyClass && sectionClass &&
+        Install(innerClass, "comment.glass.body.height", "heightForSectionController:", "d24@0:8@16",
+                (IMP)SectionHeight, &origSectionHeight) &&
+        Install(holderClass, "comment.glass.exit", "exitFullScreen", v16, (IMP)Exit, &origExit) &&
+        Install(holderClass, "comment.glass.close", "closeBtnClicked", v16, (IMP)Close, &origClose) &&
+        Install(holderClass, "comment.glass.enter", "enterFullScreen", v16, (IMP)Enter, &origEnter);
+    if (innerReady && buttonReady && (listSetup || listCustom))
+        DYYYCommentReplyGlassInstall();
 }
