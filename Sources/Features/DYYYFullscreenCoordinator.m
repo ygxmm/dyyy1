@@ -1089,6 +1089,42 @@
         @try { host.frame = target; } @finally { state.applying = NO; }
     }
 }
++ (void)detailPageDidAppear:(UIViewController *)controller {
+    if (![NSThread isMainThread] || !controller || !DYYYGetBool(@"DYYYEnableFullScreen") ||
+        ![self usesDetailLayoutForController:controller]) return;
+    UIView *page = controller.viewIfLoaded;
+    UIWindow *window = page.window;
+    if (!page || !window || [self hasCommentInWindow:window]) return;
+
+    SEL currentCellSelector = NSSelectorFromString(@"currentCell");
+    if (![controller respondsToSelector:currentCellSelector]) return;
+    id (*currentCellGetter)(id, SEL) = (id (*)(id, SEL))[controller methodForSelector:currentCellSelector];
+    id cell = currentCellGetter(controller, currentCellSelector);
+    if (![cell isKindOfClass:[UITableViewCell class]]) return;
+
+    SEL cellControllerSelector = NSSelectorFromString(@"viewController");
+    if (![cell respondsToSelector:cellControllerSelector]) return;
+    id (*cellControllerGetter)(id, SEL) = (id (*)(id, SEL))[cell methodForSelector:cellControllerSelector];
+    UIViewController *detailCell = cellControllerGetter(cell, cellControllerSelector);
+    if (![detailCell isKindOfClass:[UIViewController class]] || detailCell.viewIfLoaded.window != window) return;
+
+    id interaction = [detailCell respondsToSelector:@selector(interactionController)] ?
+        [(AWEAwemeDetailCellViewController *)detailCell interactionController] : nil;
+    for (NSString *name in @[@"isCommentVCShowing", @"isCommentListShowing"]) {
+        SEL selector = NSSelectorFromString(name);
+        if (![interaction respondsToSelector:selector]) continue;
+        BOOL (*showing)(id, SEL) = (BOOL (*)(id, SEL))[interaction methodForSelector:selector];
+        if (showing(interaction, selector)) return;
+    }
+
+    // 复用详情 cell 已有的直接播放子控制器入口；不遍历视图树，也不直接写播放器 frame。
+    for (UIViewController *child in detailCell.childViewControllers) {
+        NSString *className = NSStringFromClass(child.class);
+        if (![className containsString:@"Merge"] && ![className containsString:@"PlayVideoViewController"]) continue;
+        if (child.viewIfLoaded.window != window) continue;
+        [self layoutDetailVideoContainer:child];
+    }
+}
 + (void)layoutDetailVideoContainer:(UIViewController *)controller {
     if (![NSThread isMainThread] || ![self isDetailVideoContainerController:controller]) return;
     [self layoutPlayerContainer:controller];

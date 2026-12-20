@@ -17227,6 +17227,7 @@ static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
 
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
+    [DYYYFullscreenCoordinator detailPageDidAppear:self];
 }
 
 - (void)viewWillAppear:(BOOL)animated {

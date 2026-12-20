@@ -70,4 +70,24 @@ for key in ('boundsForMediaHost:', 'centerForMediaHost:', 'frameForInteractionVi
     check('keepsMediaHostFullscreen' in setter and 'yieldMediaHost:' not in setter and
           'state.nativeHostFrame =' in setter and 'state.fullscreenHostFrame' in setter,
           '原生 ' + key + ' 仅为布局提案，存最新原生基线，不取消已生效全屏')
-print('media host owner checks: 14 passed')
+appeared = method(SOURCE, '+ (void)detailPageDidAppear:')
+page = re.search(r'^%hook AWEAwemeDetailTableViewController\s*$(.*?)^%end\s*$', XM, re.M | re.S)
+check('+ (void)detailPageDidAppear:(UIViewController *)controller;' in HEADER and appeared and page and
+      re.search(r'- \(void\)viewDidAppear:\(BOOL\)animated\s*\{\s*%orig;\s*'
+                r'\[DYYYFullscreenCoordinator detailPageDidAppear:self\];\s*\}', page.group(1)) and
+      XM.count('detailPageDidAppear:self') == 1,
+      '详情首开只在已有页面出现回调的原生实现之后交接一次')
+check(all(term in appeared for term in ('isMainThread', 'DYYYEnableFullScreen', 'usesDetailLayoutForController:',
+      'currentCell', 'viewController', 'childViewControllers', 'viewIfLoaded', 'hasCommentInWindow:',
+      'interactionController', 'isCommentVCShowing', 'isCommentListShowing', 'layoutDetailVideoContainer:child')),
+      '只接受同窗当前作品的直接视频子控制器，排除关态和评论')
+check('child.viewIfLoaded.window != window' in appeared and
+      'containsString:@"Merge"' in appeared and
+      'containsString:@"PlayVideoViewController"' in appeared and
+      appeared.count('[self layoutDetailVideoContainer:child]') == 1,
+      '显示完成后复用现有详情容器入口，不改播放器自身 frame')
+check(not any(term in appeared for term in ('UIScreen', '792', '852', '60.0', 'dispatch_',
+      'subviews', 'layoutIfNeeded', 'setNeedsLayout', 'TTPlayerView', 'applyMediaHost:',
+      'setFrame:', '.frame =', '.bounds =', '.center =', 'clipsToBounds =')),
+      '出现回调不写尺寸、不重排分页、不扫视图树')
+print('media host owner checks: 18 passed')
