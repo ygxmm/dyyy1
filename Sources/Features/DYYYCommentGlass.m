@@ -16,7 +16,7 @@
 static Class innerClass, outerClass, listClass, cellClass, magicClass;
 static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass;
 static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey;
-static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerSectionCreated;
+static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerCustom, origInnerSectionCreated;
 static IMP origSectionItemController, origSectionConfigCell, origSectionHeight;
 static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origButtonLayout;
 static IMP origEnter, origExit, origClose;
@@ -389,6 +389,10 @@ static void InnerSetupCollection(UIViewController *inner, SEL cmd, id collection
     ((void (*)(id, SEL, id))origInnerSetup)(inner, cmd, collection);
     CaptureShell(PrepareInner(inner), collection);
 }
+static void InnerCustomLayoutCollection(UIViewController *inner, SEL cmd, id collection) {
+    ((void (*)(id, SEL, id))origInnerCustom)(inner, cmd, collection);
+    CaptureShell(PrepareInner(inner), collection);
+}
 static void InnerSectionCreated(UIViewController *inner, SEL cmd, id section, id model) {
     CaptureSection(PrepareInner(inner), section);
     ((void (*)(id, SEL, id, id))origInnerSectionCreated)(inner, cmd, section, model);
@@ -532,6 +536,8 @@ void DYYYCommentGlassInstall(void) {
         Install(innerClass, "comment.glass.inner.loaded", "viewDidLoad", v16, (IMP)InnerLoaded, &origInnerLoaded) &&
         Install(innerClass, "comment.glass.inner.layout", "viewDidLayoutSubviews", v16, (IMP)InnerLayout, &origInnerLayout) &&
         Install(innerClass, "comment.glass.inner.setup", "setupCollectionView:", v24, (IMP)InnerSetupCollection, &origInnerSetup) &&
+        Install(innerClass, "comment.glass.inner.custom", "customLayoutCollectionView:", v24,
+                (IMP)InnerCustomLayoutCollection, &origInnerCustom) &&
         Install(innerClass, "comment.glass.inner.section", "dataSourceDidCreateSectionController:forSectionViewModel:", v32,
                 (IMP)InnerSectionCreated, &origInnerSectionCreated);
     BOOL sectionItem = Install(sectionClass, "comment.glass.section.item", "itemViewControllerForTabContentViewController:atIndex:",

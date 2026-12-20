@@ -64,11 +64,16 @@ class Panel(unittest.TestCase):
         setup = G[G.index('static void ListSetupCollection'):G.index('static void CellLayout')]
         self.assertEqual(setup.count('origListSetup)('), 1)
         self.assertEqual(setup.count('origListCustomLayout)('), 1)
-        for name, original in (('InnerLayout', 'origInnerLayout'), ('CellLayout', 'origCellLayout'),
+        for name, original in (('InnerLayout', 'origInnerLayout'), ('InnerCustomLayoutCollection', 'origInnerCustom'),
+                               ('CellLayout', 'origCellLayout'),
                                ('CellReuse', 'origCellReuse'), ('PanelButtonLayout', 'origButtonLayout')):
             body = G[G.index('static void '+name):]
             body = body[:body.index('\n}')+2]
             self.assertEqual(body.count(original+')('), 1, name)
+        custom = G[G.index('static void InnerCustomLayoutCollection'):G.index('static void InnerSectionCreated')]
+        self.assertEqual(custom.count('origInnerCustom)('), 1)
+        self.assertLess(custom.index('origInnerCustom)('), custom.index('CaptureShell(PrepareInner(inner), collection)'))
+        self.assertIn('Install(innerClass, "comment.glass.inner.custom", "customLayoutCollectionView:"', G)
         self.assertIn('for (UICollectionViewCell *cell in s.cells.allObjects)', G)
         self.assertIn('only the plugin\'s own registration table', G)
 
