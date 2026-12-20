@@ -15,7 +15,7 @@
 // tree walk, responder walk, child-controller search, or visible-cell scan.
 static Class innerClass, outerClass, listClass, cellClass, magicClass;
 static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass;
-static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey;
+static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey, cellOwnerStateKey;
 static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerCustom, origInnerSectionCreated;
 static IMP origSectionItemController, origSectionConfigCell, origSectionHeight;
 static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origButtonLayout;
@@ -38,6 +38,7 @@ static long long pendingTabIndex;
 @property(nonatomic, weak) UIVisualEffectView *effect;
 @property(nonatomic, weak) UIView *overlay;
 @property(nonatomic, strong) NSMapTable<UIView *, UIColor *> *colors;
+@property(nonatomic, strong) NSMapTable<UIView *, NSNumber *> *opaqueValues, *layerOpaqueValues;
 @property(nonatomic, strong) NSHashTable<UICollectionViewCell *> *cells;
 @property(nonatomic, weak) id model;
 @property(nonatomic, copy) NSString *item;
@@ -89,10 +90,11 @@ static BOOL SameMedia(DYYYPanelGlass *s) {
            ReadObject(s.player, @selector(model)) == s.model &&
            [s.item isEqual:ReadObject(s.model, @selector(itemID))];
 }
+static void ReleaseOwnedCell(DYYYPanelGlass *s, UICollectionViewCell *cell);
 static void ReleaseCells(DYYYPanelGlass *s) {
     if (!s || !s.cells) return;
     // This is only the plugin's own registration table, not a UIKit view scan.
-    for (UICollectionViewCell *cell in s.cells.allObjects) DYYYCommentMetadataRelease(cell);
+    for (UICollectionViewCell *cell in s.cells.allObjects) ReleaseOwnedCell(s, cell);
     [s.cells removeAllObjects];
 }
 static UIColor *PanelColor(DYYYPanelGlass *s) {
@@ -111,6 +113,45 @@ static void ReturnPlate(DYYYPanelGlass *s, UIView *view) {
     UIColor *native = [s.colors objectForKey:view];
     [s.colors removeObjectForKey:view];
     if (native && Clear(view.backgroundColor)) view.backgroundColor = native;
+}
+static void ClearCellPlate(DYYYPanelGlass *s, UIView *view) {
+    if (!s || !view) return;
+    ClearPlate(s, view);
+    if (view.opaque) {
+        if (![s.opaqueValues objectForKey:view]) [s.opaqueValues setObject:@(view.opaque) forKey:view];
+        view.opaque = NO;
+    }
+    if (view.layer.opaque) {
+        if (![s.layerOpaqueValues objectForKey:view]) [s.layerOpaqueValues setObject:@(view.layer.opaque) forKey:view];
+        view.layer.opaque = NO;
+    }
+}
+static void ReturnCellPlate(DYYYPanelGlass *s, UIView *view) {
+    if (!s || !view) return;
+    ReturnPlate(s, view);
+    NSNumber *nativeOpaque = [s.opaqueValues objectForKey:view];
+    [s.opaqueValues removeObjectForKey:view];
+    if (nativeOpaque && !view.opaque) view.opaque = nativeOpaque.boolValue;
+    NSNumber *nativeLayerOpaque = [s.layerOpaqueValues objectForKey:view];
+    [s.layerOpaqueValues removeObjectForKey:view];
+    if (nativeLayerOpaque && !view.layer.opaque) view.layer.opaque = nativeLayerOpaque.boolValue;
+}
+static void ReleaseOwnedCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    if (!s || !cell) return;
+    DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+    [s.cells removeObject:cell];
+    if (owner && owner != s) return;
+    ReturnCellPlate(s, cell);
+    ReturnCellPlate(s, cell.contentView);
+    if (owner == s) objc_setAssociatedObject(cell, &cellOwnerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    DYYYCommentMetadataRelease(cell);
+}
+static void TrackCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    if (!s || !cell) return;
+    DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+    if (owner && owner != s) ReleaseOwnedCell(owner, cell);
+    objc_setAssociatedObject(cell, &cellOwnerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [s.cells addObject:cell];
 }
 static BOOL OwnList(DYYYPanelGlass *s, UICollectionView *list) {
     if (!s || !list || !magicClass || ![list isKindOfClass:magicClass] || s.list != list ||
@@ -169,7 +210,10 @@ static DYYYPanelGlass *PrepareInner(UIViewController *inner) {
               (s.window && root.window && s.window != root.window))) { DYYYCommentGlassEnd(outer); s = nil; }
     if (!s) {
         s = [DYYYPanelGlass new]; s.outer = outer; s.inner = inner; s.root = root; s.host = root.superview;
-        s.colors = [NSMapTable weakToStrongObjectsMapTable]; s.cells = [NSHashTable weakObjectsHashTable];
+        s.colors = [NSMapTable weakToStrongObjectsMapTable];
+        s.opaqueValues = [NSMapTable weakToStrongObjectsMapTable];
+        s.layerOpaqueValues = [NSMapTable weakToStrongObjectsMapTable];
+        s.cells = [NSHashTable weakObjectsHashTable];
         objc_setAssociatedObject(outer, &stateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     objc_setAssociatedObject(root, &rootStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -195,11 +239,15 @@ static void CaptureListCollection(UIViewController *controller, id candidate) {
 static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     if (!s || !cellClass || ![cell isKindOfClass:cellClass] || !OwnList(s, s.list) ||
         cell.superview != s.list || cell.window != s.window) return;
-    UIColor *color = PanelColor(s);
-    if (color && CGColorGetAlpha(color.CGColor) >= .99) {
-        [s.cells addObject:cell];
-        DYYYCommentMetadataApply(cell, color);
+    if (!DYYYGetBoolCached(@"DYYYEnableCommentBlur")) {
+        if (objc_getAssociatedObject(cell, &cellOwnerStateKey) == s) ReleaseOwnedCell(s, cell);
+        return;
     }
+    TrackCell(s, cell);
+    ClearCellPlate(s, cell);
+    ClearCellPlate(s, cell.contentView);
+    UIColor *color = PanelColor(s);
+    if (color && CGColorGetAlpha(color.CGColor) >= .99) DYYYCommentMetadataApply(cell, color);
 }
 
 static void EnsurePanelEffect(DYYYPanelGlass *s, float alpha, BOOL dark) {
@@ -368,12 +416,13 @@ BOOL DYYYCommentGlassListLayout(UICollectionView *list) {
     return YES;
 }
 UIColor *DYYYCommentGlassPanelColorForCell(UICollectionViewCell *cell) {
-    if (!NSThread.isMainThread || !cell || !cellClass || ![cell isKindOfClass:cellClass]) return nil;
+    if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") ||
+        !cell || !cellClass || ![cell isKindOfClass:cellClass]) return nil;
     UICollectionView *list = (id)cell.superview;
     if (!list || !magicClass || ![list isKindOfClass:magicClass]) return nil;
     DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
     if (!OwnList(s, list) || cell.window != s.window) return nil;
-    [s.cells addObject:cell];
+    TrackCell(s, cell);
     return PanelColor(s);
 }
 
@@ -463,21 +512,28 @@ static void ListCustomLayoutCollection(UIViewController *controller, SEL cmd, id
 static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
     ((void (*)(id, SEL))origCellLayout)(cell, cmd);
     if (!metadataReady || !NSThread.isMainThread || !cellClass || ![cell isKindOfClass:cellClass]) return;
+    DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
     UICollectionView *list = (id)cell.superview;
     if (!list || !magicClass || ![list isKindOfClass:magicClass]) {
-        DYYYCommentMetadataRelease(cell); return;
+        if (owner) ReleaseOwnedCell(owner, cell);
+        else DYYYCommentMetadataRelease(cell);
+        return;
     }
     DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
     if (OwnList(s, list) && cell.window == s.window) ApplyCell(s, cell);
+    else if (owner) ReleaseOwnedCell(owner, cell);
     else DYYYCommentMetadataRelease(cell);
 }
 static void CellReuse(UICollectionViewCell *cell, SEL cmd) {
     if (metadataReady && NSThread.isMainThread) {
-        UICollectionView *list = (id)cell.superview;
-        DYYYPanelGlass *s = list && [list isKindOfClass:magicClass] ?
-            objc_getAssociatedObject(list, &listStateKey) : nil;
-        [s.cells removeObject:cell];
-        DYYYCommentMetadataRelease(cell);
+        DYYYPanelGlass *s = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+        if (!s) {
+            UICollectionView *list = (id)cell.superview;
+            s = list && magicClass && [list isKindOfClass:magicClass] ?
+                objc_getAssociatedObject(list, &listStateKey) : nil;
+        }
+        if (s) ReleaseOwnedCell(s, cell);
+        else DYYYCommentMetadataRelease(cell);
     }
     ((void (*)(id, SEL))origCellReuse)(cell, cmd);
 }
