@@ -409,7 +409,7 @@ void DYYYCommentReplyGlassInstall(void) {
     gDYYYReplyFooterClass = footer;
     gDYYYReplyMagicListClass = magicList;
     gDYYYReplyInteractionButtonClass = button;
-    gDYYYReplyEntryList();
+    DYYYReplyEntryList();
     gDYYYReplyInstalled = YES;
 }
 
