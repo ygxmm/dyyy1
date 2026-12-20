@@ -159,3 +159,26 @@ void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelCo
     if (state.labels.count == 0)
         objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+void DYYYCommentMetadataSuspend(UICollectionViewCell *cell) {
+    // Same-page reopen keeps the exact cells and their labels, so a destructive
+    // release would leave the replayed ApplyCell with no registration at all.
+    // Restore only values this plugin still owns and drop every baseline flag
+    // so the next Apply can capture the current native matching panel color.
+    if (!NSThread.isMainThread || !DYYYCommentMetadataIsSupportedCell(cell)) return;
+    DYYYCommentMetadataCellState *state = DYYYCommentMetadataStateForCell(cell);
+    if (!state) return;
+    for (DYYYCommentMetadataLabelState *entry in [state.labels copy]) {
+        UILabel *label = entry.label;
+        if (!label || label.superview != cell.contentView || !DYYYCommentMetadataIsSupportedLabel(label)) {
+            [state.labels removeObjectIdenticalTo:entry]; continue;
+        }
+        DYYYCommentMetadataRestoreLabel(label, cell, entry);
+        entry.captured = NO;
+        entry.ownsBackgroundColor = NO;
+        entry.ownsOpaque = NO;
+        entry.ownsLayerOpaque = NO;
+        entry.nativeBackgroundColor = nil;
+    }
+    if (state.labels.count == 0)
+        objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}

@@ -4,3 +4,4 @@
 FOUNDATION_EXPORT void DYYYCommentMetadataObserveLabel(UILabel *label);
 FOUNDATION_EXPORT void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelColor);
 FOUNDATION_EXPORT void DYYYCommentMetadataRelease(UICollectionViewCell *cell);
+FOUNDATION_EXPORT void DYYYCommentMetadataSuspend(UICollectionViewCell *cell);

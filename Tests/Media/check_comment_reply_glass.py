@@ -13,12 +13,24 @@ MAKEFILE = (ROOT / "Makefile").read_text()
 RUNNER = (ROOT / "Tests/Media/run_media_tests.sh").read_text()
 
 
+def enclosing_function(text, token):
+    """Return the C function body that contains the first occurrence of token."""
+    position = text.index(token)
+    start = text.rfind("\nstatic ", 0, position)
+    if start < 0:
+        start = text.rfind("\nvoid ", 0, position)
+    start = start + 1 if start >= 0 else 0
+    end = text.index("\n}", position) + 2
+    return text[start:end]
+
+
 class ReplyGlassContractTests(unittest.TestCase):
-    def test_public_header_exports_install_list_and_observer(self):
+    def test_public_header_exports_install_list_observer_and_suspend(self):
         self.assertIn("DYYYCommentReplyGlassInstall(void)", HEADER)
         self.assertIn("DYYYCommentReplyGlassSetList(UICollectionView *list, BOOL active)", HEADER)
         self.assertIn("DYYYCommentReplyGlassObserveButton(UIButton *button)", HEADER)
-        self.assertEqual(HEADER.count("FOUNDATION_EXPORT"), 3)
+        self.assertIn("DYYYCommentReplyGlassSuspendList(UICollectionView *list)", HEADER)
+        self.assertEqual(HEADER.count("FOUNDATION_EXPORT"), 4)
 
     def test_no_private_ivar_or_view_tree_fallback(self):
         for forbidden in (
@@ -90,25 +102,89 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn("DYYYReplyDropOtherLabelsForBaseFooter", SOURCE)
         self.assertIn("DYYYReplyDropEntriesForButton(button)", SOURCE)
 
-    def test_active_list_is_exact_capture_and_disable_cleans(self):
-        capture = GLASS[GLASS.index("static void CaptureListCollection"):
-                        GLASS.index("static void ApplyCell")]
-        self.assertIn("OwnList(s, list)", capture)
-        self.assertIn("DYYYCommentReplyGlassSetList(list, active)", capture)
+    def test_active_list_binding_and_teardown_stay_exact(self):
+        bind = enclosing_function(GLASS, "DYYYCommentReplyGlassSetList(list, active)")
+        self.assertIn("OwnList(s, list)", bind)
+        self.assertLess(bind.index("BOOL active ="),
+                        bind.index("DYYYCommentReplyGlassSetList(list, active)"))
         list_layout = GLASS[GLASS.index("BOOL DYYYCommentGlassListLayout"):
                             GLASS.index("UIColor *DYYYCommentGlassPanelColorForCell")]
-        self.assertLess(list_layout.index("DYYYCommentReplyGlassSetList(list, active)"),
-                        list_layout.index("if (!active) return NO"))
+        self.assertIn("BOOL active = DYYYGetBoolCached(@\"DYYYEnableCommentBlur\") && OwnList(s, list)",
+                      list_layout)
+        self.assertIn("if (!active)", list_layout)
+        self.assertIn("ReleaseListPlates(s)", list_layout)
+        inactive = list_layout[list_layout.index("if (!active)"):]
+        self.assertLess(inactive.index("ReleaseListPlates(s)"),
+                        inactive.index("return NO"))
         end = GLASS[GLASS.index("void DYYYCommentGlassEnd"):
                     GLASS.index("void DYYYCommentGlassLayout")]
-        self.assertLess(end.index("DYYYCommentReplyGlassSetList(nil, NO)"),
-                        end.index("ReleaseCells(s)"))
-        setter = SOURCE[SOURCE.index("void DYYYCommentReplyGlassSetList"):]
+        suspend = GLASS[GLASS.index("static void SuspendList(DYYYPanelGlass *s) {"):
+                         GLASS.index("static void ReconcileList")]
+        self.assertIn("ReleaseListPlates(s)", suspend)
+        release = GLASS[GLASS.index("static void ReleaseListPlates(DYYYPanelGlass *s) {"):
+                         GLASS.index("static void SuspendList(DYYYPanelGlass *s) {")]
+        self.assertIn("SuspendCells(s)", release)
+        self.assertIn("DYYYCommentReplyGlassSuspendList(list)", release)
+        self.assertIn("objc_setAssociatedObject(list, &listStateKey, nil", suspend)
+        self.assertIn("objc_setAssociatedObject(s.listController, &listControllerStateKey, nil", suspend)
+        self.assertLess(end.index("SuspendList(s)"), end.index("if (s.effect.superview"))
+        teardown = GLASS[GLASS.index("static void DetachList(DYYYPanelGlass *s) {"):
+                         GLASS.index("static void CaptureSection")]
+        self.assertIn("ReleaseCells(s)", teardown)
+        self.assertIn("DYYYCommentReplyGlassSetList(list, NO)", teardown)
+        self.assertLess(teardown.index("ReleaseCells(s)"),
+                        teardown.index("DYYYCommentReplyGlassSetList(list, NO)"))
+        self.assertIn("objc_setAssociatedObject(list, &listStateKey, nil", teardown)
+        self.assertIn("ReturnPlate(s, list)", teardown)
+
+    def test_setlist_rejects_invalid_and_releases_other_lists(self):
+        setter = SOURCE[SOURCE.index("void DYYYCommentReplyGlassSetList"):
+                        SOURCE.index("void DYYYCommentReplyGlassSuspendList")]
         for token in ("if (!validList)", "gDYYYReplyActive = NO",
                       "gDYYYReplyBoundList = nil", "previous != list",
                       "DYYYReplyDropEntriesNotForList(list)",
                       "DYYYReplyReconcileBoundList(list)", "@finally"):
             self.assertIn(token, setter)
+        self.assertLess(setter.index("gDYYYReplyActive = NO"),
+                        setter.index("DYYYReplyReconcileBoundList(list)"))
+
+    def test_suspend_restores_owned_labels_and_retains_same_list_entries(self):
+        suspend = SOURCE[SOURCE.index("void DYYYCommentReplyGlassSuspendList(UICollectionView *list) {"):]
+        for token in (
+            "if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy) return;",
+            "![list isKindOfClass:gDYYYReplyMagicListClass]) return;",
+            "if (!gDYYYReplyActive || gDYYYReplyBoundList != list) return;",
+            "if (entry.list != list) continue;",
+            "DYYYReplyCanRestore(entry)",
+            "entry.label.backgroundColor = entry.nativeBackgroundColor;",
+            "entry.applied = NO;",
+            "entry.appliedClearColor = nil;",
+            "gDYYYReplyActive = NO;",
+            "gDYYYReplyBoundList = list;",
+            "@finally",
+        ):
+            self.assertIn(token, suspend)
+        self.assertNotIn("DYYYReplyReleaseAllEntries", suspend)
+        self.assertNotIn("gDYYYReplyBoundList = nil", suspend)
+        self.assertNotIn("removeObjectIdenticalTo", suspend)
+        self.assertLess(suspend.index("DYYYReplyCanRestore(entry)"),
+                        suspend.index("entry.label.backgroundColor = entry.nativeBackgroundColor;"))
+        self.assertLess(suspend.index("entry.applied = NO;"), suspend.index("gDYYYReplyActive = NO;"))
+
+    def test_reactivation_reapplies_only_retained_same_list_entries(self):
+        setter = SOURCE[SOURCE.index("void DYYYCommentReplyGlassSetList"):
+                        SOURCE.index("void DYYYCommentReplyGlassSuspendList")]
+        branch = setter[setter.index("} else if (!gDYYYReplyActive) {"):]
+        self.assertIn("DYYYReplyDropEntriesNotForList(list);", branch)
+        self.assertLess(setter.index("DYYYReplyDropEntriesNotForList(list)"),
+                        setter.index("gDYYYReplyActive = YES;"))
+        self.assertLess(setter.index("gDYYYReplyActive = YES;"),
+                        setter.index("DYYYReplyReconcileBoundList(list);"))
+        reconcile = SOURCE[SOURCE.index("static void DYYYReplyReconcileEntry"):
+                           SOURCE.index("static void DYYYReplyHandleObservedButton")]
+        self.assertIn("entry.list != list", reconcile)
+        self.assertIn("if (entry.applied) {", reconcile)
+        self.assertIn("DYYYReplyApplyEntry(entry, list);", reconcile)
 
     def test_module_build_and_contract_test_registered(self):
         self.assertEqual(MAKEFILE.count("Sources/Features/DYYYCommentReplyGlass.m"), 1)
@@ -125,6 +201,28 @@ class ReplyGlassStateModelTests(unittest.TestCase):
         self.applied = False
         self.native = "dark"
         self.current = "dark"
+        self.active = False
+        self.bound = None
+        self.entries = []
+
+    def suspend(self):
+        if self.applied and self.current == "plugin-clear":
+            self.current = self.native
+        self.applied = False
+        self.active = False
+
+    def set_list(self, list_id, active):
+        if not active:
+            self.suspend()
+            self.entries = []
+            self.bound = None
+            return
+        if not self.active:
+            self.entries = [item for item in self.entries if item == list_id]
+        self.bound = list_id
+        self.active = True
+        if self.bound in self.entries and not self.applied and self.current == self.native:
+            self.apply()
 
     def apply(self):
         self.applied = True
@@ -158,6 +256,45 @@ class ReplyGlassStateModelTests(unittest.TestCase):
         other_list = "list-B"
         active_list = "list-A"
         self.assertNotEqual(other_list, active_list)
+        self.assertFalse(self.applied)
+
+    def test_suspend_keeps_candidate_and_same_list_reactivation_reapplies(self):
+        self.entries.append("list-A")
+        self.set_list("list-A", True)
+        self.assertTrue(self.applied)
+        self.suspend()
+        self.assertFalse(self.applied)
+        self.assertEqual(self.current, "dark")
+        self.assertEqual(self.bound, "list-A")
+        self.assertIn("list-A", self.entries)
+        self.set_list("list-A", True)
+        self.assertTrue(self.applied)
+        self.assertEqual(self.current, "plugin-clear")
+
+    def test_suspend_does_not_carry_candidates_to_another_list(self):
+        self.entries.append("list-A")
+        self.set_list("list-A", True)
+        self.suspend()
+        self.set_list("list-B", True)
+        self.assertNotIn("list-A", self.entries)
+        self.assertEqual(self.current, "dark")
+        self.assertFalse(self.applied)
+
+    def test_disable_after_suspend_clears_bound_list(self):
+        self.entries.append("list-A")
+        self.set_list("list-A", True)
+        self.suspend()
+        self.set_list(None, False)
+        self.assertEqual(self.entries, [])
+        self.assertIsNone(self.bound)
+        self.assertFalse(self.active)
+
+    def test_suspend_never_overwrites_native_rewrite(self):
+        self.entries.append("list-A")
+        self.set_list("list-A", True)
+        self.current = "native-red"
+        self.suspend()
+        self.assertEqual(self.current, "native-red")
         self.assertFalse(self.applied)
 
 

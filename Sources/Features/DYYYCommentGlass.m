@@ -15,6 +15,8 @@
 // tree walk, responder walk, child-controller search, or visible-cell scan.
 static Class innerClass, outerClass, listClass, cellClass, magicClass;
 static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass;
+static Class pageClass;
+static char pageLinkKey, registeredCellsKey;
 static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey, cellOwnerStateKey;
 static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerCustom, origInnerSectionCreated;
 static IMP origSectionItemController, origSectionConfigCell, origSectionHeight;
@@ -27,6 +29,8 @@ static id pendingSectionState, pendingSection, pendingTab, pendingListController
 static long long pendingTabIndex;
 
 @interface DYYYPanelGlass : NSObject
+@property(nonatomic, weak) id pageContext;
+@property(nonatomic, weak) UICollectionView *activeList;
 @property(nonatomic, weak) UIViewController *outer, *inner;
 @property(nonatomic, weak) UIView *root, *host;
 @property(nonatomic, weak) UIWindow *window;
@@ -53,6 +57,16 @@ static long long pendingTabIndex;
 @implementation DYYYPanelGlass
 @end
 
+// A page can reuse both controllers without asking its tab delegate again.
+// The page retains only this rendezvous; closing a panel revokes its authority.
+@interface DYYYCommentPageLink : NSObject
+@property(nonatomic, weak) DYYYPanelGlass *panel;
+@property(nonatomic, weak) UIViewController *controller;
+@property(nonatomic, weak) UICollectionView *list;
+@end
+@implementation DYYYCommentPageLink
+@end
+
 static DYYYPanelGlass *State(UIViewController *outer) {
     return outer ? objc_getAssociatedObject(outer, &stateKey) : nil;
 }
@@ -76,6 +90,11 @@ static BOOL SameRect(CGRect a, CGRect b) {
            fabs(a.size.width-b.size.width) < .5 && fabs(a.size.height-b.size.height) < .5;
 }
 static BOOL Clear(UIColor *color) { return color && CGColorGetAlpha(color.CGColor) == 0; }
+static BOOL DYYYOwnsClearColor(UIColor *color) {
+    CGColorRef actual = color.CGColor;
+    CGColorRef clear = UIColor.clearColor.CGColor;
+    return actual && clear && CGColorEqualToColor(actual, clear);
+}
 static BOOL Attached(DYYYPanelGlass *s) {
     return s && s.outer && s.inner && s.root && s.host && s.shell && s.window &&
         s.inner.parentViewController == s.outer && s.root == s.inner.viewIfLoaded &&
@@ -112,7 +131,7 @@ static void ReturnPlate(DYYYPanelGlass *s, UIView *view) {
     if (!s || !view) return;
     UIColor *native = [s.colors objectForKey:view];
     [s.colors removeObjectForKey:view];
-    if (native && Clear(view.backgroundColor)) view.backgroundColor = native;
+    if (native && DYYYOwnsClearColor(view.backgroundColor)) view.backgroundColor = native;
 }
 static void ClearCellPlate(DYYYPanelGlass *s, UIView *view) {
     if (!s || !view) return;
@@ -153,33 +172,114 @@ static void TrackCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     objc_setAssociatedObject(cell, &cellOwnerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [s.cells addObject:cell];
 }
+static BOOL SameSectionBinding(DYYYPanelGlass *s) {
+    if (!s || !s.sectionController || !s.tabController || !s.hasTabIndex ||
+        objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s) return NO;
+    long long selected = 0;
+    return ReadLongLong(s.sectionController, @selector(selectedIndex), &selected) &&
+           selected == s.tabIndex &&
+           ReadObject(s.sectionController, @selector(tabContentViewController)) == s.tabController;
+}
+static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell);
+static id CommentPage(UIViewController *controller) {
+    if (!pageClass || !controller.viewIfLoaded) return nil;
+    id holder = ReadObject(controller, @selector(viewHolder));
+    if (ReadObject(holder, @selector(view)) != controller.viewIfLoaded) return nil;
+    id page = ReadObject(holder, @selector(pageContext));
+    return [page isKindOfClass:pageClass] ? page : nil;
+}
+static DYYYCommentPageLink *PageLink(id page, BOOL create) {
+    if (!page) return nil;
+    DYYYCommentPageLink *link = objc_getAssociatedObject(page, &pageLinkKey);
+    if (!link && create) {
+        link = [DYYYCommentPageLink new];
+        objc_setAssociatedObject(page, &pageLinkKey, link, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return link;
+}
+static BOOL SamePageBinding(DYYYPanelGlass *s, UIViewController *controller, UICollectionView *list) {
+    id page = s.pageContext;
+    DYYYCommentPageLink *link = PageLink(page, NO);
+    return page && link.panel == s && link.controller == controller && link.list == list &&
+        controller.viewIfLoaded && list.superview == controller.viewIfLoaded &&
+        !controller.viewIfLoaded.hidden && !list.hidden && list.window == s.window && Attached(s) &&
+        CommentPage(controller) == page && CommentPage(s.inner) == page &&
+        ReadObject(s.outer, @selector(currentPageContext)) == page;
+}
 static BOOL OwnList(DYYYPanelGlass *s, UICollectionView *list) {
     if (!s || !list || !magicClass || ![list isKindOfClass:magicClass] || s.list != list ||
-        objc_getAssociatedObject(list, &listStateKey) != s || list.window != s.window ||
-        !Attached(s) || !s.sectionController || objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s ||
-        !s.listController || objc_getAssociatedObject(s.listController, &listControllerStateKey) != s) return NO;
-    long long selected = 0;
-    return s.hasTabIndex && ReadLongLong(s.sectionController, @selector(selectedIndex), &selected) &&
-           selected == s.tabIndex && ReadObject(s.sectionController, @selector(tabContentViewController)) == s.tabController;
+        objc_getAssociatedObject(list, &listStateKey) != s || list.window != s.window) return NO;
+    if (s.hasTabIndex)
+        return s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s &&
+               Attached(s) && SameSectionBinding(s);
+    return SamePageBinding(s, s.listController, list);
+}
+static NSHashTable *RegisteredCells(UICollectionView *list, BOOL create) {
+    if (!list || ![list isKindOfClass:magicClass]) return nil;
+    NSHashTable *cells = objc_getAssociatedObject(list, &registeredCellsKey);
+    if (!cells && create) {
+        cells = [NSHashTable weakObjectsHashTable];
+        objc_setAssociatedObject(list, &registeredCellsKey, cells, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return cells;
+}
+static void SuspendCells(DYYYPanelGlass *s) {
+    if (!s || !s.cells) return;
+    for (UICollectionViewCell *cell in s.cells.allObjects) {
+        DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+        [s.cells removeObject:cell];
+        if (owner != s) continue;
+        ReturnCellPlate(s, cell); ReturnCellPlate(s, cell.contentView);
+        objc_setAssociatedObject(cell, &cellOwnerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        DYYYCommentMetadataSuspend(cell);
+    }
+    [s.cells removeAllObjects];
+}
+static void ReleaseListPlates(DYYYPanelGlass *s) {
+    if (!s || !s.list) return;
+    UICollectionView *list = s.list;
+    if (s.activeList == list) DYYYCommentReplyGlassSuspendList(list);
+    SuspendCells(s);
+    s.activeList = nil;
+    ReturnPlate(s, list);
+}
+static void SuspendList(DYYYPanelGlass *s) {
+    UICollectionView *list = s.list;
+    if (!s || !list) return;
+    ReleaseListPlates(s);
+    if (objc_getAssociatedObject(list, &listStateKey) == s)
+        objc_setAssociatedObject(list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    s.list = nil; s.listController = nil;
 }
 static void ReconcileList(DYYYPanelGlass *s, UICollectionView *list) {
-    if (!OwnList(s, list)) return;
     ClearPlate(s, list);
+    if (s.activeList == list) return;
+    s.activeList = list;
+    for (UICollectionViewCell *cell in RegisteredCells(list, NO).allObjects)
+        if (cell.superview == list && cell.window == s.window) ApplyCell(s, cell);
+}
+static void DetachList(DYYYPanelGlass *s) {
+    UICollectionView *list = s.list;
+    ReleaseCells(s);
+    if (list && objc_getAssociatedObject(list, &listStateKey) == s) {
+        if (s.activeList == list) DYYYCommentReplyGlassSetList(list, NO);
+        objc_setAssociatedObject(list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ReturnPlate(s, list);
+    }
+    if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    s.activeList = nil; s.list = nil; s.listController = nil;
+    s.hasTabIndex = NO; s.tabController = nil;
 }
 static void CaptureSection(DYYYPanelGlass *s, id section) {
     if (!s || !sectionClass || ![section isKindOfClass:sectionClass]) return;
     if (s.sectionController != section) {
         if (s.sectionController && objc_getAssociatedObject(s.sectionController, &sectionStateKey) == s)
             objc_setAssociatedObject(s.sectionController, &sectionStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
-            objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
-            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            ReturnPlate(s, s.list);
-        }
-        ReleaseCells(s);
-        s.sectionController = section; s.list = nil; s.listController = nil;
-        s.tabController = nil; s.bodyCell = nil; s.hasTabIndex = NO;
+        DetachList(s);
+        s.sectionController = section; s.bodyCell = nil;
     }
     objc_setAssociatedObject(section, &sectionStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
@@ -187,14 +287,7 @@ static void CaptureShell(DYYYPanelGlass *s, id candidate) {
     if (!s || !candidate || ![candidate isKindOfClass:UICollectionView.class] ||
         ((UIView *)candidate).superview != s.root) return;
     if (s.shell != candidate) {
-        if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
-            objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
-            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            ReturnPlate(s, s.list);
-        }
-        ReleaseCells(s);
-        s.list = nil; s.listController = nil; s.tabController = nil; s.hasTabIndex = NO;
+        DetachList(s);
         if (s.shell) ReturnPlate(s, s.shell);
         s.shell = candidate;
     }
@@ -221,20 +314,69 @@ static DYYYPanelGlass *PrepareInner(UIViewController *inner) {
     return s;
 }
 static void CaptureListCollection(UIViewController *controller, id candidate) {
-    DYYYPanelGlass *s = controller ? objc_getAssociatedObject(controller, &listControllerStateKey) : nil;
-    if (!s || s.listController != controller || !magicClass || ![candidate isKindOfClass:magicClass]) return;
+    if (!NSThread.isMainThread || ![controller isKindOfClass:listClass] ||
+        ![candidate isKindOfClass:magicClass]) return;
     UICollectionView *list = candidate;
-    if (s.list && s.list != list) {
-        ReleaseCells(s);
-        if (objc_getAssociatedObject(s.list, &listStateKey) == s)
-            objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        ReturnPlate(s, s.list);
+    DYYYPanelGlass *s = objc_getAssociatedObject(controller, &listControllerStateKey);
+    id page = CommentPage(controller);
+    DYYYCommentPageLink *link = PageLink(page, YES);
+    if (link && list.superview == controller.viewIfLoaded &&
+        (!link.list.window || link.list == list || (list.window && !list.hidden && !controller.viewIfLoaded.hidden))) {
+        link.controller = controller; link.list = list;
     }
+    if (s && !s.hasTabIndex && (s.pageContext != page || (link.panel && link.panel != s))) {
+        DetachList(s); s = nil;
+    }
+    if (link.panel && link.controller && link.list &&
+        (link.controller != controller || link.list != list) && link.list.window && !link.list.hidden) return;
+    if (!s) s = link.panel;
+    if (!s || !DYYYGetBoolCached(@"DYYYEnableCommentBlur")) return;
+    if (s.hasTabIndex && (!s.sectionController || !SameSectionBinding(s))) return;
+    DYYYPanelGlass *previous = objc_getAssociatedObject(list, &listStateKey);
+    if (previous && previous != s) {
+        if (OwnList(previous, list)) return;
+        DetachList(previous);
+    }
+    if (s.list && s.list != list) {
+        UICollectionView *old = s.list;
+        ReleaseListPlates(s);
+        if (objc_getAssociatedObject(old, &listStateKey) == s)
+            objc_setAssociatedObject(old, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ReturnPlate(s, old);
+    }
+    if (s.listController && s.listController != controller &&
+        objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
+        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    s.pageContext = page;
+    s.listController = controller;
+    objc_setAssociatedObject(controller, &listControllerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     s.list = list;
     objc_setAssociatedObject(list, &listStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    BOOL active = DYYYGetBoolCached(@"DYYYEnableCommentBlur") && OwnList(s, list);
+    BOOL active = OwnList(s, list);
     DYYYCommentReplyGlassSetList(list, active);
     if (active) ReconcileList(s, list);
+}
+static void BindPanelPage(DYYYPanelGlass *s) {
+    id page = CommentPage(s.inner);
+    if (page && ReadObject(s.outer, @selector(currentPageContext)) != page) page = nil;
+    if (s.pageContext != page) {
+        DYYYCommentPageLink *old = PageLink(s.pageContext, NO);
+        if (old.panel == s) old.panel = nil;
+        if (s.pageContext || !s.hasTabIndex) DetachList(s);
+        s.pageContext = page;
+    }
+    DYYYCommentPageLink *link = PageLink(page, YES);
+    if (link && (!link.panel || link.panel == s || !Attached(link.panel))) {
+        link.panel = s;
+        if (link.controller && link.list && link.list != s.list)
+            CaptureListCollection(link.controller, link.list);
+    }
+    if (s.list && !OwnList(s, s.list)) {
+        if (s.activeList) DetachList(s);
+    } else if (s.list && !s.activeList) {
+        DYYYCommentReplyGlassSetList(s.list, YES);
+        ReconcileList(s, s.list);
+    } else if (s.activeList) ClearPlate(s, s.list);
 }
 static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     if (!s || !cellClass || ![cell isKindOfClass:cellClass] || !OwnList(s, s.list) ||
@@ -278,14 +420,6 @@ BOOL DYYYCommentGlassOwnsExpansion(UIViewController *inner, UIViewController *ou
     return s.expanded && s.inner == inner && Attached(s) && SameMedia(s) &&
            s.player.viewIfLoaded.window == s.window && SameRect(s.root.frame, s.target) &&
            DYYYGetBoolCached(@"DYYYEnableFullScreen") && DYYYGetBoolCached(@"DYYYEnableCommentBlur");
-}
-static BOOL SameSectionBinding(DYYYPanelGlass *s) {
-    if (!s || !s.sectionController || !s.tabController || !s.hasTabIndex ||
-        objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s) return NO;
-    long long selected = 0;
-    return ReadLongLong(s.sectionController, @selector(selectedIndex), &selected) &&
-           selected == s.tabIndex &&
-           ReadObject(s.sectionController, @selector(tabContentViewController)) == s.tabController;
 }
 static void Reflow(DYYYPanelGlass *s, CGRect frame) {
     // Only the known panel, section and active list are invalidated. No player
@@ -364,19 +498,16 @@ void DYYYCommentGlassEnd(UIViewController *outer) {
     DYYYPanelGlass *s = State(outer);
     if (!s || s.busy) return;
     s.busy = YES;
-    DYYYCommentReplyGlassSetList(nil, NO);
     Collapse(s);
-    ReleaseCells(s);
+    DYYYCommentPageLink *link = PageLink(s.pageContext, NO);
+    if (link.panel == s) link.panel = nil;
+    SuspendList(s);
     if (s.effect.superview == s.root) [s.effect removeFromSuperview];
-    if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s)
-        objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (s.listController && objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
-        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (s.sectionController && objc_getAssociatedObject(s.sectionController, &sectionStateKey) == s)
         objc_setAssociatedObject(s.sectionController, &sectionStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (s.root && objc_getAssociatedObject(s.root, &rootStateKey) == s)
         objc_setAssociatedObject(s.root, &rootStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    ReturnPlate(s, s.list); ReturnPlate(s, s.shell); ReturnPlate(s, s.root);
+    ReturnPlate(s, s.shell); ReturnPlate(s, s.root);
     objc_setAssociatedObject(outer, &stateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 void DYYYCommentGlassLayout(UIViewController *inner) {
@@ -397,7 +528,7 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     if (!isfinite(alpha) || alpha <= 0 || alpha > 1) alpha = .9f;
     EnsurePanelEffect(s, alpha, [DYYYUtils isDarkMode]);
     ClearPlate(s, s.shell);
-    if (s.list && OwnList(s, s.list)) ReconcileList(s, s.list);
+    BindPanelPage(s);
     s.busy = NO;
 }
 void DYYYCommentGlassRefresh(UIViewController *outer) {
@@ -409,11 +540,15 @@ void DYYYCommentGlassRefresh(UIViewController *outer) {
 BOOL DYYYCommentGlassListLayout(UICollectionView *list) {
     if (!NSThread.isMainThread || !list) return NO;
     DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
+    if (!s || s.list != list) return NO;
     BOOL active = DYYYGetBoolCached(@"DYYYEnableCommentBlur") && OwnList(s, list);
-    DYYYCommentReplyGlassSetList(list, active);
-    if (!active) return NO;
+    if (!active) {
+        if (!s.busy && s.activeList == list) ReleaseListPlates(s);
+        return NO;
+    }
     if (!s.busy) ReconcileList(s, list);
-    return YES;
+    // The caller may resize the collection. Page identity grants color only.
+    return SameSectionBinding(s);
 }
 UIColor *DYYYCommentGlassPanelColorForCell(UICollectionViewCell *cell) {
     if (!NSThread.isMainThread || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") ||
@@ -467,19 +602,17 @@ static id SectionItemController(id section, SEL cmd, id tabController, long long
         pendingSectionState = oldState; pendingSection = oldSection; pendingTab = oldTab;
         pendingListController = oldListController; pendingListCollection = oldCollection; pendingTabIndex = oldIndex;
     }
-    if (!bindScope || !listClass || ![result isKindOfClass:listClass]) return result;
-    if (s.listController && s.listController != result &&
-        objc_getAssociatedObject(s.listController, &listControllerStateKey) == s)
-        objc_setAssociatedObject(s.listController, &listControllerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (s.list && objc_getAssociatedObject(s.list, &listStateKey) == s) {
-        ReleaseCells(s);
-        objc_setAssociatedObject(s.list, &listStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        ReturnPlate(s, s.list);
-    }
-    s.list = nil; s.listController = result; s.tabController = tabController;
+    if (!bindScope || !listClass || ![result isKindOfClass:listClass] || s.sectionController != section ||
+        objc_getAssociatedObject(section, &sectionStateKey) != s ||
+        ReadObject(section, @selector(tabContentViewController)) != tabController ||
+        !ReadLongLong(section, @selector(selectedIndex), &selected) || selected != index) return result;
+    if (s.listController != result || (s.hasTabIndex && (s.tabController != tabController || s.tabIndex != index)))
+        DetachList(s);
+    s.listController = result; s.tabController = tabController;
     s.tabIndex = index; s.hasTabIndex = YES;
     objc_setAssociatedObject(result, &listControllerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (capturedController == result && capturedCollection) CaptureListCollection(result, capturedCollection);
+    else if (s.list) CaptureListCollection(result, s.list);
     return result;
 }
 static void SectionConfigCell(id section, SEL cmd, id cell, long long index, id model) {
@@ -514,26 +647,17 @@ static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
     if (!metadataReady || !NSThread.isMainThread || !cellClass || ![cell isKindOfClass:cellClass]) return;
     DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
     UICollectionView *list = (id)cell.superview;
-    if (!list || !magicClass || ![list isKindOfClass:magicClass]) {
-        if (owner) ReleaseOwnedCell(owner, cell);
-        else DYYYCommentMetadataRelease(cell);
-        return;
-    }
+    [RegisteredCells(list, YES) addObject:cell];
     DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
     if (OwnList(s, list) && cell.window == s.window) ApplyCell(s, cell);
     else if (owner) ReleaseOwnedCell(owner, cell);
-    else DYYYCommentMetadataRelease(cell);
 }
 static void CellReuse(UICollectionViewCell *cell, SEL cmd) {
     if (metadataReady && NSThread.isMainThread) {
         DYYYPanelGlass *s = objc_getAssociatedObject(cell, &cellOwnerStateKey);
-        if (!s) {
-            UICollectionView *list = (id)cell.superview;
-            s = list && magicClass && [list isKindOfClass:magicClass] ?
-                objc_getAssociatedObject(list, &listStateKey) : nil;
-        }
+        [RegisteredCells(s.list ?: (id)cell.superview, NO) removeObject:cell];
         if (s) ReleaseOwnedCell(s, cell);
-        else DYYYCommentMetadataRelease(cell);
+        DYYYCommentMetadataRelease(cell);
     }
     ((void (*)(id, SEL))origCellReuse)(cell, cmd);
 }
@@ -576,6 +700,7 @@ static BOOL Install(Class cls, const char *key, const char *selector, const char
     return cls && DYYYInstallRuntimeHook(request).status == DYYYRuntimeHookInstallStatusInstalled && *original;
 }
 void DYYYCommentGlassInstall(void) {
+    pageClass = NSClassFromString(@"AWECommentSwiftImpl.CommentPageContext");
     innerClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
     outerClass = NSClassFromString(@"AWECommentContainerViewController");
     listClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewController");

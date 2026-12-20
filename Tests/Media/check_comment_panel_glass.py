@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static source contracts and portable height-policy tests for comment glass."""
 from pathlib import Path
-import os, re, subprocess, tempfile, unittest
+import gc, os, re, subprocess, tempfile, unittest, weakref
 
 R = Path(__file__).resolve().parents[2]
 F = R / 'Sources/Features'
@@ -143,5 +143,302 @@ return 0;}'''
             subprocess.run([os.environ.get('CC','cc'),'-std=c11','-x','c','-I',str(F),'-','-o',path,'-lm'],
                            input=code,text=True,check=True)
             subprocess.run([path],check=True)
+
+def _body(name):
+    """Extract one C function body by its exact leading token."""
+    start = G.index(name)
+    return G[start:G.index('\n}', start) + 2]
+
+
+def _function_bodies():
+    """Index source function bodies without naming newly introduced helpers."""
+    pattern = re.compile(r'(?m)^(?:static\s+)?[A-Za-z_]\w*[ \t]*\*?[ \t]*([A-Za-z_]\w*)\s*\([^;{}]*\)\s*\{')
+    for match in pattern.finditer(G):
+        start = match.end() - 1
+        depth = 0
+        for end in range(start, len(G)):
+            if G[end] == '{':
+                depth += 1
+            elif G[end] == '}':
+                depth -= 1
+                if depth == 0:
+                    yield match.group(1), G[match.start():end + 1]
+                    break
+
+
+def _page_context_helpers():
+    return [(name, body) for name, body in _function_bodies()
+            if '@selector(pageContext)' in body and
+            '@selector(currentPageContext)' in body and '==' in body]
+
+
+def _uses_page_context(body):
+    if '@selector(pageContext)' in body and '@selector(currentPageContext)' in body:
+        return '==' in body
+    return any(re.search(r'\b' + re.escape(name) + r'\s*\(', body)
+               for name, _ in _page_context_helpers())
+
+
+def _uses_section_guard(body):
+    prefix = body[:body.index('return YES')] if 'return YES' in body else body
+    if re.search(r'SameSectionBinding\(s\)|sectionController|selectedIndex|tabContentViewController|hasTabIndex', prefix):
+        return True
+    return any(re.search(r'\b' + re.escape(name) + r'\s*\(', prefix) and
+               'sectionController' in helper and
+               any(token in helper for token in ('selectedIndex', 'tabContentViewController', 'hasTabIndex'))
+               for name, helper in _function_bodies())
+
+
+PAGE_CONTEXT_CLASS = 'AWECommentSwiftImpl.CommentPageContext'
+
+
+class PageContextRebind(unittest.TestCase):
+    """Reopening the same work item: no section-item callback, only exact page context."""
+
+    def test_page_context_is_exact_class_weak_identity(self):
+        self.assertEqual(G.count('@"%s"' % PAGE_CONTEXT_CLASS), 1,
+                         '页面上下文类型必须唯一且精确，不接受父类或通配匹配')
+        assign = re.search(r'(\w+) = NSClassFromString\(@"%s"\)' % re.escape(PAGE_CONTEXT_CLASS), G)
+        class_token = assign.group(1) if assign else 'NSClassFromString(@"%s")' % PAGE_CONTEXT_CLASS
+        self.assertTrue('isKindOfClass:%s' % class_token in G,
+                        '使用上下文前必须先按 CommentPageContext 精确判型')
+        self.assertTrue(any('@selector(pageContext)' in body for _, body in _function_bodies()),
+                        'viewHolder.pageContext 必须由精确 helper 读取')
+        self.assertIn('@selector(currentPageContext)', G)
+        self.assertIn('CommentPage(s.inner)', G)
+        self.assertTrue(re.findall(r'@property\(nonatomic,\s*weak\)\s+[^;]*[Pp]age[Cc]ontext[^;]*;', G),
+                        '页面上下文必须是 weak 绑定，页面重建后不得持有旧上下文')
+
+    def test_holder_root_is_checked_against_view_loaded(self):
+        holder = _body('static DYYYPanelGlass *ForHolder')
+        self.assertIn('@selector(view)', holder)
+        self.assertEqual(holder.count('s.root == root'), 1)
+        self.assertEqual(holder.count('s.inner.viewIfLoaded == root'), 1)
+        for forbidden in ('subviews', 'visibleCells', 'childViewControllers', 'nextResponder'):
+            self.assertNotIn(forbidden, holder)
+
+    def test_own_list_accepts_only_exact_context_and_keeps_hard_guards(self):
+        own = _body('static BOOL OwnList')
+        self.assertIn('list.window != s.window', own)
+        self.assertIn('Attached(s)', own)
+
+        self.assertNotIn('!s.sectionController', own,
+                         '精确 page context 可绑定没有 section callback 的重开列表')
+        self.assertIn('SamePageBinding(s, s.listController, list)', own)
+        self.assertIn('CommentPage(controller)', G)
+        self.assertIn('@selector(currentPageContext)', G)
+        for forbidden in ('subviews', 'visibleCells', 'isDescendantOfView:', 'valueForKey:'):
+            self.assertNotIn(forbidden, own)
+
+    def test_expand_keeps_same_section_binding_plus_own_list(self):
+        expand = _body('static BOOL Expand')
+        self.assertGreaterEqual(expand.count('!SameSectionBinding(s)'), 2)
+        self.assertGreaterEqual(expand.count('!OwnList(s, s.list)'), 2)
+        self.assertNotIn('@selector(currentPageContext)', expand)
+        same = _body('static BOOL SameSectionBinding')
+        for token in ('&sectionStateKey) != s', 'selected == s.tabIndex', '@selector(tabContentViewController)'):
+            self.assertIn(token, same)
+        self.assertNotRegex(same, r'ontext')
+
+    def test_list_layout_return_stays_section_only_geometry(self):
+        layout = _body('BOOL DYYYCommentGlassListLayout')
+        self.assertIn('if (!active)', layout)
+        self.assertLess(layout.index('ReconcileList(s, list)'), layout.index('return SameSectionBinding(s)'))
+        self.assertIn('ReleaseListPlates(s)', layout)
+        self.assertTrue(_uses_section_guard(layout),
+                        'return YES only after section guard; page context grants color ownership only')
+
+    def test_capture_list_keeps_candidate_for_both_orders(self):
+        capture = _body('static void CaptureListCollection')
+        self.assertIn('s.list = list;', capture)
+        self.assertIn('objc_setAssociatedObject(list, &listStateKey, s', capture)
+        self.assertIn('DYYYCommentReplyGlassSetList(list, active)', capture)
+        self.assertIn('OwnList(s, list)', capture)
+        self.assertIn('DYYYPanelGlass *previous = objc_getAssociatedObject(list, &listStateKey)', capture)
+        self.assertIn('if (OwnList(previous, list)) return;', capture)
+        self.assertIn('DetachList(previous);', capture)
+        self.assertIn('link.list.window && !link.list.hidden', capture)
+        self.assertIn('(link.controller != controller || link.list != list)', capture)
+        self.assertLess(capture.index('link.list.window && !link.list.hidden) return;'),
+                        capture.index('if (!s) s = link.panel;'))
+        self.assertLess(capture.index('if (link.panel && link.controller && link.list &&'),
+                        capture.index('if (s.list && s.list != list)'))
+        self.assertIn('objc_getAssociatedObject(s.listController, &listControllerStateKey) == s', capture)
+        self.assertIn('s.listController != controller', capture)
+        self.assertIn('objc_setAssociatedObject(s.listController, &listControllerStateKey, nil', capture)
+        self.assertNotIn('s.list = nil', capture)
+        self.assertIn('BindPanelPage(s)', _body('void DYYYCommentGlassLayout'))
+        self.assertIn('link.controller && link.list', _body('static void BindPanelPage'))
+        self.assertIn('SamePageBinding(s, s.listController, list)', _body('static BOOL OwnList'))
+        for body in (capture, _body('void DYYYCommentGlassLayout'), _body('static void BindPanelPage')):
+            for forbidden in ('subviews', 'visibleCells', 'childViewControllers', 'nextResponder',
+                              'valueForKey:', 'isDescendantOfView:'):
+                self.assertNotIn(forbidden, body)
+
+    def test_plate_restore_requires_exact_plugin_clear_value(self):
+        helper = _body('static BOOL DYYYOwnsClearColor')
+        restore = _body('static void ReturnPlate')
+        self.assertIn('CGColorEqualToColor', helper)
+        self.assertIn('DYYYOwnsClearColor(view.backgroundColor)', restore)
+        self.assertNotIn('Clear(view.backgroundColor)', restore)
+
+    def test_same_controller_reopen_does_not_discard_its_collection(self):
+        self.assertIn('DYYYCommentPageLink', G)
+        self.assertIn('static void BindPanelPage', G)
+        self.assertIn('if (link.panel == s) link.panel = nil', _body('void DYYYCommentGlassEnd'))
+        self.assertIn('page = CommentPage(s.inner)', _body('static void BindPanelPage'))
+        self.assertIn('ReadObject(s.outer, @selector(currentPageContext)) != page', _body('static void BindPanelPage'))
+        self.assertEqual(G.count('DYYYInstallRuntimeHook('), 1)
+
+    def test_rebind_adds_no_hook_and_no_new_scan(self):
+        keys = re.findall(r'"(comment\.glass\.[a-z.]+)"', G)
+        self.assertEqual(len(keys), 16, '重开绑定不得新增 Hook 注册项')
+        self.assertEqual(len(set(keys)), len(keys))
+        self.assertIn('comment.glass.inner.layout', keys)
+        self.assertIn('comment.glass.list.setup', keys)
+        self.assertIn('DYYYCommentGlassListLayout(collectionView)', hook('AWEListKitMagicCollectionView'))
+        self.assertEqual(X.count('%hook AWEListKitMagicCollectionView'), 1)
+        self.assertEqual(X.count('%hook AWECommentContainerViewController'), 1)
+        self.assertNotIn('%hook AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewHolder', X)
+        self.assertEqual(G.count('DYYYInstallRuntimeHook('), 1)
+
+
+class _Obj:
+    def __init__(self, name):
+        self.name = name
+
+    def __repr__(self):
+        return self.name
+
+
+class PanelBindingModel:
+    """Portable model: one comment list bound weakly under one exact page context."""
+
+    def __init__(self):
+        self._context = self._list = self._controller = None
+        self._section = self._tab = None
+        self.index = None
+        self.selected = 0
+        self.pending = None
+
+    def bind_context(self, context, page_class):
+        if context is None or not isinstance(context, page_class):
+            return False
+        previous = self._context() if self._context else None
+        self._context = weakref.ref(context)
+        if previous is not None and previous is not context:
+            self._section = self._tab = None
+            self.index = None
+            self._list = self._controller = None
+            self.pending = None
+        return True
+
+    def bind_section(self, section, tab, index, selected):
+        self._section = weakref.ref(section)
+        self._tab = weakref.ref(tab)
+        self.index = index
+        self.selected = selected
+
+    def bind_list(self, controller, collection):
+        if self._controller is not None and self._controller() is not controller:
+            self._list = None
+        self.pending = (weakref.ref(controller), weakref.ref(collection))
+        if self._context is not None and self._context() is not None:
+            self._list = weakref.ref(collection)
+            self._controller = weakref.ref(controller)
+        return self.bound_list()
+
+    def adopt_pending(self):
+        if self.pending is not None and self._context is not None and self._context() is not None:
+            controller, collection = self.pending
+            if controller() is not None and collection() is not None:
+                self._controller = controller
+                self._list = collection
+        return self.bound_list()
+
+    def bound_list(self):
+        return self._list() if self._list is not None else None
+
+    def section_bound(self):
+        return (self._section is not None and self._section() is not None and
+                self._tab is not None and self._tab() is not None and
+                self.index is not None and self.index == self.selected)
+
+    def context_bound(self):
+        return self._context is not None and self._context() is not None
+
+    def owns_list(self, collection):
+        return self.bound_list() is collection and self.context_bound()
+
+    def expand_allowed(self, collection):
+        return self.owns_list(collection) and self.section_bound()
+
+
+class ReopenBindingModelTests(unittest.TestCase):
+    """Focused ordering scenarios; UIKit execution is not simulated."""
+
+    def setUp(self):
+        self.page_class = type('CommentPageContext', (), {})
+        self.context = self.page_class()
+        self.list_a = _Obj('list-a')
+        self.controller_a = _Obj('controller-a')
+        self.model = PanelBindingModel()
+
+    def test_list_callback_before_context_is_adopted_on_layout(self):
+        self.assertIsNone(self.model.bind_list(self.controller_a, self.list_a))
+        self.model.bind_context(self.context, self.page_class)
+        self.assertIs(self.model.adopt_pending(), self.list_a)
+        self.assertTrue(self.model.owns_list(self.list_a))
+        self.assertFalse(self.model.expand_allowed(self.list_a))
+
+    def test_context_before_list_binds_immediately(self):
+        self.model.bind_context(self.context, self.page_class)
+        self.assertIs(self.model.bind_list(self.controller_a, self.list_a), self.list_a)
+        self.assertTrue(self.model.owns_list(self.list_a))
+        self.assertFalse(self.model.expand_allowed(self.list_a))
+
+    def test_both_orders_converge_on_one_weak_pair(self):
+        early = PanelBindingModel()
+        late = PanelBindingModel()
+        early.bind_list(self.controller_a, self.list_a)
+        early.bind_context(self.context, self.page_class)
+        late.bind_context(self.context, self.page_class)
+        late.bind_list(self.controller_a, self.list_a)
+        self.assertIs(early.adopt_pending(), late.adopt_pending())
+        self.assertIs(early.bound_list(), late.bound_list())
+        self.assertTrue(early.owns_list(self.list_a) and late.owns_list(self.list_a))
+
+    def test_repeat_same_controller_keeps_existing_list(self):
+        self.model.bind_context(self.context, self.page_class)
+        self.model.bind_list(self.controller_a, self.list_a)
+        self.model.bind_list(self.controller_a, self.list_a)
+        self.assertIs(self.model.bound_list(), self.list_a)
+        self.assertTrue(self.model.owns_list(self.list_a))
+
+    def test_binding_holds_list_weakly(self):
+        self.model.bind_context(self.context, self.page_class)
+        self.model.bind_list(self.controller_a, self.list_a)
+        released = weakref.ref(self.list_a)
+        del self.list_a
+        gc.collect()
+        self.assertIsNone(released())
+        self.assertIsNone(self.model.bound_list())
+
+    def test_other_context_drops_previous_list_before_rebind(self):
+        self.model.bind_context(self.context, self.page_class)
+        self.model.bind_list(self.controller_a, self.list_a)
+        self.model.bind_context(self.page_class(), self.page_class)
+        self.assertIsNone(self.model.bound_list())
+        self.assertFalse(self.model.owns_list(self.list_a))
+
+    def test_expand_still_needs_section_even_with_exact_context(self):
+        section, tab = _Obj('section'), _Obj('tab')
+        self.model.bind_context(self.context, self.page_class)
+        self.model.bind_list(self.controller_a, self.list_a)
+        self.assertFalse(self.model.expand_allowed(self.list_a))
+        self.model.bind_section(section, tab, 0, 0)
+        self.assertTrue(self.model.owns_list(self.list_a))
+        self.assertTrue(self.model.expand_allowed(self.list_a))
+
 
 if __name__=='__main__': unittest.main()

@@ -441,3 +441,28 @@ void DYYYCommentReplyGlassSetList(UICollectionView *list, BOOL active) {
         gDYYYReplyBusy = NO;
     }
 }
+
+void DYYYCommentReplyGlassSuspendList(UICollectionView *list) {
+    // Only the currently bound exact list may suspend.  Entries stay registered
+    // under that same weak list binding so a later SetList(list, YES) reconciles
+    // and reapplies them, while every still-owned label returns to native.
+    if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy) return;
+    if (!list || !gDYYYReplyMagicListClass || ![list isKindOfClass:gDYYYReplyMagicListClass]) return;
+    if (!gDYYYReplyActive || gDYYYReplyBoundList != list) return;
+    gDYYYReplyBusy = YES;
+    @try {
+        for (DYYYCommentReplyGlassEntry *entry in [gDYYYReplyEntries copy]) {
+            if (entry.list != list) continue;
+            if (DYYYReplyCanRestore(entry)) {
+                entry.label.backgroundColor = entry.nativeBackgroundColor;
+                [entry.label setNeedsDisplay];
+            }
+            entry.applied = NO;
+            entry.appliedClearColor = nil;
+        }
+        gDYYYReplyActive = NO;
+        gDYYYReplyBoundList = list;
+    } @finally {
+        gDYYYReplyBusy = NO;
+    }
+}
