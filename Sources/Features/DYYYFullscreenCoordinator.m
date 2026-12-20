@@ -1,4 +1,5 @@
 #import "DYYYFullscreenCoordinator.h"
+#import "DYYYCommentGlass.h"
 #import "DYYYFullscreenGeometry.h"
 #import "DYYYUtils.h"
 #import "AwemeHeaders.h"
@@ -661,8 +662,10 @@
     for (NSUInteger i = 0; parent && parent != outer && i < 32; i++) parent = parent.parentViewController;
     if (parent != outer) return CGRectNull;
     CGRect raw = [view convertRect:view.bounds toView:window];
-    // 只取真实半屏根，不把整页评论、容器或裁切后的整页当成底部面板。
-    if (![DYYYFullscreenGeometry isUsablePlayerFrame:raw] || CGRectGetMinY(raw) <= CGRectGetMinY(window.bounds) + window.safeAreaInsets.top + 1) return CGRectNull;
+    // 原生独立全屏仍不算半屏；同一播放页、同一作品原位展开时继续沿用防缩小逻辑。
+    if (![DYYYFullscreenGeometry isUsablePlayerFrame:raw]) return CGRectNull;
+    if (CGRectGetMinY(raw) <= CGRectGetMinY(window.bounds) + window.safeAreaInsets.top + 1 &&
+        !DYYYCommentGlassOwnsExpansion(inner, outer)) return CGRectNull;
     CGRect rect = [self visibleRect:view.bounds ofView:view inWindow:window];
     return [DYYYFullscreenGeometry isUsablePlayerFrame:rect] ? rect : CGRectNull;
 }

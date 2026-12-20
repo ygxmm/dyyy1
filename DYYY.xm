@@ -38,6 +38,7 @@
 // ============================================================
 #import "AwemeHeaders.h"
 #import "DYYYFullscreenCoordinator.h"
+#import "DYYYCommentGlass.h"
 #import "DYYYNativeAutoPlay.h"
 #import "DYYYAvatarSurroundingPolicy.h"
 #import "DYYYLikeLongPressSave.h"
@@ -4073,17 +4074,7 @@ static void DYYYSyncHiddenFeedAnchorArrangedView(UIView *inner);
 
 %new
 - (void)applyBlurEffectIfNeeded {
-    if (DYYYGetBool(@"DYYYEnableCommentBlur") && [self isKindOfClass:NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController")]) {
-        float userTransparency = [[[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYCommentBlurTransparent"] floatValue];
-        if (userTransparency <= 0 || userTransparency > 1) userTransparency = 0.9;
-        // v714: 面板底色不能被清空——清空后磨砂的 backdrop 是空的，顶部 73pt 会渲染成黑条
-        // （实测 272→345pt 深灰，切后台重绘才消失）。这里保存原底色，注完磨砂再还回去。
-        UIColor *originalBackground = self.view.backgroundColor;
-        [DYYYUtils applyBlurEffectToView:self.view transparency:userTransparency blurViewTag:999];
-        if (originalBackground) {
-            self.view.backgroundColor = originalBackground;
-        }
-    }
+    DYYYCommentGlassLayout(self);
 }
 
 %end
@@ -14170,6 +14161,7 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     [DYYYFullscreenCoordinator commentController:self visible:YES];
+    DYYYCommentGlassRefresh(self);
     dyyyCommentViewVisible = YES;
     updateSpeedButtonVisibility();
     updateClearButtonVisibility();
@@ -14205,6 +14197,7 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
         return;
     }
 
+    DYYYCommentGlassEnd(self);
     DYYYUpdateDanmuCommentBackdrops(self, nil);
     [DYYYFullscreenCoordinator commentController:self visible:NO];
     dyyyCommentViewVisible = NO;
@@ -14216,6 +14209,7 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
 - (void)viewDidLayoutSubviews {
     %orig;
     [DYYYFullscreenCoordinator commentController:self visible:YES];
+    DYYYCommentGlassRefresh(self);
 
     if (!DYYYGetBool(@"DYYYEnableCommentBlur")) {
         DYYYUpdateDanmuCommentBackdrops(self, nil);
@@ -14273,11 +14267,8 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
 - (void)layoutSubviews {
     %orig;
 
-    if (!DYYYGetBool(@"DYYYEnableCommentBlur")) {
-        return;
-    }
-
     UICollectionView *collectionView = (UICollectionView *)self;
+    if (!DYYYCommentGlassListLayout(collectionView)) return;
 
     UIView *superview = collectionView.superview;
     CGRect targetFrame = superview.bounds;
@@ -16672,6 +16663,7 @@ static void DYYYCommentSectionBackground(UIView *view, SEL cmd, UIColor *color) 
             @selector(setBackgroundColor:), NO, (IMP)DYYYCommentSectionBackground, background, 1, &DYYYOriginalCommentSectionBackground};
         DYYYInstallRuntimeHook(cell);
         DYYYInstallRuntimeHook(section);
+        DYYYCommentGlassInstall();
     }
 }
 

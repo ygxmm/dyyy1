@@ -42,6 +42,8 @@ TWEAK_NAME = DYYY
 
 DYYY_FILES = DYYY.xm \
 	Sources/Features/DYYYFullscreenCoordinator.m \
+	Sources/Features/DYYYCommentGlass.m \
+	Sources/Features/DYYYCommentMetadataGlass.m \
 	Sources/Features/DYYYFullscreenGeometry.m \
 	Sources/Features/DYYYNowPlayingPrivacy.m \
 	Sources/Features/DYYYNowPlayingPolicy.m \
