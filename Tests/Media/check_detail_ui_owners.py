@@ -55,6 +55,45 @@ class DetailOwners(unittest.TestCase):
         self.assertEqual(X.count('DYYYInstallRuntimeHook(cell)'), 1)
         self.assertIn('DYYYIsInsideCommentPanel(view.nextResponder)', body(X, 'static void DYYYCommentSectionBackground('))
 
+    def test_comment_section_background_opaque_ownership(self):
+        bg = body(X, 'static void DYYYCommentSectionBackground(')
+        self.assertIn('DYYYRuntimeHookRequest section = {"comment.section.background", objc_getClass("AWEBaseListSectionBackgroundView")', X)
+        self.in_order(bg,
+                      'BOOL clear = NSThread.isMainThread && DYYYGetBoolCached(@"DYYYEnableCommentBlur")',
+                      'DYYYIsInsideCommentPanel(view.nextResponder)',
+                      'if (clear)',
+                      'NSNumber *nativeOpaque = objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey);',
+                      'if (!nativeOpaque || view.opaque != NO)',
+                      'objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, @(view.opaque), OBJC_ASSOCIATION_RETAIN_NONATOMIC);',
+                      'DYYYOriginalCommentSectionBackground)(view, cmd, UIColor.clearColor)',
+                      'view.opaque = NO;',
+                      'return;',
+                      'if (NSThread.isMainThread) {',
+                      'NSNumber *nativeOpaque = objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey);',
+                      'if (nativeOpaque)',
+                      'objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);',
+                      'if (view.opaque == NO) view.opaque = nativeOpaque.boolValue;',
+                      'DYYYOriginalCommentSectionBackground)(view, cmd, color)')
+        # The inactive/off-main path must reach the original setter without
+        # looking up, clearing, or restoring the opaque baseline off-main.
+        inactive = bg.split('view.opaque = NO;\n        return;', 1)[1]
+        gate = re.search(r'(?ms)^    if \(NSThread\.isMainThread\) \{(.*?)^    \}', inactive)
+        self.assertIsNotNone(gate, 'opaque restoration must have a main-thread gate')
+        guarded = gate.group(1)
+        self.assertIn('objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey)', guarded)
+        self.assertIn('objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);', guarded)
+        self.assertIn('if (view.opaque == NO) view.opaque = nativeOpaque.boolValue;', guarded)
+        self.assertNotIn('view.opaque', inactive[:gate.start()])
+        self.assertNotIn('view.opaque', inactive[gate.end():])
+        self.assertNotIn('objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey)', inactive[:gate.start()])
+        self.assertNotIn('objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);', inactive[gate.end():])
+        original_color = 'DYYYOriginalCommentSectionBackground)(view, cmd, color)'
+        self.assertGreater(inactive.index(original_color), gate.end(),
+                           'original color setter must stay outside opaque gate')
+        self.assertNotIn('UIColor.clearColor', inactive)
+        self.assertEqual(bg.count(original_color), 1)
+        self.assertEqual(bg.count('view.opaque = NO;'), 1)
+
     def test_top_cover_is_not_global(self):
         ui = hook('UIView')
         for token in ('CGColorGetComponents', 'f.size.height > 40', 'r.nextResponder',

@@ -16628,6 +16628,7 @@ static void DYYYDetailCellLayout(id self, SEL _cmd) {
 
 // 仅处理评论列表本类，不在全局 UIView 背景写入路径遍历响应链。
 static IMP DYYYOriginalCommentSectionBackground;
+static char kDYYYCommentSectionOpaqueKey;
 static BOOL DYYYIsInsideCommentPanel(UIResponder *r) {
     Class inner = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
     Class panel = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewController");
@@ -16640,7 +16641,25 @@ static void DYYYCommentSectionBackground(UIView *view, SEL cmd, UIColor *color) 
     if (!DYYYOriginalCommentSectionBackground) return;
     BOOL clear = NSThread.isMainThread && DYYYGetBoolCached(@"DYYYEnableCommentBlur") &&
                  DYYYIsInsideCommentPanel(view.nextResponder);
-    ((void (*)(id, SEL, id))DYYYOriginalCommentSectionBackground)(view, cmd, clear ? UIColor.clearColor : color);
+    if (clear) {
+        NSNumber *nativeOpaque = objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey);
+        // 首次保存原值；已管理时若外部改成 YES，更新恢复基线后再维持评论透明。
+        if (!nativeOpaque || view.opaque != NO) {
+            objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, @(view.opaque), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        ((void (*)(id, SEL, id))DYYYOriginalCommentSectionBackground)(view, cmd, UIColor.clearColor);
+        view.opaque = NO;
+        return;
+    }
+    if (NSThread.isMainThread) {
+        NSNumber *nativeOpaque = objc_getAssociatedObject(view, &kDYYYCommentSectionOpaqueKey);
+        if (nativeOpaque) {
+            objc_setAssociatedObject(view, &kDYYYCommentSectionOpaqueKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            // 仅在值仍是本 Hook 写入的 NO 时恢复，避免覆盖可观察到的外部改写。
+            if (view.opaque == NO) view.opaque = nativeOpaque.boolValue;
+        }
+    }
+    ((void (*)(id, SEL, id))DYYYOriginalCommentSectionBackground)(view, cmd, color);
 }
 
 %ctor {
