@@ -17,6 +17,17 @@
 - (AWEAwemeModel *)model;
 @end
 
+// AwemeCore 41.6：按当前详情行的公开 getter 绑定，不能反向假定 superCell 可调用。
+@interface AWEAwemeDetailTableViewController (DYYYDetailHost)
+- (UITableViewCell *)currentCell;
+@end
+@interface AWEAwemeDetailTableViewCell (DYYYDetailHost)
+- (UIViewController *)viewController;
+@end
+@interface AWEAwemeDetailCellViewController (DYYYDetailHost)
+- (UIViewController *)videoController;
+@end
+
 @class DYYYFullscreenPlayerState;
 @interface DYYYFullscreenCoordinator ()
 + (void)yieldMediaHost:(UIView *)host state:(DYYYFullscreenPlayerState *)state frame:(CGRect)frame;
@@ -146,15 +157,18 @@
     NSString *source = [self contentSourceForController:controller];
     return [source isEqualToString:@"homepage_hot"] || [source isEqualToString:@"homepage_follow"];
 }
-+ (BOOL)usesDetailLayoutForController:(UIViewController *)controller {
++ (AWEAwemeDetailTableViewController *)detailPageForController:(UIViewController *)controller {
     Class detailClass = NSClassFromString(@"AWEAwemeDetailTableViewController");
     Class remoteClass = NSClassFromString(@"AFDPlayRemoteFeedTableViewController");
-    BOOL detail = NO;
+    AWEAwemeDetailTableViewController *page = nil;
     for (NSUInteger depth = 0; controller && depth < 8; depth++, controller = controller.parentViewController) {
-        if (remoteClass && [controller isKindOfClass:remoteClass]) return NO;
-        if ([controller isKindOfClass:detailClass]) detail = YES;
+        if (remoteClass && [controller isKindOfClass:remoteClass]) return nil;
+        if (!page && [controller isKindOfClass:detailClass]) page = (AWEAwemeDetailTableViewController *)controller;
     }
-    return detail;
+    return page;
+}
++ (BOOL)usesDetailLayoutForController:(UIViewController *)controller {
+    return [self detailPageForController:controller] != nil;
 }
 + (UIScrollView *)pagingViewForCell:(UIView *)cell {
     for (UIView *view = cell.superview; view; view = view.superview) {
@@ -997,6 +1011,45 @@
     state.yieldedMediaHostWindow = host.window;
     state.yieldedMediaHostFrame = frame;
 }
++ (UIViewController *)currentDetailCellForPage:(AWEAwemeDetailTableViewController *)page window:(UIWindow *)window {
+    if (!window || page.viewIfLoaded.window != window || [self hasCommentInWindow:window] ||
+        ![page respondsToSelector:@selector(currentCell)]) return nil;
+    UITableViewCell *cell = page.currentCell;
+    if (![cell isKindOfClass:UITableViewCell.class] || cell.window != window ||
+        ![cell respondsToSelector:@selector(viewController)]) return nil;
+    UIViewController *detailCell = [(AWEAwemeDetailTableViewCell *)cell viewController];
+    if (![detailCell isKindOfClass:UIViewController.class] || detailCell.viewIfLoaded.window != window) return nil;
+    id interaction = [detailCell respondsToSelector:@selector(interactionController)] ?
+        [(AWEAwemeDetailCellViewController *)detailCell interactionController] : nil;
+    for (NSString *name in @[@"isCommentVCShowing", @"isCommentListShowing"]) {
+        SEL selector = NSSelectorFromString(name);
+        if (![interaction respondsToSelector:selector]) continue;
+        BOOL (*showing)(id, SEL) = (BOOL (*)(id, SEL))[interaction methodForSelector:selector];
+        if (showing(interaction, selector)) return nil;
+    }
+    return detailCell;
+}
++ (BOOL)detailZoomPreservesParent:(UIView *)parent controller:(UIViewController *)controller window:(UIWindow *)window {
+    AWEAwemeDetailTableViewController *page = [self detailPageForController:controller];
+    UIView *root = page.viewIfLoaded;
+    if (!root || CGAffineTransformIsIdentity(root.transform) ||
+        ![page respondsToSelector:@selector(activeBottomBar)] || page.activeBottomBar) return NO;
+    UIViewController *cell = [self currentDetailCellForPage:page window:window];
+    if (!cell || cell != controller.parentViewController || ![cell respondsToSelector:@selector(videoController)] ||
+        [(AWEAwemeDetailCellViewController *)cell videoController] != controller ||
+        [self isImageContentController:cell]) return NO;
+
+    // 转场包裹层可能抵消页面缩放。只看本次实际写入的父坐标，不使用缩放中的 page.frame。
+    CGRect local = parent.bounds;
+    if (![DYYYFullscreenGeometry isUsablePlayerFrame:local]) return NO;
+    CGFloat x0 = CGRectGetMinX(local), x1 = CGRectGetMaxX(local);
+    CGFloat y0 = CGRectGetMinY(local), y1 = CGRectGetMaxY(local);
+    return [DYYYFullscreenGeometry isCompensatedDetailZoom:root.transform local:local viewport:window.bounds
+        topLeft:[parent convertPoint:CGPointMake(x0, y0) toView:window]
+        topRight:[parent convertPoint:CGPointMake(x1, y0) toView:window]
+        bottomLeft:[parent convertPoint:CGPointMake(x0, y1) toView:window]
+        bottomRight:[parent convertPoint:CGPointMake(x1, y1) toView:window]];
+}
 + (void)applyMediaHost:(UIView *)host controller:(UIViewController *)controller
                 window:(UIWindow *)window target:(CGRect)target enabled:(BOOL)enabled detail:(BOOL)detail {
     UIView *parent = host.superview;
@@ -1014,15 +1067,19 @@
         state.mediaHostWindow == window && CGRectEqualToRect(state.mediaHostParentBounds, parent.bounds);
     BOOL sameYieldedBinding = state.yieldedMediaHostParent == parent &&
         state.yieldedMediaHostController == controller && state.yieldedMediaHostWindow == window;
-    BOOL identityHierarchy = YES;
     if (detail) {
+        // 转场不允许改动正在变换的宿主及直接父视图。只有更外层的页面缩放
+        // 已被转场容器抵消时，才可在稳定的父 bounds 内沿用同一提交路径。
         for (UIView *ancestor = host; ancestor && ancestor != window; ancestor = ancestor.superview) {
-            if (!CGAffineTransformIsIdentity(ancestor.transform)) { identityHierarchy = NO; break; }
+            if (CGAffineTransformIsIdentity(ancestor.transform)) continue;
+            BOOL stable = ancestor != host && ancestor != parent &&
+                [self detailZoomPreservesParent:parent controller:controller window:window];
+            if (!stable) {
+                if (state.mediaHost) [self yieldMediaHost:host state:state frame:current];
+                return;
+            }
+            break;
         }
-    }
-    if (detail && !identityHierarchy) {
-        if (state.mediaHost) [self yieldMediaHost:host state:state frame:current];
-        return;
     }
     if (state.mediaHost) {
         if (sameBinding) {
@@ -1092,30 +1149,9 @@
 + (void)detailPageDidAppear:(UIViewController *)controller {
     if (![NSThread isMainThread] || !controller || !DYYYGetBool(@"DYYYEnableFullScreen") ||
         ![self usesDetailLayoutForController:controller]) return;
-    UIView *page = controller.viewIfLoaded;
-    UIWindow *window = page.window;
-    if (!page || !window || [self hasCommentInWindow:window]) return;
-
-    SEL currentCellSelector = NSSelectorFromString(@"currentCell");
-    if (![controller respondsToSelector:currentCellSelector]) return;
-    id (*currentCellGetter)(id, SEL) = (id (*)(id, SEL))[controller methodForSelector:currentCellSelector];
-    id cell = currentCellGetter(controller, currentCellSelector);
-    if (![cell isKindOfClass:[UITableViewCell class]]) return;
-
-    SEL cellControllerSelector = NSSelectorFromString(@"viewController");
-    if (![cell respondsToSelector:cellControllerSelector]) return;
-    id (*cellControllerGetter)(id, SEL) = (id (*)(id, SEL))[cell methodForSelector:cellControllerSelector];
-    UIViewController *detailCell = cellControllerGetter(cell, cellControllerSelector);
-    if (![detailCell isKindOfClass:[UIViewController class]] || detailCell.viewIfLoaded.window != window) return;
-
-    id interaction = [detailCell respondsToSelector:@selector(interactionController)] ?
-        [(AWEAwemeDetailCellViewController *)detailCell interactionController] : nil;
-    for (NSString *name in @[@"isCommentVCShowing", @"isCommentListShowing"]) {
-        SEL selector = NSSelectorFromString(name);
-        if (![interaction respondsToSelector:selector]) continue;
-        BOOL (*showing)(id, SEL) = (BOOL (*)(id, SEL))[interaction methodForSelector:selector];
-        if (showing(interaction, selector)) return;
-    }
+    UIWindow *window = controller.viewIfLoaded.window;
+    UIViewController *detailCell = [self currentDetailCellForPage:(AWEAwemeDetailTableViewController *)controller window:window];
+    if (!detailCell) return;
 
     // 复用详情 cell 已有的直接播放子控制器入口；不遍历视图树，也不直接写播放器 frame。
     for (UIViewController *child in detailCell.childViewControllers) {

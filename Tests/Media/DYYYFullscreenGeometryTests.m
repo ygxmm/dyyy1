@@ -88,5 +88,42 @@ int DYYYRunFullscreenGeometryTests(void) {
         "普通评论仍等比适配真实渲染比例");
     failures += DYYYFullscreenGeometryCheck(CGRectIsNull([DYYYFullscreenGeometry aspectFit:CGSizeZero inRect:available]),
         "未知媒体尺寸不制造评论缩放");
+
+    // 实测缩放与投影矩形；按原方向构造四角，反例另测同包围盒下的错向。
+    CGAffineTransform zoom = CGAffineTransformMake(0.4847328244274809, 0, 0, 0.4847328244274808,
+                                                   -101.25, -219.50381679389315);
+    CGPoint tl = {0, 0}, tr = {393, 0}, bl = {0, 852}, br = {393, 852};
+    struct DetailZoomCase {
+        CGAffineTransform zoom;
+        CGRect local, viewport;
+        CGPoint tl, tr, bl, br;
+        BOOL expected;
+        const char *name;
+    } zoomCases[] = {
+        {zoom, viewport, viewport, tl, tr, bl, br, YES, "详情入场时四角已补偿到 393×852 窗口"},
+        {{0.75, 0, 0, 0.75, 37, -8}, CGRectMake(-5, 7, 430.25, 931.75), CGRectMake(10, 20, 430, 932),
+         {10, 20}, {440, 20}, {10, 952}, {439.5, 952.5}, YES, "异机型允许不同原点及逐轴 0.5pt 投影误差"},
+        {{0.5, 0, 0, 0.5, 0, 0}, viewport, viewport, tl, {196.5, 0}, {0, 426}, {196.5, 426}, NO, "实际投影缩小一半"},
+        {zoom, viewport, viewport, {0, 1}, {393, 1}, {0, 853}, {393, 853}, NO, "投影等大但整体下移"},
+        {zoom, viewport, viewport, tl, bl, tr, br, NO, "外接框和对角不变但右上与左下互换"},
+        {zoom, viewport, viewport, tl, {392.49, 0}, bl, br, NO, "仅右上角横向偏差超过 0.5pt"},
+        {zoom, saved, viewport, tl, tr, bl, br, NO, "792pt 视频容器不能代替全屏父 bounds"},
+        {zoom, CGRectMake(0, 0, 392.5, 852), viewport, tl, tr, bl, br, NO, "局部宽度相差恰好 0.5pt"},
+        {CGAffineTransformIdentity, viewport, viewport, tl, tr, bl, br, NO, "单位变换无需补偿"},
+        {{1.1, 0, 0, 1.1, 0, 0}, viewport, viewport, tl, tr, bl, br, NO, "放大不属于入场缩小"},
+        {{0.5, 0, 0, 0.6, 0, 0}, viewport, viewport, tl, tr, bl, br, NO, "拒绝非等比缩小"},
+        {{0.4, 0.3, -0.3, 0.4, 0, 0}, viewport, viewport, tl, tr, bl, br, NO, "拒绝缩小叠加旋转"},
+        {{-0.5, 0, 0, 0.5, 0, 0}, viewport, viewport, tl, tr, bl, br, NO, "拒绝镜像"},
+        {{0.5, 0, 0, 0.5, INFINITY, 0}, viewport, viewport, tl, tr, bl, br, NO, "拒绝非有限平移"},
+        {zoom, viewport, viewport, tl, tr, {0, NAN}, br, NO, "拒绝非有限投影坐标"},
+        {zoom, CGRectMake(NAN, 0, 393, 852), viewport, tl, tr, bl, br, NO, "拒绝非有限局部原点"},
+        {zoom, CGRectZero, CGRectZero, tl, tl, tl, tl, NO, "空矩形即使四角重合也无效"}
+    };
+    for (NSUInteger i = 0; i < sizeof(zoomCases) / sizeof(zoomCases[0]); i++) {
+        const struct DetailZoomCase *test = &zoomCases[i];
+        BOOL compensated = [DYYYFullscreenGeometry isCompensatedDetailZoom:test->zoom local:test->local
+            viewport:test->viewport topLeft:test->tl topRight:test->tr bottomLeft:test->bl bottomRight:test->br];
+        failures += DYYYFullscreenGeometryCheck(compensated == test->expected, test->name);
+    }
     return failures;
 }

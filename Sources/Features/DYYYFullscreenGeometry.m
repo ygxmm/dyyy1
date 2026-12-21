@@ -13,6 +13,24 @@
     return !CGRectIsNull(frame) && !CGRectIsInfinite(frame) && frame.size.width > 0 && frame.size.height > 0 &&
         isfinite(frame.origin.x) && isfinite(frame.origin.y) && isfinite(frame.size.width) && isfinite(frame.size.height);
 }
++ (BOOL)isCompensatedDetailZoom:(CGAffineTransform)zoom local:(CGRect)local viewport:(CGRect)viewport
+                        topLeft:(CGPoint)tl topRight:(CGPoint)tr bottomLeft:(CGPoint)bl bottomRight:(CGPoint)br {
+    // 不能比较 a == d：同一次等比缩放的两个分量可能只差一次浮点舍入。
+    if (!(zoom.a > 0 && zoom.a < 1 && zoom.d > 0 && zoom.d < 1) ||
+        zoom.b != 0 || zoom.c != 0 || !isfinite(zoom.tx) || !isfinite(zoom.ty) ||
+        fabs(zoom.a - zoom.d) > 1e-6 * fmax(zoom.a, zoom.d) ||
+        ![self isUsablePlayerFrame:local] || ![self isUsablePlayerFrame:viewport]) return NO;
+    const CGFloat tolerance = 0.5;
+    if (fabs(local.size.width - viewport.size.width) >= tolerance ||
+        fabs(local.size.height - viewport.size.height) >= tolerance) return NO;
+    // 包围盒相同也可能是镜像或旋转，逐角按原方向核对。NaN 不得通过。
+    CGFloat left = CGRectGetMinX(viewport), right = CGRectGetMaxX(viewport);
+    CGFloat top = CGRectGetMinY(viewport), bottom = CGRectGetMaxY(viewport);
+    return fabs(tl.x - left) <= tolerance && fabs(tl.y - top) <= tolerance &&
+           fabs(tr.x - right) <= tolerance && fabs(tr.y - top) <= tolerance &&
+           fabs(bl.x - left) <= tolerance && fabs(bl.y - bottom) <= tolerance &&
+           fabs(br.x - right) <= tolerance && fabs(br.y - bottom) <= tolerance;
+}
 + (BOOL)awaitsNativePlayerFrame:(BOOL)awaiting adjusted:(BOOL)adjusted current:(CGRect)current lastApplied:(CGRect)lastApplied {
     // 清掉缓存资格不会清掉视图上的旧结果；必须一直等到本上下文可信的原生输入。
     return (awaiting || adjusted) && CGRectEqualToRect(current, lastApplied);

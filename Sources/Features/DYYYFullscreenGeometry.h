@@ -5,6 +5,9 @@
 @interface DYYYFullscreenGeometry : NSObject
 + (CGRect)translateRect:(CGRect)rect fromReference:(CGRect)previous toReference:(CGRect)current;
 + (BOOL)isUsablePlayerFrame:(CGRect)frame;
+/// 详情入场：外层缩小但局部坐标系仍原向、等大铺满窗口；四点均在同一个窗口中。
++ (BOOL)isCompensatedDetailZoom:(CGAffineTransform)zoom local:(CGRect)local viewport:(CGRect)viewport
+                        topLeft:(CGPoint)tl topRight:(CGPoint)tr bottomLeft:(CGPoint)bl bottomRight:(CGPoint)br;
 + (BOOL)awaitsNativePlayerFrame:(BOOL)awaiting adjusted:(BOOL)adjusted current:(CGRect)current lastApplied:(CGRect)lastApplied;
 /// 仅撤销仍可精确归属于本模块的评论改写；普通播放或原生已更新几何时使用当前 frame。
 + (CGRect)nativePlayerFrameForLayout:(CGRect)current savedNative:(CGRect)native lastApplied:(CGRect)lastApplied adjusted:(BOOL)adjusted;

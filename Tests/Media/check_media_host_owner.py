@@ -77,10 +77,14 @@ check('+ (void)detailPageDidAppear:(UIViewController *)controller;' in HEADER an
                 r'\[DYYYFullscreenCoordinator detailPageDidAppear:self\];\s*\}', page.group(1)) and
       XM.count('detailPageDidAppear:self') == 1,
       '详情首开只在已有页面出现回调的原生实现之后交接一次')
+current = method(SOURCE, '+ (UIViewController *)currentDetailCellForPage:')
+zoom = method(SOURCE, '+ (BOOL)detailZoomPreservesParent:')
+page_owner = method(SOURCE, '+ (AWEAwemeDetailTableViewController *)detailPageForController:')
 check(all(term in appeared for term in ('isMainThread', 'DYYYEnableFullScreen', 'usesDetailLayoutForController:',
-      'currentCell', 'viewController', 'childViewControllers', 'viewIfLoaded', 'hasCommentInWindow:',
-      'interactionController', 'isCommentVCShowing', 'isCommentListShowing', 'layoutDetailVideoContainer:child')),
-      '只接受同窗当前作品的直接视频子控制器，排除关态和评论')
+      'currentDetailCellForPage:', 'childViewControllers', 'viewIfLoaded', 'layoutDetailVideoContainer:child')) and
+      all(term in current for term in ('page.currentCell', 'viewController', 'viewIfLoaded.window != window',
+      'hasCommentInWindow:', 'interactionController', 'isCommentVCShowing', 'isCommentListShowing')),
+      '同窗当前详情行与评论排除由入场和显示完成共用')
 check('child.viewIfLoaded.window != window' in appeared and
       'containsString:@"Merge"' in appeared and
       'containsString:@"PlayVideoViewController"' in appeared and
@@ -90,4 +94,21 @@ check(not any(term in appeared for term in ('UIScreen', '792', '852', '60.0', 'd
       'subviews', 'layoutIfNeeded', 'setNeedsLayout', 'TTPlayerView', 'applyMediaHost:',
       'setFrame:', '.frame =', '.bounds =', '.center =', 'clipsToBounds =')),
       '出现回调不写尺寸、不重排分页、不扫视图树')
-print('media host owner checks: 18 passed')
+check('AFDPlayRemoteFeedTableViewController' in page_owner and 'return nil;' in page_owner and
+      'detailPageForController:controller' in zoom and 'currentDetailCellForPage:page window:window' in zoom and
+      'cell.window != window' in current and 'cell != controller.parentViewController' in zoom and
+      'videoController] != controller' in zoom and 'page.activeBottomBar' in zoom and 'isImageContentController:cell' in zoom,
+      '缩放例外必须是当前行直接绑定的视频，排除远程页、图文及活动底栏')
+check('isCompensatedDetailZoom:root.transform local:local viewport:window.bounds' in zoom and
+      'CGRect local = parent.bounds;' in zoom and
+      all(zoom.count(f'[parent convertPoint:CGPointMake(x{x}, y{y}) toView:window]') == 1
+          for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))),
+      '按父 bounds 四个有方向的角点核准窗口投影，而非外接框')
+check('ancestor != host && ancestor != parent' in apply and
+      apply.index('detailZoomPreservesParent:') < apply.index('yieldMediaHost:') < apply.index('host.frame = target;') and
+      apply.count('host.frame = target;') == 1 and 'state.nativeHostFrame = current;' in apply,
+      '仅放开外层已抵消的缩放，保留让权、基线和唯一提交点')
+check(not any(x in zoom + current for x in ('UIScreen', '792', '852', '60.0', 'dispatch_', 'TTPlayerView',
+      'layoutIfNeeded', 'setNeedsLayout', '.frame =', '.bounds =', '.center =', 'subviews', 'nextResponder', 'valueForKey:')),
+      '新判定不写视图、不搜索响应链、不依赖设备和延时')
+print('media host owner checks: 22 passed')
