@@ -3,6 +3,7 @@
 #import "DYYYRuntimeHookInstaller.h"
 #import <objc/runtime.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Bind only the exact comment-button callback receiver and its direct
@@ -11,7 +12,9 @@ static Class gDYYYReplyBaseFooterClass;
 static Class gDYYYReplyFooterClass;
 static Class gDYYYReplyMagicListClass;
 static Class gDYYYReplyInteractionButtonClass;
+static Ivar gDYYYReplyExpandButtonIvar;
 static IMP gDYYYReplyFooterReuseOriginal;
+static IMP gDYYYReplyBaseFooterLayoutOriginal;
 static NSMutableArray *gDYYYReplyEntries;
 static __weak UICollectionView *gDYYYReplyBoundList;
 static BOOL gDYYYReplyActive;
@@ -40,7 +43,8 @@ static BOOL DYYYReplyExactClass(id object, Class expected) {
 
 static BOOL DYYYReplyIsExpansionText(NSString *text) {
     if (![text isKindOfClass:NSString.class] || text.length == 0) return NO;
-    if ([text isEqualToString:@"展开更多回复"] ||
+    if ([text isEqualToString:@"展开更多"] ||
+        [text isEqualToString:@"展开更多回复"] ||
         [text isEqualToString:@"展开更多条回复"] ||
         [text isEqualToString:@"查看更多回复"]) {
         return YES;
@@ -111,8 +115,8 @@ static BOOL DYYYReplyEntryIdentityMatches(DYYYCommentReplyGlassEntry *entry) {
     UIView *footer = entry.footer;
     UICollectionView *list = entry.list;
     if (!label || !button || !baseFooter || !footer || !list ||
-        !gDYYYReplyInteractionButtonClass || !gDYYYReplyMagicListClass) return NO;
-    if (![button isKindOfClass:gDYYYReplyInteractionButtonClass] ||
+        !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass) return NO;
+    if (![button isKindOfClass:UIButton.class] ||
         !DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass) ||
         !DYYYReplyExactClass(footer, gDYYYReplyFooterClass) ||
         ![list isKindOfClass:gDYYYReplyMagicListClass] ||
@@ -194,8 +198,7 @@ static void DYYYReplyDropEntriesNotForList(UICollectionView *list) {
 static BOOL DYYYReplyBinding(UIButton *button, UIView **baseFooterOut,
                              UILabel **labelOut, UIView **footerOut,
                              UICollectionView **listOut, NSString **textOut) {
-    if (!button || !gDYYYReplyInteractionButtonClass ||
-        ![button isKindOfClass:gDYYYReplyInteractionButtonClass] ||
+    if (!button || ![button isKindOfClass:UIButton.class] ||
         !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass) {
         return NO;
     }
@@ -369,6 +372,30 @@ static void DYYYReplyFooterPrepareForReuse(id self, SEL cmd) {
     }
 }
 
+static Ivar DYYYReplyDeclaredIvar(Class cls, const char *name) {
+    if (!cls || !name) return NULL;
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    Ivar match = NULL;
+    for (unsigned int index = 0; index < count; index++) {
+        const char *candidate = ivar_getName(ivars[index]);
+        if (candidate && strcmp(candidate, name) == 0) { match = ivars[index]; break; }
+    }
+    free(ivars);
+    return match;
+}
+static void DYYYReplyBaseFooterLayout(id self, SEL cmd) {
+    if (gDYYYReplyBaseFooterLayoutOriginal)
+        ((void (*)(id, SEL))gDYYYReplyBaseFooterLayoutOriginal)(self, cmd);
+    if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy ||
+        !DYYYReplyExactClass(self, gDYYYReplyBaseFooterClass) || !gDYYYReplyExpandButtonIvar) return;
+    id candidate = object_getIvar(self, gDYYYReplyExpandButtonIvar);
+    if (![candidate isKindOfClass:UIButton.class] || ((UIView *)candidate).superview != (UIView *)self) return;
+    gDYYYReplyBusy = YES;
+    @try { DYYYReplyHandleObservedButton((UIButton *)candidate); }
+    @finally { gDYYYReplyBusy = NO; }
+}
+
 static BOOL DYYYReplyMethodMatches(Class cls, SEL selector, const char *encoding) {
     Method method = cls ? class_getInstanceMethod(cls, selector) : NULL;
     const char *actual = method ? method_getTypeEncoding(method) : NULL;
@@ -394,21 +421,27 @@ void DYYYCommentReplyGlassInstall(void) {
     Class footer = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentFooterView");
     Class magicList = NSClassFromString(@"AWEListKitMagicCollectionView");
     Class button = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseButton");
+    Ivar expandButton = DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton");
+    const char *expandButtonType = expandButton ? ivar_getTypeEncoding(expandButton) : NULL;
     const char *layoutABI = "v16@0:8";
-    if (!baseFooter || !footer || !magicList || !button ||
-        ![button isSubclassOfClass:UIButton.class] ||
+    if (!baseFooter || !footer || !magicList || !button || !expandButton || !expandButtonType ||
+        expandButtonType[0] != '@' || ![button isSubclassOfClass:UIButton.class] ||
+        !DYYYReplyMethodMatches(baseFooter, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(button, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)) return;
-    // The button layout hook is owned by DYYYCommentGlass. No Swift ivar
-    // lookup, lazy expandButton accessor, or additional layout hook is used.
-    if (!DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse",
-                               @selector(prepareForReuse), layoutABI,
-                               (IMP)DYYYReplyFooterPrepareForReuse,
-                               &gDYYYReplyFooterReuseOriginal)) return;
     gDYYYReplyBaseFooterClass = baseFooter;
     gDYYYReplyFooterClass = footer;
     gDYYYReplyMagicListClass = magicList;
     gDYYYReplyInteractionButtonClass = button;
+    gDYYYReplyExpandButtonIvar = expandButton;
+    if (!DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse",
+                               @selector(prepareForReuse), layoutABI,
+                               (IMP)DYYYReplyFooterPrepareForReuse,
+                               &gDYYYReplyFooterReuseOriginal)) return;
+    if (!DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout",
+                               @selector(layoutSubviews), layoutABI,
+                               (IMP)DYYYReplyBaseFooterLayout,
+                               &gDYYYReplyBaseFooterLayoutOriginal)) return;
     DYYYReplyEntryList();
     gDYYYReplyInstalled = YES;
 }

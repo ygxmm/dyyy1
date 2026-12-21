@@ -11,6 +11,7 @@ SOURCE = (FEATURES / "DYYYCommentReplyGlass.m").read_text()
 GLASS = (FEATURES / "DYYYCommentGlass.m").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
 RUNNER = (ROOT / "Tests/Media/run_media_tests.sh").read_text()
+FOOTER_EXPAND_IVAR = "$__lazy_storage_$_expandButton"
 
 
 def enclosing_function(text, token):
@@ -32,9 +33,8 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn("DYYYCommentReplyGlassSuspendList(UICollectionView *list)", HEADER)
         self.assertEqual(HEADER.count("FOUNDATION_EXPORT"), 4)
 
-    def test_no_private_ivar_or_view_tree_fallback(self):
+    def test_no_view_tree_fallback_and_exact_classdump_ivar(self):
         for forbidden in (
-            "class_getInstanceVariable", "ivar_getTypeEncoding", "object_getIvar",
             "object_setIvar", "valueForKey", "subviews", "visibleCells",
             "isDescendantOfView:", "nextResponder", "objc_msgSend",
             "dispatch_after", "NSTimer", "UIWindow *", "clearBackgroundRecursively",
@@ -44,22 +44,50 @@ class ReplyGlassContractTests(unittest.TestCase):
             "AWECommentPanelListSwiftImpl.CommentBaseFooterView",
             "AWECommentPanelListSwiftImpl.CommentFooterView",
             "AWEListKitMagicCollectionView",
-            "AWECommentSwiftBizUI.CommentInteractionBaseButton",
+            FOOTER_EXPAND_IVAR,
+            "class_copyIvarList", "ivar_getTypeEncoding", "object_getIvar",
             "button.titleLabel", "label.superview != button",
             "button.superview", "baseFooter.superview", "footer.superview",
         ):
             self.assertIn(token, SOURCE)
+        self.assertIn(FOOTER_EXPAND_IVAR, SOURCE)
         self.assertNotIn("label.layer.backgroundColor", SOURCE)
         self.assertNotIn("label.opaque =", SOURCE)
 
-    def test_observer_uses_existing_exact_button_layout_after_native(self):
+    def test_footer_layout_uses_exact_declared_expand_button_only(self):
+        layout = enclosing_function(SOURCE, "static void DYYYReplyBaseFooterLayout")
+        self.assertEqual(layout.count("gDYYYReplyBaseFooterLayoutOriginal)(self, cmd)"), 1)
+        self.assertIn("DYYYReplyExactClass(self, gDYYYReplyBaseFooterClass)", layout)
+        self.assertIn("object_getIvar(self, gDYYYReplyExpandButtonIvar)", layout)
+        self.assertIn("((UIView *)candidate).superview != (UIView *)self", layout)
+        self.assertIn("DYYYReplyHandleObservedButton((UIButton *)candidate)", layout)
+        self.assertLess(layout.index("gDYYYReplyBaseFooterLayoutOriginal)(self, cmd)"),
+                        layout.index("object_getIvar(self, gDYYYReplyExpandButtonIvar)"))
+        self.assertIn('DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton")', SOURCE)
+        self.assertIn("expandButtonType[0] != '@'", SOURCE)
+        self.assertIn('DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout"', SOURCE)
+        binding = SOURCE[SOURCE.index("static BOOL DYYYReplyBinding"):
+                         SOURCE.index("static BOOL DYYYReplyListIsActive")]
+        self.assertIn("[button isKindOfClass:UIButton.class]", binding)
+        self.assertIn("DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass)", binding)
+        self.assertIn("DYYYReplyExactClass(footer, gDYYYReplyFooterClass)", binding)
+
+    def test_screenshot_expand_more_is_an_action_but_fold_is_not(self):
+        action = SOURCE[SOURCE.index("static BOOL DYYYReplyIsExpansionText"):
+                        SOURCE.index("static BOOL DYYYReplySameString")]
+        self.assertIn('@"展开更多"', action)
+        self.assertIn('@"展开更多回复"', action)
+        self.assertIn('@"展开更多条回复"', action)
+        self.assertIn('@"查看更多回复"', action)
+        self.assertNotIn("收起", action)
+
+    def test_observer_keeps_panel_button_layout_after_native(self):
         layout = GLASS[GLASS.index("static void PanelButtonLayout"):]
         layout = layout[:layout.index("\n}") + 2]
         self.assertEqual(layout.count("origButtonLayout)(button, cmd)"), 1)
         self.assertLess(layout.index("origButtonLayout)(button, cmd)"),
                         layout.index("DYYYCommentReplyGlassObserveButton"))
         self.assertIn("DYYYReplyHandleObservedButton(button)", SOURCE)
-        self.assertNotIn("DYYYReplyBaseLayout", SOURCE)
 
     def test_reuse_hook_releases_before_single_native_call(self):
         reuse = SOURCE[SOURCE.index("static void DYYYReplyFooterPrepareForReuse"):
@@ -69,15 +97,17 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertEqual(reuse.count("gDYYYReplyFooterReuseOriginal)(self, cmd)"), 1)
         self.assertIn("@finally", reuse)
 
-    def test_install_is_abi_guarded_without_unavailable_ivars(self):
+    def test_install_is_abi_guarded_and_ivar_type_checked(self):
         install = SOURCE[SOURCE.index("void DYYYCommentReplyGlassInstall(void)"):
                          SOURCE.index("void DYYYCommentReplyGlassSetList")]
         self.assertIn('const char *layoutABI = "v16@0:8"', install)
+        self.assertIn("DYYYReplyMethodMatches(baseFooter, @selector(layoutSubviews), layoutABI)", install)
         self.assertIn("DYYYReplyMethodMatches(button, @selector(layoutSubviews), layoutABI)", install)
         self.assertIn("DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)", install)
+        self.assertIn('DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout"', install)
         self.assertIn('DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse"', install)
-        self.assertNotIn("class_getInstanceVariable", install)
-        self.assertNotIn("DYYYReplyBaseLayout", install)
+        self.assertIn('expandButtonType[0] != \'@\'', install)
+        self.assertNotIn("valueForKey", install)
 
     def test_color_restore_ignores_action_identity_but_requires_owned_clear(self):
         restore = SOURCE[SOURCE.index("static BOOL DYYYReplyCanRestore"):
