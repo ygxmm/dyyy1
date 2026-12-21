@@ -6,15 +6,17 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Bind only the exact comment-button callback receiver and its direct
-// label/button/base-footer/footer/list chain. Never search a view tree.
+// Bind only the declared expandButton ivar and its direct label/footer/list
+// chain. Button classes and displayed strings are not identity checks.
 static Class gDYYYReplyBaseFooterClass;
 static Class gDYYYReplyFooterClass;
 static Class gDYYYReplyMagicListClass;
 static Class gDYYYReplyInteractionButtonClass;
+static Class gDYYYReplyButtonLabelClass;
 static Ivar gDYYYReplyExpandButtonIvar;
 static IMP gDYYYReplyFooterReuseOriginal;
 static IMP gDYYYReplyBaseFooterLayoutOriginal;
+static IMP gDYYYReplyLabelBackgroundOriginal;
 static NSMutableArray *gDYYYReplyEntries;
 static __weak UICollectionView *gDYYYReplyBoundList;
 static BOOL gDYYYReplyActive;
@@ -27,8 +29,6 @@ static BOOL gDYYYReplyBusy;
 @property(nonatomic, weak) UIView *baseFooter;
 @property(nonatomic, weak) UIView *footer;
 @property(nonatomic, weak) UICollectionView *list;
-@property(nonatomic, copy) NSString *actionText;
-@property(nonatomic, copy) NSString *buttonActionText;
 @property(nonatomic, strong) UIColor *nativeBackgroundColor;
 @property(nonatomic, strong) UIColor *appliedClearColor;
 @property(nonatomic, assign) BOOL applied;
@@ -39,29 +39,6 @@ static BOOL gDYYYReplyBusy;
 
 static BOOL DYYYReplyExactClass(id object, Class expected) {
     return object && expected && object_getClass(object) == expected;
-}
-
-static BOOL DYYYReplyIsExpansionText(NSString *text) {
-    if (![text isKindOfClass:NSString.class] || text.length == 0) return NO;
-    if ([text isEqualToString:@"展开更多"] ||
-        [text isEqualToString:@"展开更多回复"] ||
-        [text isEqualToString:@"展开更多条回复"] ||
-        [text isEqualToString:@"查看更多回复"]) {
-        return YES;
-    }
-    if (![text hasPrefix:@"展开"] || ![text hasSuffix:@"条回复"]) return NO;
-    NSUInteger prefixLength = [@"展开" length];
-    NSUInteger suffixLength = [@"条回复" length];
-    if (text.length <= prefixLength + suffixLength) return NO;
-    NSString *count = [text substringWithRange:NSMakeRange(prefixLength,
-                                                            text.length - prefixLength - suffixLength)];
-    if (count.length > 4) return NO;
-    NSCharacterSet *nonDecimal = [NSCharacterSet decimalDigitCharacterSet].invertedSet;
-    return [count rangeOfCharacterFromSet:nonDecimal].location == NSNotFound;
-}
-
-static BOOL DYYYReplySameString(NSString *left, NSString *right) {
-    return left == right || (left && right && [left isEqualToString:right]);
 }
 
 static UIColor *DYYYReplyResolvedColor(UIColor *color, UITraitCollection *traits) {
@@ -115,13 +92,15 @@ static BOOL DYYYReplyEntryIdentityMatches(DYYYCommentReplyGlassEntry *entry) {
     UIView *footer = entry.footer;
     UICollectionView *list = entry.list;
     if (!label || !button || !baseFooter || !footer || !list ||
-        !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass) return NO;
+        !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass ||
+        !gDYYYReplyButtonLabelClass || !gDYYYReplyExpandButtonIvar) return NO;
     if (![button isKindOfClass:UIButton.class] ||
         !DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass) ||
         !DYYYReplyExactClass(footer, gDYYYReplyFooterClass) ||
         ![list isKindOfClass:gDYYYReplyMagicListClass] ||
-        ![NSStringFromClass(object_getClass(label)) isEqualToString:@"UIButtonLabel"]) return NO;
-    return button.titleLabel == label && label.superview == button &&
+        !DYYYReplyExactClass(label, gDYYYReplyButtonLabelClass)) return NO;
+    return object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) == button &&
+           button.titleLabel == label && label.superview == button &&
            button.superview == baseFooter && baseFooter.superview == footer &&
            footer.superview == list;
 }
@@ -135,7 +114,7 @@ static BOOL DYYYReplyHasOwnedClearColor(DYYYCommentReplyGlassEntry *entry) {
 static BOOL DYYYReplyCanRestore(DYYYCommentReplyGlassEntry *entry) {
     UILabel *label = entry.label;
     if (!entry || !entry.applied || !entry.nativeBackgroundColor || !label ||
-        ![NSStringFromClass(object_getClass(label)) isEqualToString:@"UIButtonLabel"] ||
+        !DYYYReplyExactClass(label, gDYYYReplyButtonLabelClass) ||
         !DYYYReplyHasOwnedClearColor(entry)) return NO;
     return YES;
 }
@@ -197,30 +176,26 @@ static void DYYYReplyDropEntriesNotForList(UICollectionView *list) {
 
 static BOOL DYYYReplyBinding(UIButton *button, UIView **baseFooterOut,
                              UILabel **labelOut, UIView **footerOut,
-                             UICollectionView **listOut, NSString **textOut) {
+                             UICollectionView **listOut) {
     if (!button || ![button isKindOfClass:UIButton.class] ||
-        !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass) {
+        !gDYYYReplyBaseFooterClass || !gDYYYReplyFooterClass || !gDYYYReplyMagicListClass ||
+        !gDYYYReplyButtonLabelClass || !gDYYYReplyExpandButtonIvar) {
         return NO;
     }
     UILabel *label = button.titleLabel;
-    if (![NSStringFromClass(object_getClass(label)) isEqualToString:@"UIButtonLabel"] ||
-        label.superview != button) return NO;
+    if (!DYYYReplyExactClass(label, gDYYYReplyButtonLabelClass) || label.superview != button) return NO;
     UIView *baseFooter = button.superview;
-    if (!DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass)) return NO;
+    if (!DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass) ||
+        object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) != button) return NO;
     UIView *footer = baseFooter.superview;
     if (!DYYYReplyExactClass(footer, gDYYYReplyFooterClass)) return NO;
     UIView *listView = footer.superview;
     if (![listView isKindOfClass:UICollectionView.class] ||
         ![listView isKindOfClass:gDYYYReplyMagicListClass]) return NO;
-    NSString *text = label.text;
-    NSString *buttonText = button.currentTitle;
-    if (!DYYYReplyIsExpansionText(text) ||
-        (buttonText.length && !DYYYReplyIsExpansionText(buttonText))) return NO;
     if (baseFooterOut) *baseFooterOut = baseFooter;
     if (labelOut) *labelOut = label;
     if (footerOut) *footerOut = footer;
     if (listOut) *listOut = (UICollectionView *)listView;
-    if (textOut) *textOut = text;
     return YES;
 }
 
@@ -239,8 +214,6 @@ static BOOL DYYYReplyApplyEntry(DYYYCommentReplyGlassEntry *entry, UICollectionV
         return NO;
     }
     entry.nativeBackgroundColor = label.backgroundColor;
-    entry.actionText = [label.text copy];
-    entry.buttonActionText = [entry.button.currentTitle copy];
     entry.appliedClearColor = UIColor.clearColor;
     entry.applied = YES;
     label.backgroundColor = entry.appliedClearColor;
@@ -255,29 +228,14 @@ static void DYYYReplyReconcileEntry(DYYYCommentReplyGlassEntry *entry,
         return;
     }
     UILabel *label = entry.label;
-    UIButton *button = entry.button;
-    NSString *text = label.text;
-    NSString *buttonText = button.currentTitle;
-    BOOL action = DYYYReplyIsExpansionText(text) &&
-                  (!buttonText.length || DYYYReplyIsExpansionText(buttonText));
-    if (!action) {
-        DYYYReplyDropEntry(entry, YES);
-        return;
-    }
-    if (!DYYYReplySameString(entry.actionText, text) ||
-        !DYYYReplySameString(entry.buttonActionText, buttonText)) {
-        DYYYReplyDropEntry(entry, YES);
-        return;
-    }
     if (entry.applied && DYYYReplyHasOwnedClearColor(entry)) {
-        // Keep the captured native baseline only while both action strings
-        // and this label's exact plugin clear-color ownership still match.
+        // The exact expandButton label still owns our transparent background.
         return;
     }
     if (entry.applied) {
         // Native has written a different background.  Do not restore the old
         // baseline over it.  If the new value is the measured native color,
-        // it becomes the fresh baseline for the same registered object.
+        // it becomes the fresh baseline for this same expandButton label.
         if (!DYYYReplyIsMeasuredBackground(label.backgroundColor, label.traitCollection)) {
             DYYYReplyDropEntry(entry, NO);
             return;
@@ -285,7 +243,6 @@ static void DYYYReplyReconcileEntry(DYYYCommentReplyGlassEntry *entry,
         entry.applied = NO;
         entry.appliedClearColor = nil;
         entry.nativeBackgroundColor = label.backgroundColor;
-        entry.actionText = [text copy];
     }
     if (!DYYYReplyIsMeasuredBackground(label.backgroundColor, label.traitCollection)) {
         DYYYReplyDropEntry(entry, NO);
@@ -304,10 +261,12 @@ static void DYYYReplyHandleObservedButton(UIButton *button) {
     UILabel *label = nil;
     UIView *footer = nil;
     UICollectionView *list = nil;
-    NSString *text = nil;
-    if (!DYYYReplyBinding(button, &baseFooter, &label, &footer, &list, &text)) {
+    if (!DYYYReplyBinding(button, &baseFooter, &label, &footer, &list)) {
         DYYYReplyDropEntriesForButton(button);
-        if (baseFooter) DYYYReplyDropEntriesForBaseFooter(baseFooter);
+        if (baseFooter && gDYYYReplyExpandButtonIvar &&
+            object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) == button) {
+            DYYYReplyDropEntriesForBaseFooter(baseFooter);
+        }
         return;
     }
     DYYYReplyDropOtherLabelsForBaseFooter(baseFooter, label);
@@ -332,11 +291,34 @@ static void DYYYReplyHandleObservedButton(UIButton *button) {
     entry.baseFooter = baseFooter;
     entry.footer = footer;
     entry.list = list;
-    entry.actionText = [text copy];
-    entry.buttonActionText = [button.currentTitle copy];
     entry.nativeBackgroundColor = label.backgroundColor;
     [DYYYReplyEntryList() addObject:entry];
     if (DYYYReplyListIsActive(list)) DYYYReplyApplyEntry(entry, list);
+}
+
+static void DYYYReplyButtonLabelSetBackgroundColor(id self, SEL cmd, UIColor *color) {
+    ((void (*)(id, SEL, UIColor *))gDYYYReplyLabelBackgroundOriginal)(self, cmd, color);
+
+    UILabel *label = (UILabel *)self;
+    if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy ||
+        !DYYYReplyExactClass(self, gDYYYReplyButtonLabelClass) ||
+        !DYYYReplyIsMeasuredBackground(label.backgroundColor, label.traitCollection) ||
+        ![label.superview isKindOfClass:UIButton.class]) return;
+
+    UIButton *button = (UIButton *)label.superview;
+    UIView *baseFooter = nil;
+    UILabel *boundLabel = nil;
+    UIView *footer = nil;
+    UICollectionView *list = nil;
+    if (!DYYYReplyBinding(button, &baseFooter, &boundLabel, &footer, &list) ||
+        boundLabel != label || !DYYYReplyListIsActive(list)) return;
+
+    gDYYYReplyBusy = YES;
+    @try {
+        DYYYReplyHandleObservedButton(button);
+    } @finally {
+        gDYYYReplyBusy = NO;
+    }
 }
 
 static void DYYYReplyReconcileBoundList(UICollectionView *list) {
@@ -428,22 +410,26 @@ void DYYYCommentReplyGlassInstall(void) {
     Class footer = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentFooterView");
     Class magicList = NSClassFromString(@"AWEListKitMagicCollectionView");
     Class button = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseButton");
+    Class buttonLabel = NSClassFromString(@"UIButtonLabel");
     Ivar expandButton = DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton");
     const char *expandButtonType = expandButton ? ivar_getTypeEncoding(expandButton) : NULL;
     NSBundle *app = NSBundle.mainBundle;
     BOOL verifiedSwiftBuild = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
         [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
     const char *layoutABI = "v16@0:8";
-    if (!baseFooter || !footer || !magicList || !button || !expandButton ||
+    const char *labelBackgroundABI = "v24@0:8@16";
+    if (!baseFooter || !footer || !magicList || !button || !buttonLabel || !expandButton ||
         !DYYYReplyIvarEncodingIsCompatible(expandButtonType, verifiedSwiftBuild) ||
         ![button isSubclassOfClass:UIButton.class] ||
         !DYYYReplyMethodMatches(baseFooter, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(button, @selector(layoutSubviews), layoutABI) ||
-        !DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)) return;
+        !DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI) ||
+        !DYYYReplyMethodMatches(buttonLabel, @selector(setBackgroundColor:), labelBackgroundABI)) return;
     gDYYYReplyBaseFooterClass = baseFooter;
     gDYYYReplyFooterClass = footer;
     gDYYYReplyMagicListClass = magicList;
     gDYYYReplyInteractionButtonClass = button;
+    gDYYYReplyButtonLabelClass = buttonLabel;
     gDYYYReplyExpandButtonIvar = expandButton;
     if (!DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse",
                                @selector(prepareForReuse), layoutABI,
@@ -453,6 +439,10 @@ void DYYYCommentReplyGlassInstall(void) {
                                @selector(layoutSubviews), layoutABI,
                                (IMP)DYYYReplyBaseFooterLayout,
                                &gDYYYReplyBaseFooterLayoutOriginal)) return;
+    if (!DYYYReplyInstallMethod(buttonLabel, "comment.reply.glass.button-label.background-color",
+                               @selector(setBackgroundColor:), labelBackgroundABI,
+                               (IMP)DYYYReplyButtonLabelSetBackgroundColor,
+                               &gDYYYReplyLabelBackgroundOriginal)) return;
     DYYYReplyEntryList();
     gDYYYReplyInstalled = YES;
 }

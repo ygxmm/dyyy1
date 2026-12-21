@@ -74,14 +74,23 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn("DYYYReplyExactClass(baseFooter, gDYYYReplyBaseFooterClass)", binding)
         self.assertIn("DYYYReplyExactClass(footer, gDYYYReplyFooterClass)", binding)
 
-    def test_screenshot_expand_more_is_an_action_but_fold_is_not(self):
-        action = SOURCE[SOURCE.index("static BOOL DYYYReplyIsExpansionText"):
-                        SOURCE.index("static BOOL DYYYReplySameString")]
-        self.assertIn('@"展开更多"', action)
-        self.assertIn('@"展开更多回复"', action)
-        self.assertIn('@"展开更多条回复"', action)
-        self.assertIn('@"查看更多回复"', action)
-        self.assertNotIn("收起", action)
+    def test_expand_button_identity_comes_from_declared_ivar_not_display_text(self):
+        binding = SOURCE[SOURCE.index("static BOOL DYYYReplyBinding"):
+                         SOURCE.index("static BOOL DYYYReplyListIsActive")]
+        identity = SOURCE[SOURCE.index("static BOOL DYYYReplyEntryIdentityMatches"):
+                          SOURCE.index("static BOOL DYYYReplyHasOwnedClearColor")]
+        self.assertIn("object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) != button", binding)
+        self.assertIn("object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) == button", identity)
+        self.assertIn('"$__lazy_storage_$_expandButton"', SOURCE)
+        self.assertNotIn("DYYYReplyIsExpansionText", SOURCE)
+        self.assertNotIn("actionText", SOURCE)
+        self.assertNotIn("buttonActionText", SOURCE)
+        handler = enclosing_function(SOURCE, "static void DYYYReplyHandleObservedButton")
+        miss = handler[handler.index("if (!DYYYReplyBinding"):handler.index("DYYYReplyDropOtherLabelsForBaseFooter")]
+        self.assertIn("DYYYReplyDropEntriesForButton(button)", miss)
+        self.assertIn("object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) == button", miss)
+        self.assertLess(miss.index("DYYYReplyDropEntriesForButton(button)"),
+                        miss.index("DYYYReplyDropEntriesForBaseFooter(baseFooter)"))
 
     def test_observer_keeps_panel_button_layout_after_native(self):
         layout = GLASS[GLASS.index("static void PanelButtonLayout"):]
@@ -116,6 +125,34 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertNotIn("expandButtonType[0]", install)
         self.assertNotIn("valueForKey", install)
 
+    def test_post_native_button_label_setter_rewrites_only_exact_active_expand_button(self):
+        hook = enclosing_function(SOURCE, "static void DYYYReplyButtonLabelSetBackgroundColor")
+        original = "gDYYYReplyLabelBackgroundOriginal)(self, cmd, color)"
+        self.assertEqual(hook.count(original), 1)
+        self.assertLess(hook.index(original), hook.index("NSThread.isMainThread"))
+        self.assertIn("!gDYYYReplyInstalled || gDYYYReplyBusy", hook)
+        self.assertIn("DYYYReplyExactClass(self, gDYYYReplyButtonLabelClass)", hook)
+        self.assertIn("DYYYReplyIsMeasuredBackground(label.backgroundColor, label.traitCollection)", hook)
+        self.assertIn("[label.superview isKindOfClass:UIButton.class]", hook)
+        self.assertNotIn("gDYYYReplyInteractionButtonClass", hook)
+        self.assertIn("DYYYReplyBinding(button, &baseFooter, &boundLabel, &footer, &list)", hook)
+        self.assertIn("boundLabel != label", hook)
+        self.assertIn("!DYYYReplyListIsActive(list)", hook)
+        self.assertIn("DYYYReplyHandleObservedButton(button)", hook)
+        self.assertLess(hook.index("gDYYYReplyBusy = YES;"),
+                        hook.index("DYYYReplyHandleObservedButton(button)"))
+        self.assertIn("@finally", hook)
+        binding = SOURCE[SOURCE.index("static BOOL DYYYReplyBinding"):
+                         SOURCE.index("static BOOL DYYYReplyListIsActive")]
+        self.assertIn("object_getIvar(baseFooter, gDYYYReplyExpandButtonIvar) != button", binding)
+
+        install = SOURCE[SOURCE.index("void DYYYCommentReplyGlassInstall(void)"):
+                         SOURCE.index("void DYYYCommentReplyGlassSetList")]
+        self.assertIn('const char *labelBackgroundABI = "v24@0:8@16"', install)
+        self.assertIn('DYYYReplyMethodMatches(buttonLabel, @selector(setBackgroundColor:), labelBackgroundABI)', install)
+        self.assertIn('DYYYReplyInstallMethod(buttonLabel, "comment.reply.glass.button-label.background-color"', install)
+        self.assertIn("gDYYYReplyLabelBackgroundOriginal", install)
+
     def test_runtime_ivar_encoding_policy_executes_production_function(self):
         function = enclosing_function(SOURCE, "DYYYReplyIvarEncodingIsCompatible(const char *encoding")
         compiler = shutil.which("clang") or shutil.which("cc")
@@ -149,12 +186,12 @@ int main(void) {
             executed = subprocess.run([str(binary_path)], capture_output=True, text=True, check=False)
             self.assertEqual(executed.returncode, 0, executed.stderr)
 
-    def test_color_restore_ignores_action_identity_but_requires_owned_clear(self):
+    def test_color_restore_requires_exact_label_class_and_owned_clear(self):
         restore = SOURCE[SOURCE.index("static BOOL DYYYReplyCanRestore"):
                          SOURCE.index("static void DYYYReplyDropEntry(DYYYCommentReplyGlassEntry *entry, BOOL restore) {")]
         self.assertIn("entry.applied", restore)
         self.assertIn("entry.nativeBackgroundColor", restore)
-        self.assertIn('isEqualToString:@"UIButtonLabel"', restore)
+        self.assertIn("DYYYReplyExactClass(label, gDYYYReplyButtonLabelClass)", restore)
         self.assertIn("DYYYReplyHasOwnedClearColor(entry)", restore)
         self.assertNotIn("actionText", restore)
         self.assertNotIn("DYYYReplyEntryIdentityMatches", restore)
@@ -162,11 +199,12 @@ int main(void) {
         self.assertIn("DYYYReplyDropEntry(entry, YES)", SOURCE)
         self.assertIn("DYYYReplyDropEntry(entry, NO)", SOURCE)
 
-    def test_action_and_chain_change_reconcile_without_overwriting_native_color(self):
+    def test_field_rebind_and_native_color_change_reconcile_safely(self):
         reconcile = SOURCE[SOURCE.index("static void DYYYReplyReconcileEntry"):
                            SOURCE.index("static void DYYYReplyHandleObservedButton")]
-        self.assertIn("!DYYYReplySameString(entry.actionText, text)", reconcile)
-        self.assertIn("!DYYYReplySameString(entry.buttonActionText, buttonText)", reconcile)
+        self.assertIn("DYYYReplyEntryIdentityMatches(entry)", reconcile)
+        self.assertNotIn("label.text", reconcile)
+        self.assertNotIn("currentTitle", reconcile)
         self.assertIn("DYYYReplyDropEntry(entry, YES)", reconcile)
         self.assertIn("DYYYReplyDropEntry(entry, NO)", reconcile)
         self.assertIn("DYYYReplyDropOtherLabelsForBaseFooter", SOURCE)
@@ -274,6 +312,11 @@ class ReplyGlassStateModelTests(unittest.TestCase):
         self.active = False
         self.bound = None
         self.entries = []
+        self.setter_events = []
+        self.expand_button = ("base-A", "expandButton")
+        self.hide_button = ("base-A", "hideButton")
+        self.target_label_id = "expand-button-titleLabel"
+        self.other_label_backgrounds = {}
 
     def suspend(self):
         if self.applied and self.current == "plugin-clear":
@@ -297,6 +340,7 @@ class ReplyGlassStateModelTests(unittest.TestCase):
     def apply(self):
         self.applied = True
         self.current = "plugin-clear"
+        self.setter_events.append(("plugin", self.target_label_id, "clear"))
 
     def drop(self):
         if self.applied and self.current == "plugin-clear":
@@ -304,29 +348,92 @@ class ReplyGlassStateModelTests(unittest.TestCase):
         self.applied = False
         return self.current
 
-    def test_applied_action_becoming_non_action_restores_same_label(self):
-        self.apply()
-        current_text = "作者"
-        self.assertEqual(current_text, "作者")
-        self.assertEqual(self.drop(), "dark")
+    def native_set(self, color, button=None, label_id=None, button_label=True,
+                   exact_expand_field=True, active=None, list_id=None):
+        button = button or self.expand_button
+        label_id = label_id or self.target_label_id
+        self.setter_events.append(("native", button, label_id, color))
+        if label_id != self.target_label_id:
+            self.other_label_backgrounds[label_id] = color
+            return
+        self.current = color
+        if not button_label or button != self.expand_button or not exact_expand_field:
+            return
+        if color != "dark":
+            if self.applied and self.current != "plugin-clear":
+                self.applied = False
+            return
+        active = self.active if active is None else active
+        list_id = self.bound if list_id is None else list_id
+        if not active or list_id != "list-A":
+            return
+        if self.applied and self.current != "plugin-clear":
+            self.applied = False
+            self.native = color
+        if not self.applied:
+            if "list-A" not in self.entries:
+                self.entries.append("list-A")
+            self.apply()
 
-    def test_applied_direct_chain_rebind_restores_same_label(self):
+    def test_late_native_black_setter_is_cleared_on_exact_expand_button_label(self):
+        self.active = True
+        self.bound = "list-A"
+        ordinary_uikit_button = self.expand_button
+        self.native_set("dark", button=ordinary_uikit_button)
+        self.native_set("dark", button=ordinary_uikit_button)
+        self.assertEqual(self.setter_events, [
+            ("native", ordinary_uikit_button, self.target_label_id, "dark"),
+            ("plugin", self.target_label_id, "clear"),
+            ("native", ordinary_uikit_button, self.target_label_id, "dark"),
+            ("plugin", self.target_label_id, "clear"),
+        ])
+        self.assertEqual(self.current, "plugin-clear")
+        self.assertEqual(self.bound, "list-A")
+        self.assertTrue(self.active)
+
+    def test_hide_button_and_comment_metadata_labels_are_not_rewritten(self):
+        self.active = True
+        self.bound = "list-A"
+        self.native_set("dark")
+        self.native_set("dark", button=self.hide_button, label_id="hide-button-titleLabel")
+        self.native_set("meta-native", label_id="comment-metadata-label", button_label=False)
+        self.assertTrue(self.applied)
+        self.assertEqual(self.current, "plugin-clear")
+        self.assertEqual(self.other_label_backgrounds, {
+            "hide-button-titleLabel": "dark",
+            "comment-metadata-label": "meta-native",
+        })
+
+    def test_field_mismatch_off_state_and_unrelated_color_remain_native(self):
+        self.active = True
+        self.bound = "list-A"
+        self.native_set("dark", exact_expand_field=False)
+        self.assertEqual(self.current, "dark")
+        self.assertFalse(self.applied)
+        self.native_set("dark", active=False)
+        self.assertEqual(self.current, "dark")
+        self.native_set("native-red")
+        self.assertEqual(self.current, "native-red")
+        self.assertFalse(self.applied)
+
+    def test_declared_field_role_is_target_identity(self):
+        self.active = True
+        self.bound = "list-A"
+        self.native_set("dark", button=self.expand_button)
+        self.assertTrue(self.applied)
+        self.assertEqual(self.current, "plugin-clear")
+
+    def test_applied_direct_field_rebind_restores_only_owned_clear(self):
         self.apply()
-        new_chain = ("list-B", "footer-B", "base-B", "button-B", "same-label")
-        self.assertEqual(new_chain[0], "list-B")
+        old_button = self.expand_button
+        self.expand_button = ("base-A", "different-button")
+        self.assertNotEqual(old_button, self.expand_button)
         self.assertEqual(self.drop(), "dark")
 
     def test_native_rewrite_to_other_color_is_preserved(self):
         self.apply()
         self.current = "native-opaque"
         self.assertEqual(self.drop(), "native-opaque")
-
-    def test_inactive_or_other_list_does_not_apply(self):
-        self.assertFalse(self.applied)
-        other_list = "list-B"
-        active_list = "list-A"
-        self.assertNotEqual(other_list, active_list)
-        self.assertFalse(self.applied)
 
     def test_suspend_keeps_candidate_and_same_list_reactivation_reapplies(self):
         self.entries.append("list-A")
