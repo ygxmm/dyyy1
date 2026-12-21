@@ -2,6 +2,9 @@
 """Portable source and state-contract checks for reply glass wiring."""
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -64,8 +67,7 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertLess(layout.index("gDYYYReplyBaseFooterLayoutOriginal)(self, cmd)"),
                         layout.index("object_getIvar(self, gDYYYReplyExpandButtonIvar)"))
         self.assertIn('DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton")', SOURCE)
-        self.assertIn("expandButtonType[0] != '@'", SOURCE)
-        self.assertIn('DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout"', SOURCE)
+        self.assertIn("[candidate isKindOfClass:UIButton.class]", layout)
         binding = SOURCE[SOURCE.index("static BOOL DYYYReplyBinding"):
                          SOURCE.index("static BOOL DYYYReplyListIsActive")]
         self.assertIn("[button isKindOfClass:UIButton.class]", binding)
@@ -106,8 +108,46 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn("DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)", install)
         self.assertIn('DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout"', install)
         self.assertIn('DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse"', install)
-        self.assertIn('expandButtonType[0] != \'@\'', install)
+        self.assertIn('app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"', install)
+        self.assertIn('objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"', install)
+        self.assertIn("!expandButton ||", install)
+        self.assertIn("!DYYYReplyIvarEncodingIsCompatible(expandButtonType, verifiedSwiftBuild)", install)
+        self.assertNotIn("!expandButtonType", install)
+        self.assertNotIn("expandButtonType[0]", install)
         self.assertNotIn("valueForKey", install)
+
+    def test_runtime_ivar_encoding_policy_executes_production_function(self):
+        function = enclosing_function(SOURCE, "DYYYReplyIvarEncodingIsCompatible(const char *encoding")
+        compiler = shutil.which("clang") or shutil.which("cc")
+        self.assertIsNotNone(compiler, "a C compiler is required for this behavior test")
+        harness = r'''#include <stddef.h>
+typedef int BOOL;
+''' + function + r'''
+int main(void) {
+    for (int verified = 0; verified <= 1; verified++) {
+        if (DYYYReplyIvarEncodingIsCompatible(NULL, verified) != verified) return 1;
+        if (DYYYReplyIvarEncodingIsCompatible("", verified) != verified) return 2;
+        if (!DYYYReplyIvarEncodingIsCompatible("@", verified)) return 3;
+        if (!DYYYReplyIvarEncodingIsCompatible("@\"UIButton\"", verified)) return 4;
+        if (DYYYReplyIvarEncodingIsCompatible("i", verified)) return 5;
+        if (DYYYReplyIvarEncodingIsCompatible("q", verified)) return 6;
+        if (DYYYReplyIvarEncodingIsCompatible("^v", verified)) return 7;
+    }
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory(prefix="dyyy-reply-ivar-") as directory:
+            source_path = Path(directory) / "ivar_encoding_policy.c"
+            binary_path = Path(directory) / "ivar_encoding_policy"
+            source_path.write_text(harness)
+            compiled = subprocess.run(
+                [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                 str(source_path), "-o", str(binary_path)],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            executed = subprocess.run([str(binary_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(executed.returncode, 0, executed.stderr)
 
     def test_color_restore_ignores_action_identity_but_requires_owned_clear(self):
         restore = SOURCE[SOURCE.index("static BOOL DYYYReplyCanRestore"):

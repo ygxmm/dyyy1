@@ -384,6 +384,13 @@ static Ivar DYYYReplyDeclaredIvar(Class cls, const char *name) {
     free(ivars);
     return match;
 }
+
+static BOOL DYYYReplyIvarEncodingIsCompatible(const char *encoding, BOOL verifiedSwiftBuild) {
+    // Aweme 416027 exposes this exact Swift lazy UIButton with no ObjC type.
+    // Don't infer an object from an untyped slot on an unverified build.
+    return encoding && encoding[0] ? encoding[0] == '@' : verifiedSwiftBuild;
+}
+
 static void DYYYReplyBaseFooterLayout(id self, SEL cmd) {
     if (gDYYYReplyBaseFooterLayoutOriginal)
         ((void (*)(id, SEL))gDYYYReplyBaseFooterLayoutOriginal)(self, cmd);
@@ -423,9 +430,13 @@ void DYYYCommentReplyGlassInstall(void) {
     Class button = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseButton");
     Ivar expandButton = DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton");
     const char *expandButtonType = expandButton ? ivar_getTypeEncoding(expandButton) : NULL;
+    NSBundle *app = NSBundle.mainBundle;
+    BOOL verifiedSwiftBuild = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
+        [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
     const char *layoutABI = "v16@0:8";
-    if (!baseFooter || !footer || !magicList || !button || !expandButton || !expandButtonType ||
-        expandButtonType[0] != '@' || ![button isSubclassOfClass:UIButton.class] ||
+    if (!baseFooter || !footer || !magicList || !button || !expandButton ||
+        !DYYYReplyIvarEncodingIsCompatible(expandButtonType, verifiedSwiftBuild) ||
+        ![button isSubclassOfClass:UIButton.class] ||
         !DYYYReplyMethodMatches(baseFooter, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(button, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)) return;
