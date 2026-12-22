@@ -150,12 +150,15 @@
     }
     return nil;
 }
++ (BOOL)isHomeFeedSource:(NSString *)source includeNearby:(BOOL)includeNearby {
+    return [source isEqualToString:@"homepage_hot"] || [source isEqualToString:@"homepage_follow"] ||
+        (includeNearby && [source isEqualToString:@"homepage_fresh"]);
+}
 + (BOOL)usesRecommendedLayoutForController:(UIViewController *)controller {
     return [[self contentSourceForController:controller] isEqualToString:@"homepage_hot"];
 }
 + (BOOL)usesHomeFeedLayoutForController:(UIViewController *)controller {
-    NSString *source = [self contentSourceForController:controller];
-    return [source isEqualToString:@"homepage_hot"] || [source isEqualToString:@"homepage_follow"];
+    return [self isHomeFeedSource:[self contentSourceForController:controller] includeNearby:NO];
 }
 + (AWEAwemeDetailTableViewController *)detailPageForController:(UIViewController *)controller {
     Class detailClass = NSClassFromString(@"AWEAwemeDetailTableViewController");
@@ -435,19 +438,19 @@
     return NO;
 }
 
-+ (void)layoutInteraction:(UIViewController *)controller {
++ (DYYYFullscreenInteractionLayoutResult)layoutInteraction:(UIViewController *)controller {
     // 首页推荐和关注频道共用全屏互动布局；搜索等详情页另经详情分类放行。
     // 同城仍保持原生布局，避免与真实底栏占位策略冲突。
     BOOL supported = [self usesHomeFeedLayoutForController:controller] ||
                      [self usesDetailLayoutForController:controller];
-    if (![NSThread isMainThread] || !supported) return;
-    if ([self isInsideNearbyPage:controller]) return;   // v776: 同城保持原生 792
+    if (![NSThread isMainThread] || !supported) return DYYYFullscreenInteractionLayoutNotHandled;
+    if ([self isInsideNearbyPage:controller]) return DYYYFullscreenInteractionLayoutNotHandled;   // v776: 同城保持原生 792
     UIView *view = controller.viewIfLoaded;
     UIView *parent = view.superview;
-    if (!view.window || ![self view:view spansWidthOf:parent]) return;
+    if (!view.window || ![self view:view spansWidthOf:parent]) return DYYYFullscreenInteractionLayoutNotHandled;
     [[self interactions] addObject:controller];
     for (UIView *bar in [self tabBars].allObjects) if (bar.window == view.window) [self layoutRootTabBar:bar];
-    if ([self isImageContentController:controller]) return;
+    if ([self isImageContentController:controller]) return DYYYFullscreenInteractionLayoutImage;
     DYYYFullscreenPlayerState *state = [self state:view];
     state.owner = controller;
     CGRect current = view.frame;
@@ -494,6 +497,7 @@
         // 仅几何输入变化时更新播放器，不能每次 layout 都再次标记自身。
         for (UIView *player in [self players].allObjects) if (player.window == view.window) [player setNeedsLayout];
     }
+    return DYYYFullscreenInteractionLayoutVideo;
 }
 + (NSHashTable<UIView *> *)informationLabels {
     static NSHashTable *labels;
@@ -538,6 +542,21 @@
     state.owner = controller;
     state.closedInteractionSize = view.frame.size;
     state.normalWindow = view.window;
+}
+// 仅在没有原生底栏布局、且未由首页视频接管时使用。保留图文与其他来源的原有占位。
++ (BOOL)layoutFallbackInteraction:(UIViewController *)controller {
+    UIView *view = controller.viewIfLoaded;
+    UIView *container = view.superview;
+    if (!container || !view.window) return NO;
+    CGRect frame = view.frame;
+    CGFloat height = CGRectGetMaxY(container.bounds) - frame.origin.y;
+    if (fabs(frame.size.width - container.bounds.size.width) > 1 || height <= 0) return NO;
+    CGFloat occupied = [self bottomOccupiedHeightForView:view];
+    if (occupied <= 0.5) occupied = 49.0 + view.window.safeAreaInsets.bottom;
+    frame.size.height = MAX(0, height - occupied);
+    if (fabs(frame.size.height - view.frame.size.height) > 0.5) view.frame = frame;
+    [self rememberInteractionGuide:controller];
+    return YES;
 }
 + (BOOL)keepsMediaHostFullscreen:(UIView *)view state:(DYYYFullscreenPlayerState *)state {
     if (!state.mediaHost || state.applying) return NO;

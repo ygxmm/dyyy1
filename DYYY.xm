@@ -137,12 +137,9 @@ static CGFloat gGlobalTransparency = kInvalidAlpha;
 static CGFloat gCurrentTabBarHeight = kInvalidHeight;
 static CGFloat originalTabBarHeight = kInvalidHeight;
 
-// v590: 全屏几何异步归位。绝不能在 viewDidLayoutSubviews 里同步改 frame：
-// 改 frame 会再次触发自身 layout，形成 self -> layout -> frame -> layout 死循环，
-// 主线程被堵死后由 Watchdog 以 0x8BADF00D 强杀。
-
-// 只处理“详情页 / 全屏 feed”的大画面：全宽且高度 >= 屏高 70%。
-// 搜索列表里的小卡片不满足，直接放行，避免被误拉满。
+// v590: 全屏几何异步归位的历史约束：不要在布局回调里无条件反复改写 frame。
+// 只处理“详情页 / 全屏 feed”的大画面，避免误拉伸搜索列表小卡片。
+// 当前以绑定、实际父容器和底栏边界为准，仅在目标几何变化时提交。
 
 static NSString *const kDYYYGlobalTransparencyKey = @"DYYYGlobalTransparency";
 static NSString *const kDYYYGlobalTransparencyDidChangeNotification = @"DYYYGlobalTransparencyDidChangeNotification";
@@ -4443,13 +4440,6 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 
 %hook AWEFeedProgressSlider
 
-// v366: 移除本处 -60，避免与 AWEPlayInteractionProgressController 的 -60 双重叠加。
-// 位置由 AWEPlayInteractionProgressController 的 sliderYOffset / posAdjustY /
-// progressSliderNormalFrame / progressSliderWakeUpFrame 等决定。
-- (void)updateSliderFrame:(CGRect)a0 height:(double)a1 originY:(double)a2 minColor:(id)a3 maxColor:(id)a4 thumb:(id)a5 thumbSize:(CGRect)a6 {
-    %orig(a0, a1, a2, a3, a4, a5, a6);
-}
-
 - (void)layoutSubviews {
     %orig;
     DYYYApplyFloatClearProgressStateToView(self);
@@ -5569,15 +5559,19 @@ static void DYYYApplyPlayInteractionElementLayoutFromElement(id element, NSStrin
 
 %end
 
+// 兼容原有底栏补偿及严格边界，只修正控制器的返回值，不再拦截滑块布局。
+static double DYYYFullscreenProgressSliderYOffset(double nativeOffset, int fullScreenEnabled) {
+    if (!fullScreenEnabled) return nativeOffset;
+    if (nativeOffset < -0.5 && nativeOffset > -300.0) return nativeOffset + 60.0;
+    return nativeOffset;
+}
+
 %hook AWEPlayInteractionProgressController
 
-// v649: 详情页把 sliderYOffset 的异常负值归一到首页基准（+60 = 底栏预留）。
-// 位置由控制器算出，容器/滑块不再做任何位移，杜绝前后跳动。
 - (double)sliderYOffset {
-    double offset = %orig;
-    if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return offset;
-    if (offset < -0.5 && offset > -300.0) return offset + 60.0;
-    return offset;
+    double nativeOffset = %orig;
+    int fullScreenEnabled = DYYYGetBoolCached(@"DYYYEnableFullScreen");
+    return DYYYFullscreenProgressSliderYOffset(nativeOffset, fullScreenEnabled);
 }
 
 - (void)updateProgressSliderWithTime:(CGFloat)arg1 totalDuration:(CGFloat)arg2 {
@@ -14620,9 +14614,6 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
     }
 }
 
-// v346: HUD 容器底部偏移 +60（让左右栈和栈容器都上移 60）
-
-
 - (double)p_stackContainerViewBottomOffset {
     double offset = %orig;
     if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return offset;
@@ -14668,69 +14659,29 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
     DYYYRefreshInteractionCovers(earlyView);
 
-    {
-    // v637: 完全照搬参考的交互层全屏逻辑（去掉 DYYYFloatingButtonCoordinator 依赖）。
     if (!self.viewIfLoaded.window) return;
-
-    UIViewController *directParentVC = self.parentViewController;
-    for (UIViewController *parent = directParentVC; parent; parent = parent.parentViewController) {
+    for (UIViewController *parent = self.parentViewController; parent; parent = parent.parentViewController) {
         if ([parent isKindOfClass:%c(AFDPlayRemoteFeedTableViewController)]) return;
     }
 
-    BOOL useHomeFeedFullscreen = DYYYGetBoolCached(@"DYYYEnableFullScreen") &&
-        [DYYYFullscreenCoordinator usesHomeFeedLayoutForController:self];
-    BOOL homeFeedVideoLayoutApplied = NO;
+    // 原生底栏入口在关态也负责归还背景；同城只在布局前定位。
     if (![DYYYFullscreenCoordinator isInsideNearbyPage:self] &&
         ![DYYYFullscreenCoordinator layoutNativeInteraction:self]) {
-
-    if (useHomeFeedFullscreen) {
-        [DYYYFullscreenCoordinator layoutInteraction:self];
-        BOOL isImageContent = [DYYYFullscreenCoordinator isImageContentController:self];
-        if (!isImageContent && self.view.superview && self.view.window &&
-            fabs(self.view.frame.size.width - self.view.superview.bounds.size.width) <= 1.0) {
-            // 协调器已接管首页视频几何；仍继续执行下方的 AI/悬浮按钮状态刷新。
-            homeFeedVideoLayoutApplied = YES;
-        }
-        // 推荐视频仍按原路径早退；关注视频跳过重复高度兜底，但继续刷新悬浮控件。
-        if (!isImageContent && [DYYYFullscreenCoordinator usesRecommendedLayoutForController:self]) return;
-        if (isImageContent && [DYYYFullscreenCoordinator hasCommentInWindow:self.viewIfLoaded.window]) return;
-    }
-
-    if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
-        return;
-    }
-
-    if (!homeFeedVideoLayoutApplied) {
-        if (!self.view.superview) {
-            return;
-        }
-
-        CGRect frame = self.view.frame;
-        UIView *container = self.view.superview;
-        CGFloat superviewHeight = MAX(0, CGRectGetMaxY(container.bounds) - frame.origin.y);
-        if (fabs(frame.size.width - container.bounds.size.width) > 1 || superviewHeight <= 0) {
-            return;
-        }
-
-        CGFloat occupied = [DYYYFullscreenCoordinator bottomOccupiedHeightForView:self.view];
-        if (occupied <= 0.5) {
-            CGFloat safeBottom = 0;
-            if (@available(iOS 11.0, *)) {
-                safeBottom = self.view.window.safeAreaInsets.bottom;
+        if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return;
+        BOOL needsFallback = YES;
+        if ([DYYYFullscreenCoordinator usesHomeFeedLayoutForController:self]) {
+            DYYYFullscreenInteractionLayoutResult result = [DYYYFullscreenCoordinator layoutInteraction:self];
+            if (result == DYYYFullscreenInteractionLayoutNotHandled) return;
+            if (result == DYYYFullscreenInteractionLayoutVideo) {
+                // 保持推荐视频早退、关注视频继续刷新控件的既有时机。
+                if ([DYYYFullscreenCoordinator usesRecommendedLayoutForController:self]) return;
+                needsFallback = NO;
+            } else if ([DYYYFullscreenCoordinator hasCommentInWindow:self.viewIfLoaded.window]) {
+                return;
             }
-            occupied = 49.0 + safeBottom;
         }
-        frame.size.height = MAX(0, superviewHeight - occupied);
-
-        if (fabs(frame.size.height - self.view.frame.size.height) > 0.5) {
-            self.view.frame = frame;
-        }
-        [DYYYFullscreenCoordinator rememberInteractionGuide:self];
+        if (needsFallback && ![DYYYFullscreenCoordinator layoutFallbackInteraction:self]) return;
     }
-    }
-
-    }
-
 
     DYYYRequestAIParseRefresh(self);
 
@@ -15282,10 +15233,8 @@ BOOL DYYYClearTransitionInProgress(void) {
         AWEFeedPageInfo *page = [self pageInfo];
         if ([page respondsToSelector:@selector(referString)]) source = page.referString;
     }
-    // 同城的首页来源是 homepage_fresh；这里只改视频视口，不接管互动层的底栏锚点。
-    if ([source isEqualToString:@"homepage_hot"] ||
-        [source isEqualToString:@"homepage_follow"] ||
-        [source isEqualToString:@"homepage_fresh"]) return 0.0;
+    // 视口承载层包含同城；互动层由协调器单独限制为 hot/follow。
+    if ([DYYYFullscreenCoordinator isHomeFeedSource:source includeNearby:YES]) return 0.0;
     return %orig;
 }
 
@@ -15793,10 +15742,15 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 - (void)layoutSubviews {
     [DYYYFullscreenCoordinator preparePlayer:self];
     %orig;
-    UIView *parent = self.superview;
-    if (parent) {
-        parent.backgroundColor = self.backgroundColor;
+
+    // 只在全屏时同步底色。关闭后由宿主管理父背景，仍需完成播放器几何交接。
+    if (DYYYGetBool(@"DYYYEnableFullScreen")) {
+        UIView *parent = self.superview;
+        if (parent) {
+            parent.backgroundColor = self.backgroundColor;
+        }
     }
+
     [DYYYFullscreenCoordinator finishPlayer:self];
 }
 

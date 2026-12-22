@@ -9,20 +9,22 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <math.h>
+#import <stdlib.h>
 #import <string.h>
 
 // Bind only objects passed by the exact inner/section/list callbacks. No UIKit
 // tree walk, responder walk, child-controller search, or visible-cell scan.
-static Class innerClass, outerClass, listClass, cellClass, magicClass;
+static Class innerClass, outerClass, listClass, cellClass, emptyCellClass, magicClass;
 static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass;
 static Class pageClass;
+static Ivar emptyLabelIvar;
 static char pageLinkKey, registeredCellsKey;
 static char stateKey, rootStateKey, listStateKey, sectionStateKey, listControllerStateKey, cellOwnerStateKey;
 static IMP origInnerLoaded, origInnerLayout, origInnerSetup, origInnerCustom, origInnerSectionCreated;
 static IMP origSectionItemController, origSectionConfigCell, origSectionHeight;
-static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origButtonLayout;
+static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origEmptyCellLayout, origEmptyCellReuse, origButtonLayout;
 static IMP origEnter, origExit, origClose;
-static BOOL metadataReady, expansionReady;
+static BOOL metadataReady, emptyReady, expansionReady;
 // Synchronous native section callback scope: lets a list setup nested inside
 // the native item-controller callback be confirmed against its actual return.
 static id pendingSectionState, pendingSection, pendingTab, pendingListController, pendingListCollection;
@@ -31,6 +33,8 @@ static long long pendingTabIndex;
 @interface DYYYPanelGlass : NSObject
 @property(nonatomic, weak) id pageContext;
 @property(nonatomic, weak) UICollectionView *activeList;
+@property(nonatomic, strong) NSMapTable<UICollectionViewCell *, UILabel *> *emptyLabels;
+@property(nonatomic, weak) UICollectionViewCell *pendingEmptyCell;
 @property(nonatomic, weak) UIViewController *outer, *inner;
 @property(nonatomic, weak) UIView *root, *host;
 @property(nonatomic, weak) UIWindow *window;
@@ -155,15 +159,39 @@ static void ReturnCellPlate(DYYYPanelGlass *s, UIView *view) {
     [s.layerOpaqueValues removeObjectForKey:view];
     if (nativeLayerOpaque && !view.layer.opaque) view.layer.opaque = nativeLayerOpaque.boolValue;
 }
+// 空状态文字直接挂在 EmptyCell 上，不属于普通评论的 contentView。
+static UILabel *EmptyLabelForCell(UICollectionViewCell *cell) {
+    if (!cell || !emptyCellClass || object_getClass(cell) != emptyCellClass || !emptyLabelIvar) return nil;
+    id candidate = object_getIvar(cell, emptyLabelIvar);
+    return object_getClass(candidate) == UILabel.class && ((UIView *)candidate).superview == cell ? candidate : nil;
+}
+static void ReleaseEmptyCellLabel(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    UILabel *label = [s.emptyLabels objectForKey:cell];
+    if (!label) return;
+    [s.emptyLabels removeObjectForKey:cell];
+    if (label == EmptyLabelForCell(cell)) {
+        ReturnCellPlate(s, label);
+        [label setNeedsDisplay];
+    } else {
+        // 字段已换绑，不给离开的标签回放旧颜色或不透明状态。
+        [s.colors removeObjectForKey:label];
+        [s.opaqueValues removeObjectForKey:label];
+        [s.layerOpaqueValues removeObjectForKey:label];
+    }
+}
 static void ReleaseOwnedCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     if (!s || !cell) return;
     DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
     [s.cells removeObject:cell];
     if (owner && owner != s) return;
-    ReturnCellPlate(s, cell);
-    ReturnCellPlate(s, cell.contentView);
     if (owner == s) objc_setAssociatedObject(cell, &cellOwnerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    DYYYCommentMetadataRelease(cell);
+    if (object_getClass(cell) == emptyCellClass) {
+        ReleaseEmptyCellLabel(s, cell);
+    } else {
+        ReturnCellPlate(s, cell);
+        ReturnCellPlate(s, cell.contentView);
+        DYYYCommentMetadataRelease(cell);
+    }
 }
 static void TrackCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     if (!s || !cell) return;
@@ -229,9 +257,13 @@ static void SuspendCells(DYYYPanelGlass *s) {
         DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
         [s.cells removeObject:cell];
         if (owner != s) continue;
-        ReturnCellPlate(s, cell); ReturnCellPlate(s, cell.contentView);
         objc_setAssociatedObject(cell, &cellOwnerStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        DYYYCommentMetadataSuspend(cell);
+        if (object_getClass(cell) == emptyCellClass) {
+            ReleaseEmptyCellLabel(s, cell);
+        } else {
+            ReturnCellPlate(s, cell); ReturnCellPlate(s, cell.contentView);
+            DYYYCommentMetadataSuspend(cell);
+        }
     }
     [s.cells removeAllObjects];
 }
@@ -239,6 +271,7 @@ static void ReleaseListPlates(DYYYPanelGlass *s) {
     if (!s || !s.list) return;
     UICollectionView *list = s.list;
     if (s.activeList == list) DYYYCommentReplyGlassSuspendList(list);
+    s.pendingEmptyCell = nil;
     SuspendCells(s);
     s.activeList = nil;
     ReturnPlate(s, list);
@@ -262,6 +295,7 @@ static void ReconcileList(DYYYPanelGlass *s, UICollectionView *list) {
 }
 static void DetachList(DYYYPanelGlass *s) {
     UICollectionView *list = s.list;
+    s.pendingEmptyCell = nil;
     ReleaseCells(s);
     if (list && objc_getAssociatedObject(list, &listStateKey) == s) {
         if (s.activeList == list) DYYYCommentReplyGlassSetList(list, NO);
@@ -378,13 +412,48 @@ static void BindPanelPage(DYYYPanelGlass *s) {
         ReconcileList(s, s.list);
     } else if (s.activeList) ClearPlate(s, s.list);
 }
-static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
-    if (!s || !cellClass || ![cell isKindOfClass:cellClass] || !OwnList(s, s.list) ||
-        cell.superview != s.list || cell.window != s.window) return;
-    if (!DYYYGetBoolCached(@"DYYYEnableCommentBlur")) {
-        if (objc_getAssociatedObject(cell, &cellOwnerStateKey) == s) ReleaseOwnedCell(s, cell);
+static void ApplyEmptyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+    if (owner && owner != s) ReleaseOwnedCell(owner, cell);
+    if (s.activeList != s.list || s.effect.superview != s.root) {
+        if (owner == s) ReleaseOwnedCell(s, cell);
+        s.pendingEmptyCell = cell;
         return;
     }
+    if (s.pendingEmptyCell == cell) s.pendingEmptyCell = nil;
+    UILabel *label = EmptyLabelForCell(cell);
+    UILabel *previous = [s.emptyLabels objectForKey:cell];
+    if (previous && previous != label) ReleaseEmptyCellLabel(s, cell);
+    BOOL owned = label && previous == label && DYYYOwnsClearColor(label.backgroundColor);
+    UIColor *native = owned ? [s.colors objectForKey:label] : label.backgroundColor;
+    UIColor *panel = PanelColor(s);
+    CGColorRef bg = native.CGColor, target = panel.CGColor;
+    if (!label || label.window != s.window || !bg || !target || CGColorGetAlpha(target) < .99 ||
+        !CGColorEqualToColor(bg, target)) {
+        if (owner == s) ReleaseOwnedCell(s, cell);
+        return;
+    }
+    if (!owned) {
+        TrackCell(s, cell);
+        if (!s.emptyLabels) s.emptyLabels = [NSMapTable weakToWeakObjectsMapTable];
+        [s.emptyLabels setObject:label forKey:cell];
+    }
+    ClearCellPlate(s, label);
+    if (!owned) [label setNeedsDisplay];
+}
+static void ApplyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
+    if (!cell) return;
+    if (!s || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") || !OwnList(s, s.list) ||
+        cell.superview != s.list || cell.window != s.window) {
+        DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+        if (owner) ReleaseOwnedCell(owner, cell);
+        return;
+    }
+    if (emptyReady && object_getClass(cell) == emptyCellClass) {
+        ApplyEmptyCell(s, cell);
+        return;
+    }
+    if (!cellClass || ![cell isKindOfClass:cellClass]) return;
     TrackCell(s, cell);
     ClearCellPlate(s, cell);
     ClearCellPlate(s, cell.contentView);
@@ -529,6 +598,10 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     EnsurePanelEffect(s, alpha, [DYYYUtils isDarkMode]);
     ClearPlate(s, s.shell);
     BindPanelPage(s);
+    // 列表可能在毛玻璃挂载前就已激活；只补交该面板登记的空态单元。
+    UICollectionViewCell *pending = s.pendingEmptyCell;
+    s.pendingEmptyCell = nil;
+    if (pending && pending.superview == s.list && pending.window == s.window) ApplyCell(s, pending);
     s.busy = NO;
 }
 void DYYYCommentGlassRefresh(UIViewController *outer) {
@@ -642,24 +715,40 @@ static void ListCustomLayoutCollection(UIViewController *controller, SEL cmd, id
     }
     CaptureListCollection(controller, collection);
 }
-static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
-    ((void (*)(id, SEL))origCellLayout)(cell, cmd);
-    if (!metadataReady || !NSThread.isMainThread || !cellClass || ![cell isKindOfClass:cellClass]) return;
-    DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+static void ObserveCellLayout(UICollectionViewCell *cell) {
     UICollectionView *list = (id)cell.superview;
     [RegisteredCells(list, YES) addObject:cell];
     DYYYPanelGlass *s = objc_getAssociatedObject(list, &listStateKey);
-    if (OwnList(s, list) && cell.window == s.window) ApplyCell(s, cell);
-    else if (owner) ReleaseOwnedCell(owner, cell);
+    ApplyCell(s, cell);
+}
+static void ForgetCell(UICollectionViewCell *cell) {
+    DYYYPanelGlass *s = objc_getAssociatedObject(cell, &cellOwnerStateKey);
+    UICollectionView *list = s.list ?: (id)cell.superview;
+    [RegisteredCells(list, NO) removeObject:cell];
+    if (s) ReleaseOwnedCell(s, cell);
+    if (object_getClass(cell) == emptyCellClass) {
+        DYYYPanelGlass *bound = objc_getAssociatedObject(list, &listStateKey);
+        if (bound.pendingEmptyCell == cell) bound.pendingEmptyCell = nil;
+    }
+}
+static void CellLayout(UICollectionViewCell *cell, SEL cmd) {
+    ((void (*)(id, SEL))origCellLayout)(cell, cmd);
+    if (metadataReady && NSThread.isMainThread && cellClass && [cell isKindOfClass:cellClass]) ObserveCellLayout(cell);
 }
 static void CellReuse(UICollectionViewCell *cell, SEL cmd) {
     if (metadataReady && NSThread.isMainThread) {
-        DYYYPanelGlass *s = objc_getAssociatedObject(cell, &cellOwnerStateKey);
-        [RegisteredCells(s.list ?: (id)cell.superview, NO) removeObject:cell];
-        if (s) ReleaseOwnedCell(s, cell);
+        ForgetCell(cell);
         DYYYCommentMetadataRelease(cell);
     }
     ((void (*)(id, SEL))origCellReuse)(cell, cmd);
+}
+static void EmptyCellLayout(UICollectionViewCell *cell, SEL cmd) {
+    ((void (*)(id, SEL))origEmptyCellLayout)(cell, cmd);
+    if (emptyReady && NSThread.isMainThread && object_getClass(cell) == emptyCellClass) ObserveCellLayout(cell);
+}
+static void EmptyCellReuse(UICollectionViewCell *cell, SEL cmd) {
+    if (emptyReady && NSThread.isMainThread && object_getClass(cell) == emptyCellClass) ForgetCell(cell);
+    ((void (*)(id, SEL))origEmptyCellReuse)(cell, cmd);
 }
 static void PanelButtonLayout(UIView *button, SEL cmd) {
     ((void (*)(id, SEL))origButtonLayout)(button, cmd);
@@ -699,6 +788,41 @@ static BOOL Install(Class cls, const char *key, const char *selector, const char
                                       replacement, &abi, 1, original};
     return cls && DYYYInstallRuntimeHook(request).status == DYYYRuntimeHookInstallStatusInstalled && *original;
 }
+// 仅 416027 已实测该 Swift 字段的编码为空串。缺失字段或非对象类型一律拒绝。
+static BOOL EmptyLabelEncodingAllowed(const char *encoding, BOOL verifiedBuild) {
+    return encoding && (encoding[0] ? encoding[0] == '@' : verifiedBuild);
+}
+static void InstallEmptyCell(const char *abi) {
+    if (emptyReady) return;
+    Class cls = NSClassFromString(@"AWECommentPanelListSwiftImpl.EmptyCell");
+    if (!cls || ![cls isSubclassOfClass:UICollectionViewCell.class]) return;
+    // 只接受 EmptyCell 自己声明的实测懒加载字段，不沿父类猜测同名存储。
+    unsigned int count = 0;
+    Ivar *ivars = class_copyIvarList(cls, &count);
+    Ivar label = NULL;
+    for (unsigned int index = 0; index < count; index++) {
+        const char *name = ivar_getName(ivars[index]);
+        if (name && !strcmp(name, "$__lazy_storage_$_emptyLabel")) { label = ivars[index]; break; }
+    }
+    free(ivars);
+    const char *encoding = label ? ivar_getTypeEncoding(label) : NULL;
+    NSBundle *app = NSBundle.mainBundle;
+    BOOL verifiedBuild = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
+        [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
+    if (!EmptyLabelEncodingAllowed(encoding, verifiedBuild)) return;
+    Method layout = class_getInstanceMethod(cls, @selector(layoutSubviews));
+    Method reuse = class_getInstanceMethod(cls, @selector(prepareForReuse));
+    const char *layoutType = layout ? method_getTypeEncoding(layout) : NULL;
+    const char *reuseType = reuse ? method_getTypeEncoding(reuse) : NULL;
+    if (!layoutType || !reuseType || strcmp(layoutType, abi) || strcmp(reuseType, abi) ||
+        layout == class_getInstanceMethod(class_getSuperclass(cls), @selector(layoutSubviews))) return;
+    emptyCellClass = cls; emptyLabelIvar = label;
+    // 先装回收回调；Install 会把继承的 prepareForReuse 隔离添加到 EmptyCell。
+    emptyReady = Install(cls, "comment.glass.empty.reuse", "prepareForReuse", abi,
+                         (IMP)EmptyCellReuse, &origEmptyCellReuse) &&
+                 Install(cls, "comment.glass.empty.layout", "layoutSubviews", abi,
+                         (IMP)EmptyCellLayout, &origEmptyCellLayout);
+}
 void DYYYCommentGlassInstall(void) {
     pageClass = NSClassFromString(@"AWECommentSwiftImpl.CommentPageContext");
     innerClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
@@ -713,6 +837,8 @@ void DYYYCommentGlassInstall(void) {
     holderClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewHolder");
     const char *v16 = "v16@0:8", *v24 = "v24@0:8@16";
     const char *v32 = "v32@0:8@16@24", *v40 = "v40@0:8@16q24@32";
+    // EmptyCell 钩子单独可选，不参与既有面板/普通评论功能的就绪判定。
+    InstallEmptyCell(v16);
     BOOL innerReady =
         Install(innerClass, "comment.glass.inner.loaded", "viewDidLoad", v16, (IMP)InnerLoaded, &origInnerLoaded) &&
         Install(innerClass, "comment.glass.inner.layout", "viewDidLayoutSubviews", v16, (IMP)InnerLayout, &origInnerLayout) &&

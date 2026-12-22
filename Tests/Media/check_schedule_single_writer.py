@@ -129,13 +129,19 @@ def source_contract(xm, header):
           all(str(tag) in render + xm for tag in (10001, 10002)),
           "保留显示风格、颜色、8pt 字体、15pt 高度、纵向偏移和标签 tag")
     offset = body(hooks["AWEPlayInteractionProgressController"], "- (double)sliderYOffset")
-    frame = body(hooks["AWEFeedProgressSlider"], "- (void)updateSliderFrame:")
-    check(re.fullmatch(r"\s*%orig\(a0, a1, a2, a3, a4, a5, a6\);\s*", frame) is not None and
-          "return offset + 60.0;" in offset and "offset < -0.5 && offset > -300.0" in offset and
+    progress_offset = body(xm, "static double DYYYFullscreenProgressSliderYOffset")
+    check("updateSliderFrame:" not in hooks["AWEFeedProgressSlider"] and
+          "return DYYYFullscreenProgressSliderYOffset(nativeOffset, fullScreenEnabled);" in offset and
+          "if (!fullScreenEnabled) return nativeOffset;" in progress_offset and
+          "nativeOffset < -0.5 && nativeOffset > -300.0" in progress_offset and
+          "return nativeOffset + 60.0;" in progress_offset and
+          xm.count("return nativeOffset + 60.0;") == 1 and
+          len(re.findall(r"^%hook AWEDProgressCoreContainer\s*$", xm, re.M)) == 1 and
+          "- (double)sliderYOffset" not in hooks["AWEDProgressCoreContainer"] and
           "DYYYApplyFloatClearProgressStateToView(self)" in layout and
           "- (void)setAlpha:" in hooks["AWEFeedProgressSlider"] and "- (void)setHidden:" in hooks["AWEFeedProgressSlider"] and
           "- (id)model;" in header[header.index("@interface AWEDProgressCoreContainer"):],
-          "原生 frame/+60、清屏、显隐入口不变；model 接口来自同版头声明")
+          "清屏和显隐不变；进度偏移唯一且保留原始严格边界")
 
 
 # 独立规则模型：只验证下列事件顺序/期望，不冒充生产 ObjC 的执行结果。

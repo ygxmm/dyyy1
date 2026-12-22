@@ -46,7 +46,9 @@ class Panel(unittest.TestCase):
             self.assertIn(token, G)
         self.assertNotIn('ReadObjectIvar', G)
         self.assertNotIn('class_getInstanceVariable', G)
-        self.assertNotIn('object_getIvar', G)
+        # 唯一允许的字段读取来自实测空态单元；面板与列表仍只用已核实的接口。
+        self.assertEqual(G.count('object_getIvar('), 1)
+        self.assertIn('object_getIvar(cell, emptyLabelIvar)', _body('static UILabel *EmptyLabelForCell'))
         self.assertNotIn('itemViewControllerAtIndex:', G)
         self.assertNotIn('selectedViewController', G)
         self.assertNotIn('Owner(', G)
@@ -292,7 +294,9 @@ class PageContextRebind(unittest.TestCase):
 
     def test_rebind_adds_no_hook_and_no_new_scan(self):
         keys = re.findall(r'"(comment\.glass\.[a-z.]+)"', G)
-        self.assertEqual(len(keys), 16, '重开绑定不得新增 Hook 注册项')
+        empty = {'comment.glass.empty.layout', 'comment.glass.empty.reuse'}
+        self.assertEqual({k for k in keys if '.empty.' in k}, empty)
+        self.assertEqual(len(set(keys) - empty), 16, '原有重开绑定不得新增 Hook 注册项')
         self.assertEqual(len(set(keys)), len(keys))
         self.assertIn('comment.glass.inner.layout', keys)
         self.assertIn('comment.glass.list.setup', keys)
@@ -302,6 +306,79 @@ class PageContextRebind(unittest.TestCase):
         self.assertNotIn('%hook AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewHolder', X)
         self.assertEqual(G.count('DYYYInstallRuntimeHook('), 1)
 
+
+class EmptyCellGlass(unittest.TestCase):
+    """416027 空态标签是单元直接子视图，并非普通评论正文。"""
+    def test_empty_label_is_the_only_exception(self):
+        self.assertEqual(G.count('"$__lazy_storage_$_emptyLabel"'), 1)
+        install = _body('static void InstallEmptyCell')
+        for text in ('@"AWECommentPanelListSwiftImpl.EmptyCell"', 'class_copyIvarList(cls,',
+                     'ivar_getTypeEncoding', '@"com.ss.iphone.ugc.Aweme"', '@"416027"',
+                     'EmptyLabelEncodingAllowed(', '"comment.glass.empty.reuse", "prepareForReuse"',
+                     '"comment.glass.empty.layout", "layoutSubviews"'):
+            self.assertIn(text, install)
+        self.assertIn('InstallEmptyCell(v16);', _body('void DYYYCommentGlassInstall'))
+        self.assertNotIn('emptyReady', _body('void DYYYCommentGlassInstall'))
+        label = _body('static UILabel *EmptyLabelForCell')
+        for text in ('object_getClass(cell) != emptyCellClass', 'object_getClass(candidate) == UILabel.class',
+                     '((UIView *)candidate).superview == cell'):
+            self.assertIn(text, label)
+        for forbidden in ('平等表达', '友善交流', 'emptyImageView', 'label.text', 'label.frame', 'label.hidden', 'label.alpha', 'label.textColor'):
+            self.assertNotIn(forbidden, G)
+
+    def test_empty_layout_after_orig_and_reuse_before_orig(self):
+        self.assertEqual(G.count('origEmptyCellLayout)(cell, cmd)'), 1)
+        self.assertEqual(G.count('origEmptyCellReuse)(cell, cmd)'), 1)
+        layout = _body('static void EmptyCellLayout')
+        reuse = _body('static void EmptyCellReuse')
+        self.assertLess(layout.index('origEmptyCellLayout)'), layout.index('ObserveCellLayout(cell)'))
+        self.assertLess(reuse.index('ForgetCell(cell)'), reuse.index('origEmptyCellReuse)'))
+        observe = _body('static void ObserveCellLayout')
+        self.assertLess(observe.index('RegisteredCells(list, YES)'), observe.index('ApplyCell(s, cell)'))
+        self.assertIn('ApplyCell(s, cell)', _body('static void ReconcileList'))
+        for f in (layout, reuse):
+            self.assertIn('emptyReady && NSThread.isMainThread', f)
+        self.assertIn('ReleaseOwnedCell(s, cell)', _body('static void ForgetCell'))
+
+    def test_only_panel_background_of_active_empty_label(self):
+        self.assertIn('static void ApplyEmptyCell(', G)
+        apply = dict(_function_bodies())['ApplyCell']
+        guard = apply[:apply.index('ApplyEmptyCell(s, cell)')]
+        for text in ('OwnList(s, s.list)', 'cell.window != s.window', 'cell.superview != s.list', 'DYYYEnableCommentBlur'):
+            self.assertIn(text, guard)
+        self.assertNotIn('ClearCellPlate', guard)
+        empty = dict(_function_bodies())['ApplyEmptyCell']
+        for text in ('EmptyLabelForCell(cell)', 's.activeList', 's.effect.superview', 'PanelColor(s)',
+                     'CGColorGetAlpha', 'CGColorEqualToColor', 'TrackCell(s, cell)', 'ClearCellPlate(s, label)'):
+            self.assertIn(text, empty)
+        for text in ('cell.contentView', 'ClearCellPlate(s, cell)', 'label.opaque', 'label.layer.opaque', 'DYYYEnableFullScreen'):
+            self.assertNotIn(text, empty)
+        release = _body('static void ReleaseEmptyCellLabel')
+        self.assertLess(release.index('EmptyLabelForCell(cell)'), release.index('ReturnCellPlate(s, label)'))
+        for name in ('ReleaseOwnedCell', 'SuspendCells'):
+            self.assertIn('ReleaseEmptyCellLabel(s, cell)', dict(_function_bodies())[name])
+
+    def test_production_empty_ivar_guard(self):
+        self.assertIn('static BOOL EmptyLabelEncodingAllowed(', G)
+        program = '''#include <assert.h>
+#include <stddef.h>
+typedef int BOOL;
+''' + _body('static BOOL EmptyLabelEncodingAllowed(') + '''
+int main(void) {
+    for (int verified = 0; verified <= 1; ++verified) {
+        assert(EmptyLabelEncodingAllowed("", verified) == verified);
+        assert(!EmptyLabelEncodingAllowed(NULL, verified));
+        assert(EmptyLabelEncodingAllowed("@", verified));
+        assert(EmptyLabelEncodingAllowed("@\\"UILabel\\"", verified));
+        assert(!EmptyLabelEncodingAllowed("q", verified));
+        assert(!EmptyLabelEncodingAllowed("^@", verified));
+    }
+}'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / 'empty-label')
+            subprocess.run([os.environ.get('CC','cc'), '-std=c11', '-x', 'c', '-', '-o', exe],
+                           input=program, text=True, check=True)
+            subprocess.run([exe], check=True)
 
 class _Obj:
     def __init__(self, name):

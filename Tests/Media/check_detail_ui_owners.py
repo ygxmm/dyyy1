@@ -155,6 +155,31 @@ class DetailOwners(unittest.TestCase):
                       'objc_getAssociatedObject(root', 'dispatch_async', 'viewIfLoaded == live',
                       'DYYYHideVideoAIParse', 'DYYYHideVideoAIParseBar(live)')
 
+    def test_tt_player_background_write_is_enabled_only(self):
+        player = hook('TTPlayerView')
+        layout = body(player, '- (void)layoutSubviews')
+        self.assertEqual(len(re.findall(r'^%hook TTPlayerView\s*$', X, re.M)), 1)
+        self.assertEqual(layout.count('[DYYYFullscreenCoordinator preparePlayer:self];'), 1)
+        self.assertEqual(layout.count('%orig;'), 1)
+        self.assertEqual(layout.count('[DYYYFullscreenCoordinator finishPlayer:self];'), 1)
+        self.in_order(layout,
+                      '[DYYYFullscreenCoordinator preparePlayer:self];',
+                      '%orig;',
+                      'if (DYYYGetBool(@"DYYYEnableFullScreen"))',
+                      'UIView *parent = self.superview;',
+                      'parent.backgroundColor = self.backgroundColor;',
+                      '[DYYYFullscreenCoordinator finishPlayer:self];')
+
+        gate = 'if (DYYYGetBool(@"DYYYEnableFullScreen"))'
+        write = 'parent.backgroundColor = self.backgroundColor;'
+        self.assertRegex(layout, re.escape(gate) +
+                         r'\s*\{\s*UIView \*parent = self\.superview;\s*if \(parent\) \{\s*' +
+                         re.escape(write) + r'\s*\}\s*\}')
+        self.assertEqual(layout.count(write), 1)
+        self.assertEqual(layout.count('self.superview'), 1)
+        self.assertNotIn('dispatch_', layout)
+        self.assertNotIn('subviews', layout)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

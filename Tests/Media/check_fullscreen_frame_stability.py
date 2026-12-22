@@ -2,6 +2,8 @@
 """原生播放器几何保留的结构回归；不替代 macOS 原生断言或 UIKit 真机验收。"""
 from pathlib import Path
 import re
+import os
+import tempfile
 import subprocess
 import sys
 
@@ -118,7 +120,7 @@ check('CGAffineTransformTranslate' not in right_stack and
       'CGAffineTransformTranslate(self.transform, 0, -60.0)' not in xm,
       '右栈不再包含固定 -60 平移')
 native_interaction = method('+ (BOOL)layoutNativeInteraction:')
-home_interaction = method('+ (void)layoutInteraction:')
+home_interaction = method('+ (DYYYFullscreenInteractionLayoutResult)layoutInteraction:')
 check('activeBottomBar' in native_interaction and
       'bottomBarRect:bar followingView:view controller:controller' in native_interaction and
       'CGRectGetMinY([parent convertRect:barRect fromView:view.window])' in native_interaction and
@@ -131,19 +133,51 @@ check('activeBottomBar' in native_interaction and
       '互动根视图由协调器按实际底栏几何自动定位')
 progress_slider_hooks = re.findall(r'^%hook AWEFeedProgressSlider\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 progress_controller_hooks = re.findall(r'^%hook AWEPlayInteractionProgressController\s*$(.*?)^%end\s*$', xm, re.M | re.S)
+progress_core_hooks = re.findall(r'^%hook AWEDProgressCoreContainer\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 progress_slider = progress_slider_hooks[0] if len(progress_slider_hooks) == 1 else ''
 progress_controller = progress_controller_hooks[0] if len(progress_controller_hooks) == 1 else ''
-progress_frame = re.search(r'- \(void\)updateSliderFrame:.*?\{(.*?)\n\}', progress_slider, re.S)
 progress_y_offset = re.search(r'- \(double\)sliderYOffset\s*\{(.*?)\n\}', progress_controller, re.S)
-check(len(progress_slider_hooks) == 1 and progress_frame is not None and
-      re.fullmatch(r'\s*%orig\(a0, a1, a2, a3, a4, a5, a6\);\s*', progress_frame.group(1)) is not None and
-      'CGAffineTransformTranslate' not in progress_slider and
-      len(progress_controller_hooks) == 1 and progress_y_offset is not None and
-      re.fullmatch(r'\s*double offset = %orig;\s*if \(!DYYYGetBoolCached\(@"DYYYEnableFullScreen"\)\) return offset;\s*'
-                   r'if \(offset < -0\.5 && offset > -300\.0\) return offset \+ 60\.0;\s*return offset;\s*',
+progress_calculation = re.search(
+    r'^static double DYYYFullscreenProgressSliderYOffset\(double nativeOffset, int fullScreenEnabled\)\s*\{.*?^\}',
+    xm, re.M | re.S)
+progress_calculation_body = progress_calculation.group(0) if progress_calculation else ''
+check(len(progress_slider_hooks) == 1 and 'updateSliderFrame:' not in progress_slider and
+      len(progress_controller_hooks) == 1 and len(progress_core_hooks) == 1 and
+      '- (double)sliderYOffset' not in progress_core_hooks[0] and
+      progress_y_offset is not None and
+      re.fullmatch(r'\s*double nativeOffset = %orig;\s*int fullScreenEnabled = DYYYGetBoolCached\(@"DYYYEnableFullScreen"\);\s*'
+                   r'return DYYYFullscreenProgressSliderYOffset\(nativeOffset, fullScreenEnabled\);\s*',
                    progress_y_offset.group(1)) is not None and
-      'CGAffineTransformTranslate' not in progress_controller,
-      '进度条仍透传原生 frame、沿用原控制器偏移，无新增位移')
+      progress_calculation is not None and
+      re.fullmatch(r'static double DYYYFullscreenProgressSliderYOffset\(double nativeOffset, int fullScreenEnabled\)\s*\{\s*'
+                   r'if \(!fullScreenEnabled\) return nativeOffset;\s*'
+                   r'if \(nativeOffset < -0\.5 && nativeOffset > -300\.0\) return nativeOffset \+ 60\.0;\s*'
+                   r'return nativeOffset;\s*\}', progress_calculation_body) is not None and
+      len(re.findall(r'^- \(double\)sliderYOffset\s*\{', xm, re.M)) == 1 and
+      xm.count('DYYYFullscreenProgressSliderYOffset(') == 2 and
+      'CGAffineTransformTranslate' not in progress_slider + progress_controller,
+      '进度偏移单点决策；滑块不写 frame，关态仅透传原生值')
+
+with tempfile.TemporaryDirectory(prefix='dyyy-offset-') as temp:
+    exe = str(Path(temp) / 'offset')
+    c = '#include <assert.h>\n#include <math.h>\n' + progress_calculation_body + '''
+int main(void) {
+    double offsets[] = {-INFINITY, -300.1, -300, -299.999, -150, -60, -0.5001, -0.5, -0.4, 0, 12, INFINITY, NAN};
+    for (unsigned i = 0; i < sizeof(offsets)/sizeof(*offsets); ++i) {
+        double x = offsets[i];
+        double off = DYYYFullscreenProgressSliderYOffset(x, 0);
+        double on = DYYYFullscreenProgressSliderYOffset(x, 1);
+        if (isnan(x)) { assert(isnan(off) && isnan(on)); continue; }
+        assert(off == x);
+        assert(on == ((x > -300 && x < -0.5) ? x + 60 : x));
+    }
+    return 0;
+}
+'''
+    subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-x', 'c', '-', '-o', exe, '-lm'],
+                   input=c, text=True, check=True)
+    subprocess.run([exe], check=True)
+    check(True, '生产进度偏移函数：两开关状态、严格边界及非有限值')
 finish = method('+ (void)finishPlayer:')
 check(all('!state.playerCanCache' in body for body in (setter, prepare, finish)) and
       all('synchronizePlayer:player state:state' in body for body in (setter, prepare, finish)) and
@@ -208,34 +242,27 @@ detail_list = re.search(r'^%hook AWEDetailFeedListContainer\s*$(.*?)^%end\s*$', 
 check(detail_list is not None and not any(s in detail_list.group(1) for s in
       ('contentOffsetYForCellAtIndex:', 'indexForContentOffsetY:')),
       '移除 41.2 详情列表中不存在的两个旧分页选择器')
-home_feed_classifier = re.search(
-    r'^\+ \(BOOL\)usesHomeFeedLayoutForController:[^{]*\{(.*?)^\}',
-    coordinator, re.M | re.S)
-home_feed_classifier_body = home_feed_classifier.group(1) if home_feed_classifier else ''
-feed_id_check = re.compile(r'\[[^;]*?\bisEqualToString\s*:\s*@"([^"]+)"\]')
-classifier_returns = re.findall(r'\breturn\b([^;]*);', home_feed_classifier_body, re.S)
-classifier_final_return = classifier_returns[-1] if classifier_returns else ''
-classifier_return_terms = list(feed_id_check.finditer(classifier_final_return))
-classifier_return_residue = feed_id_check.sub('FEED_ID', classifier_final_return)
-classifier_return_residue = re.sub(r'\bFEED_ID\b|\|\||[()\s]', '', classifier_return_residue)
-home_feed_ids = re.findall(r'\bisEqualToString\s*:\s*@"([^"]+)"', home_feed_classifier_body)
-check(home_feed_classifier is not None and
-      len(home_feed_ids) == 2 and set(home_feed_ids) == {'homepage_hot', 'homepage_follow'} and
-      len(classifier_return_terms) == 2 and
-      {match.group(1) for match in classifier_return_terms} == {'homepage_hot', 'homepage_follow'} and
-      not classifier_return_residue and
-      not re.search(r'\b(?:isKindOfClass|isSubclassOfClass|hasPrefix|containsString|isImageContentController|return\s+YES)\b',
-                    home_feed_classifier_body),
-      '关注分类仅精确匹配 homepage_hot 与 homepage_follow，不泛化到其他内容')
-recommended_classifier = re.search(
-    r'^\+ \(BOOL\)usesRecommendedLayoutForController:[^{]*\{(.*?)^\}',
-    coordinator, re.M | re.S)
-recommended_classifier_body = recommended_classifier.group(1) if recommended_classifier else ''
-check(recommended_classifier is not None and
-      re.findall(r'isEqualToString\s*:\s*@"([^"]+)"', recommended_classifier_body) == ['homepage_hot'] and
-      'homepage_follow' not in recommended_classifier_body,
-      '推荐专属早退仍仅限 homepage_hot')
+def compact(body):
+    return re.sub(r'\s+', ' ', body).strip()
 
+classifier = method('+ (BOOL)isHomeFeedSource:')
+lookup = method('+ (NSString *)contentSourceForController:')
+check(compact(classifier.split('{', 1)[1]) ==
+      'return [source isEqualToString:@"homepage_hot"] || [source isEqualToString:@"homepage_follow"] || (includeNearby && [source isEqualToString:@"homepage_fresh"]); }' and
+      compact(method('+ (BOOL)usesHomeFeedLayoutForController:').split('{', 1)[1]) ==
+      'return [self isHomeFeedSource:[self contentSourceForController:controller] includeNearby:NO]; }' and
+      'if (refer.length > 0) return refer;' in lookup,
+      '来源分类只允许推荐、关注，开启视口参数后才包括同城')
+check(compact(method('+ (BOOL)usesRecommendedLayoutForController:').split('{', 1)[1]) ==
+      'return [[self contentSourceForController:controller] isEqualToString:@"homepage_hot"]; }',
+      '推荐专属早退仍仅限 homepage_hot')
+header = (ROOT / 'Sources/Features/DYYYFullscreenCoordinator.h').read_text()
+check('+ (DYYYFullscreenInteractionLayoutResult)layoutInteraction:' in header and
+      '![self view:view spansWidthOf:parent]) return DYYYFullscreenInteractionLayoutNotHandled;' in home_interaction and
+      'if ([self isImageContentController:controller]) return DYYYFullscreenInteractionLayoutImage;' in home_interaction and
+      'target.size.height = MAX(0, CGRectGetMaxY(parent.bounds) - target.origin.y);' in home_interaction and
+      home_interaction.rstrip().endswith('return DYYYFullscreenInteractionLayoutVideo;\n}'),
+      '协调器明确区分视频、图文与不具备布局条件，视频无底栏时仍按父范围处理')
 interaction_hook = re.search(r'^%hook AWEPlayInteractionViewController\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 interaction_hook_bodies = re.findall(r'(?ms)^%hook AWEPlayInteractionViewController\s*(.*?)^%end\s*$', xm)
 interaction_layout_hook_count = sum(len(re.findall(r'-\s*\(void\)\s*viewDidLayoutSubviews\s*\{', body))
@@ -244,45 +271,30 @@ interaction_layout = (re.search(r'-\s*\(void\)\s*viewDidLayoutSubviews\s*\{(.*?)
                                 interaction_hook.group(1), re.M | re.S)
                       if interaction_hook else None)
 interaction_layout_body = interaction_layout.group(1) if interaction_layout else ''
-home_feed_gate = re.search(
-    r'if\s*\(\s*useHomeFeedFullscreen\s*\)\s*\{(.*?)^\s*\}',
-    interaction_layout_body, re.M | re.S)
-home_feed_gate_body = home_feed_gate.group(1) if home_feed_gate else ''
-interaction_after_gate = interaction_layout_body[home_feed_gate.end():] if home_feed_gate else ''
-layout_call = '[DYYYFullscreenCoordinator layoutInteraction:self];'
-fallback_occupied = 'CGFloat occupied = [DYYYFullscreenCoordinator bottomOccupiedHeightForView:self.view];'
-fallback_bottom = 'occupied = 49.0 + safeBottom;'
-fallback_after_gate = (home_feed_gate is not None and
-                       all(token in interaction_after_gate for token in (fallback_occupied, fallback_bottom)) and
-                       interaction_after_gate.index(fallback_occupied) < interaction_after_gate.index(fallback_bottom))
-use_home_feed_fullscreen = re.search(
-    r'BOOL\s+useHomeFeedFullscreen\s*=\s*DYYYGetBoolCached\s*\(@"DYYYEnableFullScreen"\)\s*&&\s*\[DYYYFullscreenCoordinator\s+usesHomeFeedLayoutForController:self\]',
-    interaction_layout_body)
-home_video_state = ('BOOL homeFeedVideoLayoutApplied = NO;' in interaction_layout_body and
-                    'homeFeedVideoLayoutApplied = YES;' in interaction_layout_body and
-                    'if (!homeFeedVideoLayoutApplied) {' in interaction_layout_body)
-hot_video_early_return = ('if (!isImageContent && [DYYYFullscreenCoordinator usesRecommendedLayoutForController:self]) return;'
-                          in interaction_layout_body)
-image_comment_guard = ('if (isImageContent && [DYYYFullscreenCoordinator hasCommentInWindow:self.viewIfLoaded.window]) return;'
-                       in interaction_layout_body)
-post_layout_refresh = (interaction_layout_body.count('DYYYRequestAIParseRefresh(self);') == 1 and
-                       'DYYYHideVideoAIParseBar(self.view);' not in interaction_layout_body and
-                       'DYYYHideVideoAIParseBar(live);' in xm and
-                       'DYYYEnsureFloatSpeedButton(self);' in interaction_layout_body and
-                       interaction_layout_body.index('DYYYRequestAIParseRefresh(self);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;') and
-                       interaction_layout_body.index('DYYYEnsureFloatSpeedButton(self);') > interaction_layout_body.index('homeFeedVideoLayoutApplied = YES;'))
-check(interaction_hook is not None and interaction_layout_hook_count == 1 and
-      interaction_layout is not None,
+check(interaction_hook is not None and interaction_layout_hook_count == 1 and interaction_layout is not None,
       'AWEPlayInteractionViewController 保留唯一 viewDidLayoutSubviews 入口')
-check(use_home_feed_fullscreen is not None and home_feed_gate is not None and
-      interaction_layout_body.count('usesHomeFeedLayoutForController:self') == 1 and
-      home_feed_gate_body.count(layout_call) == 1 and
-      interaction_layout_body.count(layout_call) == 1 and xm.count(layout_call) == 1,
-      '仅全屏开启时首页 hot/follow 共用现有 layoutInteraction 调用')
-check(fallback_after_gate and home_video_state,
-      '关注视频由协调器铺满并跳过通用扣底栏，其它路径保留 fallback')
-check(hot_video_early_return and image_comment_guard and post_layout_refresh,
-      '推荐原早退保留，关注视频仍刷新 AI 和悬浮控件')
+layout_call = '[DYYYFullscreenCoordinator layoutInteraction:self];'
+fallback = method('+ (BOOL)layoutFallbackInteraction:')
+flow = compact(interaction_layout_body)
+steps = ['isInsideNearbyPage:self', 'layoutNativeInteraction:self', 'if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return;',
+         'if ([DYYYFullscreenCoordinator usesHomeFeedLayoutForController:self]) {', layout_call,
+         'if (result == DYYYFullscreenInteractionLayoutNotHandled) return;',
+         'if (result == DYYYFullscreenInteractionLayoutVideo) {',
+         'if ([DYYYFullscreenCoordinator usesRecommendedLayoutForController:self]) return;',
+         'needsFallback = NO;', 'else if ([DYYYFullscreenCoordinator hasCommentInWindow:self.viewIfLoaded.window]) { return;',
+         'if (needsFallback && ![DYYYFullscreenCoordinator layoutFallbackInteraction:self]) return;',
+         'DYYYRequestAIParseRefresh(self);', 'DYYYEnsureFloatSpeedButton(self);']
+check(all(flow.count(x) == 1 for x in steps) and xm.count(layout_call) == 1 and
+      [flow.index(x) for x in steps] == sorted(flow.index(x) for x in steps),
+      '保留原生优先、同城排除、推荐早退、关注刷新和图文评论保护')
+check('self.view.frame =' not in flow and 'homeFeedVideoLayoutApplied' not in flow and
+      'isImageContentController:self' not in flow and 'BOOL needsFallback = YES;' in flow and
+      'CGFloat occupied = [self bottomOccupiedHeightForView:view];' in fallback and
+      'if (occupied <= 0.5) occupied = 49.0 + view.window.safeAreaInsets.bottom;' in fallback and
+      fallback.count('view.frame = frame;') == 1 and '[self rememberInteractionGuide:controller];' in fallback,
+      '窗口宽度由协调器判定；只有后备路径在无法取得真实占位时使用安全区')
+check('DYYYHideVideoAIParseBar(self.view);' not in flow and 'DYYYHideVideoAIParseBar(live);' in xm,
+      'AI 刷新仍在原布局分支结束后合并处理')
 
 layout_hooks = re.findall(r'^%hook AWEFeedLayoutContainer\s*$(.*?)^%end\s*$', xm, re.M | re.S)
 check(len(layout_hooks) == 1, '41.3 原生 Feed 布局模块仅有一个入口')
@@ -293,13 +305,13 @@ check(re.findall(r'^[-+]\s*\([^)]*\)\s*(\w+)', layout_inset, re.M) == ['tableVie
       layout_inset.count('return 0.0;') == 1 and
       re.search(r'return %orig;\s*}\s*$', layout_inset) is not None,
       '模块预留只在全屏开启时才查来源，关闭及未匹配仍走原生')
-source_term = r'\[source\s+isEqualToString:\s*@"([^"]+)"\]'
-inset_gate = re.search(r'if\s*\((\s*\[source\b[^;]+?)\)\s*return 0\.0;', layout_inset)
-gate_body = inset_gate.group(1) if inset_gate else ''
-inset_sources = re.findall(source_term, gate_body)
-check(re.fullmatch(fr'\s*{source_term}(?:\s*\|\|\s*{source_term})*\s*', gate_body) is not None and
-      len(inset_sources) == 3 and set(inset_sources) == {'homepage_hot', 'homepage_follow', 'homepage_fresh'},
-      '推荐、关注与临清使用同一模块规则取消底部预留；其他来源不匹配')
+inset_gate = re.search(
+    r'if\s*\(\s*\[DYYYFullscreenCoordinator\s+isHomeFeedSource:source\s+includeNearby:YES\]\s*\)\s*return 0\.0;',
+    layout_inset)
+check(inset_gate is not None and
+      '[DYYYFullscreenCoordinator isHomeFeedSource:source includeNearby:YES]' in layout_inset and
+      not any(source in layout_inset for source in ('homepage_hot', 'homepage_follow', 'homepage_fresh')),
+      '视口统一纳入 hot/follow/fresh，来源实现不重复分叉')
 check('source = [(AWEFeedTableViewController *)host referString];' in layout_inset and
       'source.length == 0 && [self respondsToSelector:@selector(pageInfo)]' in layout_inset and
       'source = page.referString;' in layout_inset and

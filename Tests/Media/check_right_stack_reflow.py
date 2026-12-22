@@ -95,6 +95,7 @@ def contracts(files):
     collect = function(xm, 'DYYYApplyFeedVideoCollectButtonSettings')
     progress = hooks(xm, 'AWEPlayInteractionProgressController')
     offset = body(progress[0], '- (double)sliderYOffset') if len(progress) == 1 else ''
+    progress_policy = function(xm, 'DYYYFullscreenProgressSliderYOffset')
     release_token = function(music, 'DYYYReleaseInteractionHidden')
     release_button = function(music, 'DYYYReleaseRightButton')
     refresh_buttons = function(music, 'DYYYRefreshTrackedRightStacks')
@@ -337,8 +338,11 @@ def contracts(files):
             and 'CGAffineTransformTranslate' not in right
             and not re.search(r'(?<![\w.])(?:-60|32)(?:\.0)?\b', right)
             and not re.search(r'\.(?:frame|center)\s*=', update),
-        'existing-slider-plus60-preserved': has_all(offset,
-            'offset < -0.5 && offset > -300.0', 'return offset + 60.0;'),
+        'existing-single-slider-offset-preserved': has_all(progress_policy,
+            'if (!fullScreenEnabled) return nativeOffset;',
+            'nativeOffset < -0.5 && nativeOffset > -300.0',
+            'return nativeOffset + 60.0;') and
+            has_all(offset, 'return DYYYFullscreenProgressSliderYOffset(nativeOffset, fullScreenEnabled);'),
     }
 
 

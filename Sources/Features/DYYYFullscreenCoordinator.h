@@ -1,10 +1,18 @@
 #import <UIKit/UIKit.h>
 
+typedef NS_ENUM(NSUInteger, DYYYFullscreenInteractionLayoutResult) {
+    DYYYFullscreenInteractionLayoutNotHandled = 0,
+    DYYYFullscreenInteractionLayoutVideo,
+    DYYYFullscreenInteractionLayoutImage,
+};
+
 /// 按播放页承载结构协调全屏、底栏与评论避让，保留来源例外；不修改 Metal 渲染视图。
 @interface DYYYFullscreenCoordinator : NSObject
 + (NSString *)buildIdentifier;
 + (BOOL)usesRecommendedLayoutForController:(UIViewController *)controller;
 + (BOOL)usesHomeFeedLayoutForController:(UIViewController *)controller;
+/// 精确来源分类：视频视口可包含同城，互动层仅推荐和关注。
++ (BOOL)isHomeFeedSource:(NSString *)source includeNearby:(BOOL)includeNearby;
 + (BOOL)usesDetailLayoutForController:(UIViewController *)controller;
 + (BOOL)usesFullscreenLayoutForController:(UIViewController *)controller;
 + (CGRect)frameForPureModeContainer:(UIViewController *)controller proposed:(CGRect)frame;
@@ -16,10 +24,11 @@
 + (void)registerTabBar:(UIView *)tabBar;
 + (void)invalidateGuides;
 + (CGFloat)bottomOccupiedHeightForView:(UIView *)view;
-+ (void)layoutInteraction:(UIViewController *)controller;
+/// 不具备全宽条件时不改布局；视频接管高度，图文仍按原来的评论和底栏规则排版。
++ (DYYYFullscreenInteractionLayoutResult)layoutInteraction:(UIViewController *)controller;
 + (BOOL)isInsideNearbyPage:(UIViewController *)controller;
 + (void)layoutInformationLabel:(UIView *)label;
-+ (void)rememberInteractionGuide:(UIViewController *)controller;
++ (BOOL)layoutFallbackInteraction:(UIViewController *)controller;
 + (CGRect)frameForInteractionView:(UIView *)view proposed:(CGRect)frame;
 + (CGRect)boundsForMediaHost:(UIView *)view proposed:(CGRect)bounds;
 + (CGPoint)centerForMediaHost:(UIView *)view proposed:(CGPoint)center;
