@@ -38,7 +38,7 @@ class Panel(unittest.TestCase):
     def test_direct_bindings_and_runtime_guards(self):
         for token in ('itemViewControllerForTabContentViewController:atIndex:',
                       'setupCollectionView:', 'customLayoutCollectionView:',
-                      'configCell:index:model:', 'selectedIndex', 'contentScrollView',
+                      'sectionControllerForSection:', 'selectedIndex', 'contentScrollView',
                       'objc_getAssociatedObject(list, &listStateKey)',
                       'cell.superview != s.list', '((UIView *)candidate).superview != s.root',
                       'CaptureSection(PrepareInner(inner), section)',
@@ -46,19 +46,20 @@ class Panel(unittest.TestCase):
             self.assertIn(token, G)
         self.assertNotIn('ReadObjectIvar', G)
         self.assertNotIn('class_getInstanceVariable', G)
-        # 唯一允许的字段读取来自实测空态单元；面板与列表仍只用已核实的接口。
-        self.assertEqual(G.count('object_getIvar('), 1)
+        # 除空态标签外，只允许精确持有者的原生放大、缩小按钮。
+        self.assertCountEqual(re.findall(r'object_getIvar\(([^)]+)\)', G),
+                              ['cell, emptyLabelIvar', 'holder, holderMagnifyIvar', 'holder, holderShrinkIvar'])
         self.assertIn('object_getIvar(cell, emptyLabelIvar)', _body('static UILabel *EmptyLabelForCell'))
         self.assertNotIn('itemViewControllerAtIndex:', G)
         self.assertNotIn('selectedViewController', G)
         self.assertNotIn('Owner(', G)
         self.assertIn('selected == index', G)
         self.assertIn('"@32@0:8@16q24"', G)
-        self.assertIn('"v40@0:8@16q24@32"', G)
+        self.assertIn('"@24@0:8q16"', G)
         self.assertIn('"d24@0:8@16"', G)
 
     def test_callback_orig_and_registration_scope(self):
-        item = G[G.index('static id SectionItemController'):G.index('static void SectionConfigCell')]
+        item = G[G.index('static id SectionItemController'):G.index('static double SectionHeight')]
         self.assertEqual(item.count('origSectionItemController)('), 1)
         self.assertIn('selected == index', item)
         self.assertIn('pendingListCollection', item)
@@ -104,9 +105,9 @@ class Panel(unittest.TestCase):
             self.assertIn(token, G+C)
         section_height = G[G.index('static double SectionHeight'):G.index('static void ListSetupCollection')]
         self.assertEqual(section_height.count('origSectionHeight)('), 1)
-        self.assertIn('section != s.sectionController', section_height)
+        self.assertIn('section != s.expansionSectionController', section_height)
         self.assertIn('s.bodyCell.bounds.size.height', G)
-        self.assertIn('s.bodyCell.superview != s.shell', G)
+        self.assertIn('body.superview != s.shell', G)
         expand = G[G.index('static BOOL Expand'):G.index('void DYYYCommentGlassEnd')]
         self.assertNotIn('player.frame =', expand)
         self.assertNotIn('player.transform =', expand)
@@ -122,7 +123,7 @@ class Panel(unittest.TestCase):
     def test_inline_reflow_refreshes_bound_comment_list(self):
         self.assertIn('listHolderClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewHolder")', G)
         self.assertIn('listHolderClass && buttonReady', _body('void DYYYCommentGlassInstall'))
-        flow = _body('static void Reflow')
+        flow = _body('static BOOL Reflow(')
         binding = _body('static BOOL ReflowListIsCurrent')
         for token in ('@selector(viewHolder)', '@selector(view)', '@selector(updateLayout)',
                       '"v16@0:8"', 'ReadObject(holder, @selector(view)) == listRoot',
@@ -132,8 +133,8 @@ class Panel(unittest.TestCase):
                       's.list == list', 'controller.viewIfLoaded == root', 'list.superview == root',
                       'root.window == s.window', 'list.window == s.window', 'OwnList(s, list)'):
             self.assertIn(token, binding)
-        self.assertEqual(flow.count('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return;'), 7)
-        self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return;'),
+        self.assertGreaterEqual(flow.count('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;'), 10)
+        self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;'),
                         flow.index('s.root.frame = frame;'))
         self.assertLess(flow.index('[listRoot layoutIfNeeded]'), flow.index('@selector(updateLayout)'))
         self.assertNotIn('[s.list layoutIfNeeded]', flow)
@@ -141,25 +142,23 @@ class Panel(unittest.TestCase):
         self.assertNotRegex(flow, r'\blist\.(?:frame|bounds|contentOffset)\s*=')
         expand = G[G.index('static BOOL Expand'):G.index('void DYYYCommentGlassEnd')]
         self.assertIn('!OwnList(s, s.list)', expand)
-        self.assertIn('!SameSectionBinding(s)', expand)
+        self.assertIn('!CaptureExpansionBinding(s)', expand)
         self.assertIn('Collapse(s)', expand)
 
     def test_inline_reflow_uses_expansion_snapshot_on_rollback(self):
         own = _body('BOOL DYYYCommentGlassOwnsExpansion')
         binding = _body('static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {')
         expand = _body('static BOOL Expand')
-        collapse = _body('static void Collapse')
+        collapse = _body('static BOOL Collapse')
         reflow = _body('static BOOL ReflowListIsCurrent')
         self.assertIn('ExpansionBindingIsCurrent(s)', own)
         for token in ('s.expansionWindow == s.window', 's.expansionShell == s.shell',
                       's.expansionList == s.list', 's.expansionListController == s.listController',
-                      's.expansionSectionController == s.sectionController',
-                      's.expansionTabController == s.tabController',
-                      's.expansionPageContext == s.pageContext', 'CommentPage(s.inner)',
+                      'SelectedListIsCurrent(s)', 's.expansionPageContext == s.pageContext', 'CommentPage(s.inner)',
                       'CommentPage(s.expansionListController)',
                       '@selector(currentPageContext)', 'currentInnerPage == s.expansionPageContext',
                       'currentListPage == s.expansionPageContext',
-                      'currentOuterPage == s.expansionPageContext', 'SameSectionBinding(s)'):
+                      'currentOuterPage == s.expansionPageContext', 'SelectedListIsCurrent(s)'):
             self.assertIn(token, binding)
         class PageGate:
             def __init__(self):
@@ -177,13 +176,85 @@ class Panel(unittest.TestCase):
         self.assertLess(collapse.index('Reflow(s, s.folded)'), collapse.index('ClearExpansionBinding(s)'))
 
     def test_inline_reflow_preserves_player_and_exact_binding(self):
-        flow = G[G.index('static void Reflow'):G.index('static void Collapse')]
+        flow = G[G.index('static BOOL Reflow('):G.index('static BOOL Collapse')]
         self.assertNotIn('s.player.frame', flow)
         self.assertNotIn('s.player.transform', flow)
         self.assertNotIn('s.root.superview.subviews', flow)
         self.assertIn('SameSectionBinding(s)', _body('static BOOL OwnList'))
         self.assertIn('CommentPanelMagnifyButton', G)
         self.assertIn('CommentPanelShrinkButton', G)
+
+    def test_actual_gesture_does_not_swallow_failed_expansion(self):
+        tap = _body('static BOOL HandlePanelTap')
+        entry = _body('static void PanelTap')
+        install = _body('void DYYYCommentGlassInstall')
+        for key in ('CommentInteractionBaseViewTapGestureAction', 'CommentInteractionBaseViewTapGesture',
+                    'ResolvePanelControls()', '"tapActionWithGes:", v24', '(IMP)PanelTap, &origTapAction'):
+            self.assertIn(key, install)
+        for gone in ('enterFullScreen', 'exitFullScreen', 'origEnter', 'origExit', 'origSectionConfigCell'):
+            self.assertNotIn(gone, G)
+        for key in ('NSThread.isMainThread', 'object_getClass(gesture) != tapGestureClass',
+                    'gesture.delegate != action', 'UIGestureRecognizerStateRecognized', 'gesture.view',
+                    'button.superview', '&rootStateKey', 'ForHolder(holder) != s', 's.busy',
+                    'button != shrink', 'button != grow', 'if (Expand(s)) return YES;', 'Collapse(s)'):
+            self.assertIn(key, tap)
+        self.assertIn('if (HandlePanelTap(action, gesture)) return;', entry)
+        self.assertEqual(entry.count('origTapAction)(action, cmd, gesture)'), 1)
+        self.assertNotIn('origTapAction', tap)
+        controls = _body('static BOOL ResolvePanelControls')
+        for key in ('class_copyIvarList(holderClass', '"fullScreenBtn"', '"fullScreenLeaveBtn"',
+                    'ivar_getTypeEncoding', 'com.ss.iphone.ugc.Aweme', '416027'):
+            self.assertIn(key, controls)
+        self.assertNotIn('accessibilityIdentifier', _body('static void PanelButtonLayout'))
+
+    def test_reopen_selection_is_a_transaction_not_a_persistent_resize_permission(self):
+        capture = _body('static BOOL CaptureExpansionBinding')
+        live = _body('static BOOL SelectedListIsCurrent')
+        for key in ('@selector(itemView)', 'cell.contentView', 'body.contentView', '@selector(tabContentView)',
+                    'indexPathForCell:cell', 'SectionForBody(s.shell, body)', 'SamePageBinding(s,',
+                    's.expansionListRoot = root', 's.expansionItemCell = cell'):
+            self.assertIn(key, capture)
+        for key in ('sectionControllerForSection:', 'shell.dataSource', 'indexPathForCell:body',
+                    '"@24@0:8q16"'):
+            self.assertIn(key, _body('static id SectionForBody'))
+        for key in ('s.expansionTabIndex', 'selectedIndex', 'currentIndex', 's.expansionListController',
+                    'itemViewControllerDictionary', 'objectForKey:@(selected)', 'cell.superview == tabs',
+                    'body.superview == s.expansionShell', 'cell.contentView', 'tab.viewIfLoaded'):
+            self.assertIn(key, live)
+        self.assertNotRegex(capture, r's\.(?:hasTabIndex|sectionController|tabController|tabIndex)\s*=(?!=)')
+        self.assertIn('ExpansionBindingIsCurrent(s)', _body('static double SectionHeight'))
+        self.assertIn('SelectedListIsCurrent(s)', _body('static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {'))
+
+    def test_preloaded_sibling_cannot_inherit_resize_or_displace_active_list(self):
+        capture = _body('static void CaptureListCollection')
+        for condition in ('owner.listController != controller', 'SameSectionBinding(owner)',
+                          'owner.expansionListController != controller', 'owner.expansionList != list'):
+            self.assertLess(capture.index(condition), capture.index('link.controller = controller;'))
+        layout = _body('BOOL DYYYCommentGlassListLayout')
+        self.assertIn('fabs(s.foldedRows.size.height - s.foldedBody)', layout)
+        self.assertIn('!ExpansionBindingIsCurrent(s)', layout)
+
+    def test_restore_requires_actual_rows_and_live_binding(self):
+        live = _body('static BOOL SelectedListIsCurrent')
+        self.assertIn('SectionForBody(s.expansionShell, body) != section', live)
+        self.assertIn('path.item != selected', live)
+        collapse = _body('static BOOL Collapse')
+        self.assertIn('restored = Reflow(s, s.folded)', collapse)
+        self.assertIn('SameRect([s.list convertRect:s.list.bounds toView:s.root], s.foldedRows)', collapse)
+        self.assertIn('return Collapse(s);', _body('static BOOL HandlePanelTap'))
+        self.assertIn('return restored;', collapse)
+
+    def test_resize_only_current_item_view(self):
+        flow = _body('static BOOL Reflow(')
+        sync = _body('static BOOL SyncItemHeight')
+        self.assertLess(flow.index('[s.expansionItemCell layoutIfNeeded]'), flow.index('SyncItemHeight(s, listRoot)'))
+        self.assertLess(flow.index('SyncItemHeight(s, listRoot)'), flow.index('[listRoot layoutIfNeeded]'))
+        self.assertLess(flow.index('SyncItemHeight(s, listRoot)'), flow.index('customLayoutCollectionView:'))
+        for key in ('listRoot.superview != host', 'DYYYCommentGlassHeightAction', 's.ownsListHeight',
+                    'frame.size.height = expected.size.height;', 'listRoot.frame = frame;'):
+            self.assertIn(key, sync)
+        self.assertIn('!DYYYCommentGlassRowsFit(', _body('static BOOL Expand'))
+        self.assertNotRegex(flow+sync, r'\b(?:list|cell|player|host)\.(?:frame|bounds|contentOffset|transform)\s*=(?!=)')
 
     def test_policy_and_build_registration(self):
         for unit in ('DYYYCommentGlass.m', 'DYYYCommentMetadataGlass.m',
@@ -205,6 +276,22 @@ assert(H(533.3333,533.34,726)==726);
 assert(H(645,645,785)==785);
 assert(H(521,523,753)==521);
 assert(isnan(H(NAN,500,600)));
+#define A DYYYCommentGlassHeightAction
+#define F DYYYCommentGlassRowsFit
+assert(A(539.36,753,753,539.36)==DYYYGlassSyncHeight);
+assert(A(753,539.36,539.36,753)==DYYYGlassSyncHeight);
+assert(A(539.36,753,753,753)==DYYYGlassAlreadyFits);
+assert(A(539.36,753,539.36,539.36)==DYYYGlassReject);
+assert(A(539.36,753,753,650)==DYYYGlassReject);
+assert(A(539.36,753,753,NAN)==DYYYGlassReject);
+assert(F(539.36,753,479.36,693,60,60));
+assert(F(539.36,753,539.36,753,0,0));
+assert(F(501,701,420,620,81,81));
+assert(!F(539.36,753,479.36,479.36,60,273.64));
+assert(!F(539.36,753,479.36,753,60,0));
+assert(!F(539.36,753,479.36,693,60,0));
+assert(!F(539.36,753,479.36,NAN,60,60));
+assert(!F(539.36,753,479.36,693,60,INFINITY));
 return 0;}'''
         with tempfile.TemporaryDirectory() as temp:
             path = str(Path(temp)/'policy')
@@ -300,7 +387,10 @@ class PageContextRebind(unittest.TestCase):
 
     def test_expand_keeps_same_section_binding_plus_own_list(self):
         expand = _body('static BOOL Expand')
-        self.assertGreaterEqual(expand.count('!SameSectionBinding(s)'), 2)
+        self.assertIn('!CaptureExpansionBinding(s)', expand)
+        self.assertIn('!DYYYCommentGlassOwnsExpansion(s.inner, s.outer)', expand)
+        self.assertIn('SelectedListIsCurrent(s)', _body('static BOOL CaptureExpansionBinding'))
+        self.assertIn('SameSectionBinding(s)', _body('static BOOL SelectedListIsCurrent'))
         self.assertGreaterEqual(expand.count('!OwnList(s, s.list)'), 2)
         self.assertNotIn('@selector(currentPageContext)', expand)
         same = _body('static BOOL SameSectionBinding')
@@ -362,7 +452,9 @@ class PageContextRebind(unittest.TestCase):
         keys = re.findall(r'"(comment\.glass\.[a-z.]+)"', G)
         empty = {'comment.glass.empty.layout', 'comment.glass.empty.reuse'}
         self.assertEqual({k for k in keys if '.empty.' in k}, empty)
-        self.assertEqual(len(set(keys) - empty), 16, '原有重开绑定不得新增 Hook 注册项')
+        self.assertEqual(len(set(keys) - empty), 14)
+        self.assertIn('comment.glass.tap', keys)
+        self.assertTrue({'comment.glass.enter', 'comment.glass.exit', 'comment.glass.section.cell'}.isdisjoint(keys))
         self.assertEqual(len(set(keys)), len(keys))
         self.assertIn('comment.glass.inner.layout', keys)
         self.assertIn('comment.glass.list.setup', keys)
@@ -375,7 +467,7 @@ class PageContextRebind(unittest.TestCase):
 
 class EmptyCellGlass(unittest.TestCase):
     """416027 空态标签是单元直接子视图，并非普通评论正文。"""
-    def test_empty_label_is_the_only_exception(self):
+    def test_empty_label_is_the_only_cell_field_exception(self):
         self.assertEqual(G.count('"$__lazy_storage_$_emptyLabel"'), 1)
         install = _body('static void InstallEmptyCell')
         for text in ('@"AWECommentPanelListSwiftImpl.EmptyCell"', 'class_copyIvarList(cls,',
