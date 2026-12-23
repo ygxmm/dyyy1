@@ -119,6 +119,72 @@ class Panel(unittest.TestCase):
         self.assertIn('DYYYCommentGlassListLayout(collectionView)', hook('AWEListKitMagicCollectionView'))
         self.assertIn('inset.bottom = commentOffset;', hook('AWEListKitMagicCollectionView'))
 
+    def test_inline_reflow_refreshes_bound_comment_list(self):
+        self.assertIn('listHolderClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentViewHolder")', G)
+        self.assertIn('listHolderClass && buttonReady', _body('void DYYYCommentGlassInstall'))
+        flow = _body('static void Reflow')
+        binding = _body('static BOOL ReflowListIsCurrent')
+        for token in ('@selector(viewHolder)', '@selector(view)', '@selector(updateLayout)',
+                      '"v16@0:8"', 'ReadObject(holder, @selector(view)) == listRoot',
+                      '[list.collectionViewLayout invalidateLayout]', '[listRoot layoutIfNeeded]'):
+            self.assertIn(token, flow)
+        for token in ('Attached(s)', 'SameMedia(s)', 's.listController == controller',
+                      's.list == list', 'controller.viewIfLoaded == root', 'list.superview == root',
+                      'root.window == s.window', 'list.window == s.window', 'OwnList(s, list)'):
+            self.assertIn(token, binding)
+        self.assertEqual(flow.count('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return;'), 7)
+        self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return;'),
+                        flow.index('s.root.frame = frame;'))
+        self.assertLess(flow.index('[listRoot layoutIfNeeded]'), flow.index('@selector(updateLayout)'))
+        self.assertNotIn('[s.list layoutIfNeeded]', flow)
+        self.assertNotIn('isDescendantOfView:', flow)
+        self.assertNotRegex(flow, r'\blist\.(?:frame|bounds|contentOffset)\s*=')
+        expand = G[G.index('static BOOL Expand'):G.index('void DYYYCommentGlassEnd')]
+        self.assertIn('!OwnList(s, s.list)', expand)
+        self.assertIn('!SameSectionBinding(s)', expand)
+        self.assertIn('Collapse(s)', expand)
+
+    def test_inline_reflow_uses_expansion_snapshot_on_rollback(self):
+        own = _body('BOOL DYYYCommentGlassOwnsExpansion')
+        binding = _body('static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {')
+        expand = _body('static BOOL Expand')
+        collapse = _body('static void Collapse')
+        reflow = _body('static BOOL ReflowListIsCurrent')
+        self.assertIn('ExpansionBindingIsCurrent(s)', own)
+        for token in ('s.expansionWindow == s.window', 's.expansionShell == s.shell',
+                      's.expansionList == s.list', 's.expansionListController == s.listController',
+                      's.expansionSectionController == s.sectionController',
+                      's.expansionTabController == s.tabController',
+                      's.expansionPageContext == s.pageContext', 'CommentPage(s.inner)',
+                      'CommentPage(s.expansionListController)',
+                      '@selector(currentPageContext)', 'currentInnerPage == s.expansionPageContext',
+                      'currentListPage == s.expansionPageContext',
+                      'currentOuterPage == s.expansionPageContext', 'SameSectionBinding(s)'):
+            self.assertIn(token, binding)
+        class PageGate:
+            def __init__(self):
+                self.captured = self.plugin = self.inner = self.list = self.outer = 'A'
+            def valid(self):
+                return len({self.captured, self.plugin, self.inner, self.list, self.outer}) == 1
+        gate = PageGate()
+        self.assertTrue(gate.valid())
+        gate.outer = 'B'
+        self.assertFalse(gate.valid())
+        self.assertIn('ExpansionBindingIsCurrent(s)', reflow)
+        self.assertEqual(expand.count('CaptureExpansionBinding(s)'), 1)
+        self.assertLess(expand.index('CaptureExpansionBinding(s)'), expand.index('Reflow(s, s.target)'))
+        self.assertEqual(collapse.count('ClearExpansionBinding(s)'), 1)
+        self.assertLess(collapse.index('Reflow(s, s.folded)'), collapse.index('ClearExpansionBinding(s)'))
+
+    def test_inline_reflow_preserves_player_and_exact_binding(self):
+        flow = G[G.index('static void Reflow'):G.index('static void Collapse')]
+        self.assertNotIn('s.player.frame', flow)
+        self.assertNotIn('s.player.transform', flow)
+        self.assertNotIn('s.root.superview.subviews', flow)
+        self.assertIn('SameSectionBinding(s)', _body('static BOOL OwnList'))
+        self.assertIn('CommentPanelMagnifyButton', G)
+        self.assertIn('CommentPanelShrinkButton', G)
+
     def test_policy_and_build_registration(self):
         for unit in ('DYYYCommentGlass.m', 'DYYYCommentMetadataGlass.m',
                      'DYYYCommentReplyGlass.m'):
