@@ -93,4 +93,40 @@ check(follows(reconcile, "if ([nativeTargets containsObject:child]) continue;", 
       follows(reconcile, "if (child.hidden) continue;", "[state.hiddenChildren addObject:child]", "child.hidden = YES"),
       "清理旧宿主时只恢复本功能主动隐藏的原生子视图")
 
+collector_match = re.search(r"^static void DYYYCollectCommentBlurContainers\(.*?^\}", XM, re.M | re.S)
+collector = collector_match.group(0) if collector_match else ""
+check(follows(collector,
+              "if (!view) return;",
+              "if (!containerViewClass && !middleContainerClass) return;",
+              "if (containerViewClass && [view isKindOfClass:containerViewClass])",
+              "[containerViews addObject:view]",
+              "if (middleContainerClass && [view isKindOfClass:middleContainerClass])",
+              "[middleContainers addObject:view]",
+              "for (UIView *subview in view.subviews)",
+              "DYYYCollectCommentBlurContainers(subview") and
+      layout.count("DYYYCollectCommentBlurContainers(self.view") == 1 and
+      layout.count("findAllSubviewsOfClass:") == 1 and
+      follows(layout,
+              "DYYYCollectCommentBlurContainers(self.view",
+              "BOOL appliedInputBlur = NO;",
+              "for (UIView *containerView in containerViews)",
+              "[DYYYUtils applyBlurEffectToView:subview transparency:userTransparency blurViewTag:999]",
+              "appliedInputBlur = YES;",
+              "NSArray<UIView *> *middleContainers = collectedMiddles;",
+              "if (appliedInputBlur || !middleContainerClass)",
+              "[DYYYUtils findAllSubviewsOfClass:middleContainerClass inContainer:self.view]",
+              "for (UIView *middleContainer in middleContainers)",
+              'containsString:@"弹幕"',
+              "DYYYUpdateDanmuCommentBackdrops(self, targets)"),
+      "稳定布局合并枚举；写入输入磨砂或中间类未就绪时，按原时机重新查找")
+conditions = re.findall(r"^\s*if\s*\((.*)\)\s*(?:return;|\{)", collector, re.M)
+check(conditions == ["!view", "!containerViewClass && !middleContainerClass",
+                     "containerViewClass && [view isKindOfClass:containerViewClass]",
+                     "middleContainerClass && [view isKindOfClass:middleContainerClass]"] and
+      len(re.findall(r"\breturn\b", collector)) == 2 and
+      not re.search(r"\b(?:continue|break|hidden|window|isHidden)\b", collector) and
+      follows(collector, "DYYYCollectCommentBlurContainers(subview,", "containerViewClass,",
+              "containerViews,", "middleContainerClass,", "middleContainers);"),
+      "不得因隐藏、离窗或已命中而剪枝；缺一种类型时仍收集另一种")
+
 raise SystemExit(bool(failures))

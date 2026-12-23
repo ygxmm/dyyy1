@@ -14,6 +14,17 @@ def check(ok, message):
         raise SystemExit(1)
 
 
+def method_body(start_signature, end_signature=None):
+    start = source.index(start_signature)
+    end = source.index(end_signature, start) if end_signature else len(source)
+    return source[start:end]
+
+
+release = method_body("void DYYYCommentMetadataRelease(", "void DYYYCommentMetadataApply(")
+apply = method_body("void DYYYCommentMetadataApply(", "void DYYYCommentMetadataSuspend(")
+suspend = method_body("void DYYYCommentMetadataSuspend(")
+
+
 exports = [line.strip() for line in header.splitlines()
            if line.startswith("FOUNDATION_EXPORT ") and line.endswith(";")]
 check(len(exports) == 4 and all(any(name in line for line in exports) for name in (
@@ -42,14 +53,29 @@ check(all(token in source for token in (
     "label.backgroundColor = entry.nativeBackgroundColor", "label.opaque = entry.nativeOpaque",
     "label.layer.opaque = entry.nativeLayerOpaque")), "仅恢复仍由插件持有的值")
 check("contentView.subviews" not in source and "visibleCells" not in source and
-      "nextResponder" not in source and "childViewControllers" not in source and
-      "for (DYYYCommentMetadataLabelState *entry in [state.labels copy])" in source,
+      "nextResponder" not in source and "childViewControllers" not in source,
       "不扫描视图树，只处理精确 setter 注册表")
+for path, removals in ((release, 0), (apply, 2), (suspend, 1)):
+    check(path.count("for (DYYYCommentMetadataLabelState *entry in [state labelSnapshot])") == 1 and
+          path.count("[state removeEntry:entry]") == removals and
+          "state.labels[" not in path and "removeObjectAtIndex" not in path,
+          path.split("(")[0] + " 固定本轮集合，按对象身份剔除条目")
+state = method_body("@implementation DYYYCommentMetadataCellState", "@end")
+check(state.count("[_entries copy]") == 1 and
+      "if (!_snapshot) _snapshot = [_entries copy];" in state and "return _snapshot;" in state and
+      "[state.labels copy]" not in source,
+      "同一单元格的登记成员未变时复用快照，不缓存颜色和归属判断")
+check("[_entries addObject:entry];\n    _snapshot = nil;" in state and
+      "[_entries removeObjectIdenticalTo:entry];\n    _snapshot = nil;" in state and
+      source.count("[state addEntry:entry]") == 1 and "[state.labels " not in source,
+      "增删统一使缓存失效，登记表不对外开放写入")
+check(all(f"if (!{name}) {name} = NSClassFromString(" in source
+          for name in ("cellClass", "labelClass")) and "dispatch_once" not in source,
+      "只复用成功解析的 Swift 类，未加载时下一次重试")
 check("DYYYCommentMetadataRelease(cell);" in source and
       "objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, nil" in source,
       "cell reuse 与关闭时清理插件登记")
 
-suspend = source[source.index("void DYYYCommentMetadataSuspend(UICollectionViewCell *cell) {"):]
 check(suspend.count("DYYYCommentMetadataRestoreLabel(label, cell, entry);") == 1 and
       suspend.index("DYYYCommentMetadataRestoreLabel(label, cell, entry);") <
       suspend.index("entry.captured = NO;"),
@@ -63,7 +89,7 @@ check("DYYYCommentMetadataRelease(cell)" not in suspend and
       "removeAllObjects" not in suspend and
       suspend.count("objc_setAssociatedObject") == 1 and
       suspend.index("if (state.labels.count == 0)") < suspend.index("objc_setAssociatedObject") and
-      suspend.index("removeObjectIdenticalTo") < suspend.index("DYYYCommentMetadataRestoreLabel"),
+      suspend.index("[state removeEntry:entry]") < suspend.index("DYYYCommentMetadataRestoreLabel"),
       "suspend 不销毁精确标签登记，仅剔除已脱离 cell 的条目")
 check(suspend.count("label.superview != cell.contentView") == 1 and
       "DYYYCommentMetadataIsSupportedLabel" in suspend,
@@ -115,6 +141,62 @@ rewritten.background = "native-red"
 rewritten.suspend()
 check(rewritten.background == "native-red" and not rewritten.captured,
       "suspend 只比较后恢复自己仍持有的值，不覆盖原生改写色")
+
+
+class SnapshotRegistry:
+    """只缓存成员；模拟恢复标签时同步触发登记和失效。"""
+
+    def __init__(self):
+        self.entries = []
+        self.snapshot = None
+        self.copies = 0
+
+    def add(self, item):
+        self.entries.append(item)
+        self.snapshot = None
+
+    def remove(self, item):
+        self.entries[:] = [e for e in self.entries if e is not item]
+        self.snapshot = None
+
+    def members(self):
+        if self.snapshot is None:
+            self.snapshot = tuple(self.entries)
+            self.copies += 1
+        return self.snapshot
+
+
+members = SnapshotRegistry()
+first, second, third, added = (MetadataOwnershipModel() for _ in range(4))
+for item in (first, second, third):
+    members.add(item)
+outer = members.members()
+check(all(members.members() is outer for _ in range(32)) and members.copies == 1,
+      "稳定布局复用同一份登记快照")
+visited = []
+for item in outer:
+    visited.append(item)
+    if item is first:
+        members.add(added)
+        after_add = members.members()
+        members.remove(first)
+        members.remove(second)
+        nested = members.members()
+check(visited == [first, second, third] and after_add == (first, second, third, added) and
+      nested == (third, added) and members.members() is nested and members.copies == 3,
+      "同步追加、连续移除时外层不跳项、不追入新条目，内层立即获得新成员")
+third.apply("panel")
+third.background = "native-red"
+for item in members.members():
+    item.suspend()
+check(third.background == "native-red" and not third.captured and members.members() is nested,
+      "快照不冻结标签状态，暂停仍尊重原生改色")
+members.remove(third)
+members.remove(added)
+check(members.members() == () and SnapshotRegistry().members() == (),
+      "全部脱离后不复用上一轮登记，新单元格独立")
+
+
 for forbidden in ("attributedText", "setText:", "label.frame", "label.bounds", "userInteractionEnabled",
                   "dispatch_async", "performSelector", "%hook", "NSTimer", "CADisplayLink"):
     check(forbidden not in source, "metadata module has no " + forbidden)

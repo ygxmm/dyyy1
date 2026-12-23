@@ -20,19 +20,44 @@ static char kDYYYCommentMetadataCellStateKey;
 
 @interface DYYYCommentMetadataCellState : NSObject
 @property(nonatomic, weak) UICollectionViewCell *cell;
-@property(nonatomic, strong) NSMutableArray<DYYYCommentMetadataLabelState *> *labels;
+@property(nonatomic, readonly) NSArray<DYYYCommentMetadataLabelState *> *labels;
+- (NSArray<DYYYCommentMetadataLabelState *> *)labelSnapshot;
+- (void)addEntry:(DYYYCommentMetadataLabelState *)entry;
+- (void)removeEntry:(DYYYCommentMetadataLabelState *)entry;
 @end
-@implementation DYYYCommentMetadataCellState
+@implementation DYYYCommentMetadataCellState {
+    NSMutableArray<DYYYCommentMetadataLabelState *> *_entries;
+    NSArray<DYYYCommentMetadataLabelState *> *_snapshot;
+}
+- (NSArray<DYYYCommentMetadataLabelState *> *)labels { return _entries; }
+// 恢复颜色可能同步触发新的登记。外层保留本轮顺序，内层按最新成员取快照。
+// 仅缓存成员，不缓存标签归属、颜色和所有权判断。
+- (NSArray<DYYYCommentMetadataLabelState *> *)labelSnapshot {
+    if (!_snapshot) _snapshot = [_entries copy];
+    return _snapshot;
+}
+- (void)addEntry:(DYYYCommentMetadataLabelState *)entry {
+    if (!_entries) _entries = [NSMutableArray array];
+    [_entries addObject:entry];
+    _snapshot = nil;
+}
+- (void)removeEntry:(DYYYCommentMetadataLabelState *)entry {
+    [_entries removeObjectIdenticalTo:entry];
+    _snapshot = nil;
+}
 @end
 
+// 所有入口均在主线程校验，未加载的类留到下一次重试。
 static BOOL DYYYCommentMetadataIsSupportedCell(UICollectionViewCell *cell) {
     if (!cell || !NSThread.isMainThread) return NO;
-    Class cellClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentNewCell");
+    static Class cellClass;
+    if (!cellClass) cellClass = NSClassFromString(@"AWECommentPanelListSwiftImpl.CommentNewCell");
     return cellClass && [cell isKindOfClass:cellClass];
 }
 static BOOL DYYYCommentMetadataIsSupportedLabel(UIView *view) {
     if (![view isKindOfClass:UILabel.class]) return NO;
-    Class labelClass = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseLabel");
+    static Class labelClass;
+    if (!labelClass) labelClass = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseLabel");
     return labelClass && [view isKindOfClass:labelClass];
 }
 static UIColor *DYYYCommentMetadataResolvedColor(UIColor *color, UITraitCollection *traits) {
@@ -60,7 +85,7 @@ static DYYYCommentMetadataCellState *DYYYCommentMetadataStateForCell(UICollectio
 }
 static DYYYCommentMetadataCellState *DYYYCommentMetadataCreateCellState(UICollectionViewCell *cell) {
     DYYYCommentMetadataCellState *state = [DYYYCommentMetadataCellState new];
-    state.cell = cell; state.labels = [NSMutableArray array];
+    state.cell = cell;
     objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return state;
 }
@@ -100,7 +125,7 @@ void DYYYCommentMetadataObserveLabel(UILabel *label) {
     DYYYCommentMetadataLabelState *entry = DYYYCommentMetadataFindLabelState(state, label);
     if (!entry) {
         entry = [DYYYCommentMetadataLabelState new]; entry.label = label;
-        [state.labels addObject:entry];
+        [state addEntry:entry];
     } else if (entry.captured && !DYYYCommentMetadataStillOwns(label, entry)) {
         // A concrete native text/reuse write revokes our baseline. A later
         // cell layout may capture only if the new native color still matches
@@ -116,7 +141,7 @@ void DYYYCommentMetadataRelease(UICollectionViewCell *cell) {
     if (!DYYYCommentMetadataIsSupportedCell(cell)) return;
     DYYYCommentMetadataCellState *state = DYYYCommentMetadataStateForCell(cell);
     if (!state) return;
-    for (DYYYCommentMetadataLabelState *entry in [state.labels copy]) {
+    for (DYYYCommentMetadataLabelState *entry in [state labelSnapshot]) {
         UILabel *label = entry.label;
         if (label && label.superview == cell.contentView && DYYYCommentMetadataIsSupportedLabel(label))
             DYYYCommentMetadataRestoreLabel(label, cell, entry);
@@ -131,15 +156,15 @@ void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelCo
     if (!state) return;
     // Iterate only labels explicitly registered by the exact text callback;
     // this is plugin state, not a recursive content-view search.
-    for (DYYYCommentMetadataLabelState *entry in [state.labels copy]) {
+    for (DYYYCommentMetadataLabelState *entry in [state labelSnapshot]) {
         UILabel *label = entry.label;
         if (!label || label.superview != cell.contentView || !DYYYCommentMetadataIsSupportedLabel(label)) {
-            [state.labels removeObjectIdenticalTo:entry]; continue;
+            [state removeEntry:entry]; continue;
         }
         if (entry.captured) {
             if (DYYYCommentMetadataStillOwns(label, entry)) continue;
             DYYYCommentMetadataRestoreLabel(label, cell, entry);
-            [state.labels removeObjectIdenticalTo:entry];
+            [state removeEntry:entry];
             continue;
         }
         // The color equality gate preserves author badges and labels with
@@ -167,10 +192,10 @@ void DYYYCommentMetadataSuspend(UICollectionViewCell *cell) {
     if (!NSThread.isMainThread || !DYYYCommentMetadataIsSupportedCell(cell)) return;
     DYYYCommentMetadataCellState *state = DYYYCommentMetadataStateForCell(cell);
     if (!state) return;
-    for (DYYYCommentMetadataLabelState *entry in [state.labels copy]) {
+    for (DYYYCommentMetadataLabelState *entry in [state labelSnapshot]) {
         UILabel *label = entry.label;
         if (!label || label.superview != cell.contentView || !DYYYCommentMetadataIsSupportedLabel(label)) {
-            [state.labels removeObjectIdenticalTo:entry]; continue;
+            [state removeEntry:entry]; continue;
         }
         DYYYCommentMetadataRestoreLabel(label, cell, entry);
         entry.captured = NO;

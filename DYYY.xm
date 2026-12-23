@@ -3009,6 +3009,15 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
 %end
 
+static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
+    static NSRegularExpression *regex = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        regex = [NSRegularExpression regularExpressionWithPattern:@"^(\\d{10,13})" options:0 error:nil];
+    });
+    return regex;
+}
+
 %hook AWERLVirtualLabel
 
 - (void)setText:(NSString *)text {
@@ -3022,14 +3031,13 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
         return;
     }
 
-    NSError *error = nil;
-    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"^(\\d{10,13})([\\s\\S]*)" options:0 error:&error];
+    NSRegularExpression *regex = DYYYCommentExactTimePrefixRegex();
 
     NSTextCheckingResult *match = [regex firstMatchInString:text options:0 range:NSMakeRange(0, text.length)];
 
     if (match) {
         NSString *rawTs = [text substringWithRange:[match rangeAtIndex:1]];
-        NSString *suffix = [text substringWithRange:[match rangeAtIndex:2]];
+        NSString *suffix = [text substringFromIndex:NSMaxRange([match rangeAtIndex:1])];
 
         long long ts = [rawTs longLongValue];
 
@@ -3136,8 +3144,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
     NSString *plainText = [attributedText string];
 
-    NSError *error = nil;
-    NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:@"^(\\d{10,13})" options:0 error:&error];
+    NSRegularExpression *regex = DYYYCommentExactTimePrefixRegex();
     NSTextCheckingResult *match = [regex firstMatchInString:plainText options:0 range:NSMakeRange(0, plainText.length)];
 
     if (match) {
@@ -14131,6 +14138,32 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
     if (!hosts.count) objc_setAssociatedObject(controller, &stateKey, nil, OBJC_ASSOCIATION_ASSIGN);
 }
 
+// 与原全树查找保持相同的根节点检查和前序深度优先顺序；一趟遍历分别收集两类视图。
+static void DYYYCollectCommentBlurContainers(
+    UIView *view,
+    Class containerViewClass,
+    NSMutableArray<UIView *> *containerViews,
+    Class middleContainerClass,
+    NSMutableArray<UIView *> *middleContainers) {
+    if (!view) return;
+    if (!containerViewClass && !middleContainerClass) return;
+
+    if (containerViewClass && [view isKindOfClass:containerViewClass]) {
+        [containerViews addObject:view];
+    }
+    if (middleContainerClass && [view isKindOfClass:middleContainerClass]) {
+        [middleContainers addObject:view];
+    }
+
+    for (UIView *subview in view.subviews) {
+        DYYYCollectCommentBlurContainers(subview,
+                                         containerViewClass,
+                                         containerViews,
+                                         middleContainerClass,
+                                         middleContainers);
+    }
+}
+
 %hook AWECommentContainerViewController
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -14198,7 +14231,11 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
     }
 
     Class containerViewClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputContainerView");
-    NSArray<UIView *> *containerViews = [DYYYUtils findAllSubviewsOfClass:containerViewClass inContainer:self.view];
+    Class middleContainerClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputViewMiddleContainer");
+    NSMutableArray<UIView *> *containerViews = [NSMutableArray array];
+    NSMutableArray<UIView *> *collectedMiddles = [NSMutableArray array];
+    DYYYCollectCommentBlurContainers(self.view, containerViewClass, containerViews, middleContainerClass, collectedMiddles);
+    BOOL appliedInputBlur = NO;
     for (UIView *containerView in containerViews) {
         for (UIView *subview in containerView.subviews) {
             if (subview.hidden == NO && subview.backgroundColor && CGColorGetAlpha(subview.backgroundColor.CGColor) == 1) {
@@ -14207,12 +14244,17 @@ static void DYYYUpdateDanmuCommentBackdrops(UIViewController *controller, NSHash
                     userTransparency = 0.8;
                 }
                 [DYYYUtils applyBlurEffectToView:subview transparency:userTransparency blurViewTag:999];
+                appliedInputBlur = YES;
             }
         }
     }
 
-    Class middleContainerClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputViewMiddleContainer");
-    NSArray<UIView *> *middleContainers = [DYYYUtils findAllSubviewsOfClass:middleContainerClass inContainer:self.view];
+    // 输入区写入背景可能同步调整层级。只有没写入时才沿用第一轮的中间容器。
+    NSArray<UIView *> *middleContainers = collectedMiddles;
+    if (appliedInputBlur || !middleContainerClass) {
+        if (!middleContainerClass) middleContainerClass = NSClassFromString(@"AWECommentInputViewSwiftImpl.CommentInputViewMiddleContainer");
+        middleContainers = [DYYYUtils findAllSubviewsOfClass:middleContainerClass inContainer:self.view];
+    }
     NSHashTable<UIView *> *targets = nil;
     for (UIView *middleContainer in middleContainers) {
         BOOL containsDanmu = NO;
