@@ -8,6 +8,8 @@
 #import "AwemeHeaders.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
+#import <stdbool.h>
 #import <math.h>
 #import <stdlib.h>
 #import <string.h>
@@ -64,7 +66,16 @@ static long long pendingTabIndex;
 @property(nonatomic, weak) id expansionSectionController, expansionTabController, expansionPageContext;
 @property(nonatomic, weak) UIWindow *expansionWindow;
 @property(nonatomic) long long expansionTabIndex;
-@property(nonatomic) BOOL expansionActive, ownsListHeight, ownsButtons;
+@property(nonatomic, weak) id heightHolder;
+@property(nonatomic) DYYYListHeightChange heightChange;
+@property(nonatomic) BOOL expansionActive, ownsButtons, endPending;
+@property(nonatomic, weak) UIViewController *searchPage, *searchFeed;
+@property(nonatomic, weak) UIView *searchBase, *searchHost, *searchTop, *searchHome, *searchCopy;
+@property(nonatomic, weak) UIWindow *searchWindow;
+@property(nonatomic, weak) UIGestureRecognizer *searchTap;
+@property(nonatomic, weak) id searchContext, searchModel;
+@property(nonatomic, copy) NSString *searchItem;
+@property(nonatomic, strong) NSObject *searchLease;
 @property(nonatomic) float alpha;
 @end
 @implementation DYYYPanelGlass
@@ -343,7 +354,11 @@ static DYYYPanelGlass *PrepareInner(UIViewController *inner) {
     if (!root || root.superview != outer.viewIfLoaded) return nil;
     DYYYPanelGlass *s = State(outer);
     if (s && (s.inner != inner || s.root != root ||
-              (s.window && root.window && s.window != root.window))) { DYYYCommentGlassEnd(outer); s = nil; }
+              (s.window && root.window && s.window != root.window))) {
+        DYYYCommentGlassEnd(outer);
+        if (State(outer)) return nil;
+        s = nil;
+    }
     if (!s) {
         s = [DYYYPanelGlass new]; s.outer = outer; s.inner = inner; s.root = root; s.host = root.superview;
         s.colors = [NSMapTable weakToStrongObjectsMapTable];
@@ -502,7 +517,8 @@ static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s);
 BOOL DYYYCommentGlassOwnsExpansion(UIViewController *inner, UIViewController *outer) {
     if (!NSThread.isMainThread) return NO;
     DYYYPanelGlass *s = State(outer);
-    return s.expanded && s.inner == inner && Attached(s) && ExpansionBindingIsCurrent(s) && SameMedia(s) &&
+    return s.expanded && !s.endPending && s.inner == inner && Attached(s) && ExpansionBindingIsCurrent(s) &&
+           s.heightHolder && ReadObject(s.listController, @selector(viewHolder)) == s.heightHolder && SameMedia(s) &&
            s.player.viewIfLoaded.window == s.window && SameRect(s.root.frame, s.target) &&
            DYYYGetBoolCached(@"DYYYEnableFullScreen") && DYYYGetBoolCached(@"DYYYEnableCommentBlur");
 }
@@ -597,35 +613,164 @@ static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {
         currentListPage == s.expansionPageContext && currentOuterPage == s.expansionPageContext &&
         SelectedListIsCurrent(s);
 }
+// 416027 的这两个 Swift 存储字段没有 ObjC 编码。用声明类的反射元数据
+// 独立核实可变性、字段名、CGFloat 和位置；不把旧机偏移当作 ABI。
+typedef struct {
+    const char *name;
+    void (*freeName)(const char *);
+    bool isStrong, isVar;
+} DYYYGlassFieldInfo;
+typedef struct { const char *data; size_t size; } DYYYGlassTypeName;
+typedef intptr_t (__attribute__((swiftcall)) *GlassFieldCount)(const void *);
+typedef intptr_t (__attribute__((swiftcall)) *GlassFieldOffset)(const void *, intptr_t);
+typedef const void *(__attribute__((swiftcall)) *GlassFieldType)(const void *, intptr_t, DYYYGlassFieldInfo *);
+typedef DYYYGlassTypeName (*GlassTypeName)(const void *, bool);
+
+static ptrdiff_t HeightOffset(Class cls, const char *key) {
+    if (!cls || sizeof(CGFloat) != sizeof(double)) return 0;
+    unsigned int count = 0;
+    Ivar *fields = class_copyIvarList(cls, &count);
+    Ivar field = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = ivar_getName(fields[i]);
+        if (name && !strcmp(name, key)) { field = fields[i]; break; }
+    }
+    free(fields);
+    if (!field) return 0;
+    const char *encoding = ivar_getTypeEncoding(field);
+    ptrdiff_t offset = ivar_getOffset(field);
+    if (!encoding || (*encoding && strcmp(encoding, @encode(CGFloat))) || offset <= 0 ||
+        offset % _Alignof(CGFloat) || (size_t)offset < class_getInstanceSize(class_getSuperclass(cls)) ||
+        (size_t)offset + sizeof(CGFloat) > class_getInstanceSize(cls)) return 0;
+
+    GlassFieldCount fieldCount = (GlassFieldCount)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveCount");
+    GlassFieldOffset position = (GlassFieldOffset)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveChildOffset");
+    GlassFieldType metadata = (GlassFieldType)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveChildMetadata");
+    GlassTypeName typeName = (GlassTypeName)dlsym(RTLD_DEFAULT, "swift_getTypeName");
+    if (!fieldCount || !position || !metadata || !typeName) return 0;
+    const void *owner = (__bridge const void *)cls;
+    intptr_t n = fieldCount(owner);
+    if (n < 1 || n > 320) return 0;
+    for (intptr_t i = 0; i < n; i++) {
+        if (position(owner, i) != offset) continue;
+        DYYYGlassFieldInfo info = {0};
+        const void *type = metadata(owner, i, &info);
+        BOOL match = type && info.isStrong && info.isVar && info.name && !strcmp(info.name, key);
+        if (info.freeName) info.freeName(info.name);
+        if (!match) return 0;
+        DYYYGlassTypeName name = typeName(type, true);
+        const char expected[] = "CoreGraphics.CGFloat";
+        return name.data && name.size == sizeof(expected) - 1 && !memcmp(name.data, expected, name.size) ? offset : 0;
+    }
+    return 0;
+}
+
+static ptrdiff_t rootHeightOffset, rowsHeightOffset;
+static BOOL HeightInputsAvailable(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSBundle *bundle = NSBundle.mainBundle;
+        if (![bundle.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] ||
+            ![[bundle objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"]) return;
+        rootHeightOffset = HeightOffset(listHolderClass, "viewHeight");
+        rowsHeightOffset = HeightOffset(listClass, "collectionViewHeight");
+    });
+    return rootHeightOffset && rowsHeightOffset;
+}
+
 static BOOL ReflowListIsCurrent(DYYYPanelGlass *s, UIViewController *controller,
                                 UICollectionView *list, UIView *root) {
     return NSThread.isMainThread && controller && list && root && s.window &&
+        (!s.expanded || (s.heightHolder && ReadObject(controller, @selector(viewHolder)) == s.heightHolder)) &&
         ExpansionBindingIsCurrent(s) && Attached(s) && SameMedia(s) &&
         s.listController == controller && s.list == list &&
         controller.viewIfLoaded == root && root.window == s.window && list.window == s.window &&
         list.superview == root && !root.hidden && !list.hidden && OwnList(s, list);
 }
-// 不修改 cell、播放器、滚动位置或输入区。只同步已核实的 itemView 和其直接宿主。
-static BOOL SyncItemHeight(DYYYPanelGlass *s, UIView *listRoot) {
-    UIView *host = s.expansionListHost;
-    if (!host || listRoot.superview != host || !CGAffineTransformIsIdentity(listRoot.transform)) return NO;
-    CGRect frame = listRoot.frame, expected = host.bounds;
-    CGFloat target = s.expanded ? s.targetBody : s.foldedBody;
-    CGFloat previous = s.expanded ? s.foldedBody : s.targetBody;
-    if (fabs(s.bodyCell.bounds.size.height - target) > 1 ||
-        fabs(frame.origin.x - expected.origin.x) > .5 || fabs(frame.origin.y - expected.origin.y) > .5 ||
-        fabs(frame.size.width - expected.size.width) > .5) return NO;
-    DYYYGlassHeightAction action = DYYYCommentGlassHeightAction(previous, target, expected.size.height, frame.size.height);
-    if (action == DYYYGlassReject) return NO;
-    if (action == DYYYGlassSyncHeight) {
-        // 恢复时只撤销本次确实接管过的尺寸，拒绝其他写者的新基线。
-        if (!s.expanded && !s.ownsListHeight) return NO;
-        frame.size.height = expected.size.height;
-        listRoot.frame = frame;
-        s.ownsListHeight = s.expanded && SameRect(listRoot.frame, frame);
-    }
-    return fabs(listRoot.frame.size.height - expected.size.height) <= 1;
+
+static BOOL NativeStateIsOff(id state, SEL sel) {
+    Method method = state ? class_getInstanceMethod(object_getClass(state), sel) : NULL;
+    const char *types = method ? method_getTypeEncoding(method) : NULL;
+    return types && !strcmp(types, "B16@0:8") && !((BOOL (*)(id, SEL))objc_msgSend)(state, sel);
 }
+
+static DYYYListHeights ReadListHeights(id holder, id controller) {
+    DYYYListHeights h;
+    memcpy(&h.root, (const char *)(__bridge const void *)holder + rootHeightOffset, sizeof(h.root));
+    memcpy(&h.rows, (const char *)(__bridge const void *)controller + rowsHeightOffset, sizeof(h.rows));
+    return h;
+}
+
+// 两次提交间不调用 UIKit。强持有两个对象，地址只用于本次同步写入。
+static BOOL ChangeListHeights(id holder, id controller, DYYYListHeights from, DYYYListHeights to) {
+    char *root = (char *)(__bridge void *)holder + rootHeightOffset;
+    char *rows = (char *)(__bridge void *)controller + rowsHeightOffset;
+    if (memcmp(root, &from.root, sizeof(from.root)) || memcmp(rows, &from.rows, sizeof(from.rows))) return NO;
+    if (memcmp(root, &to.root, sizeof(to.root))) memcpy(root, &to.root, sizeof(to.root));
+    if (memcmp(rows, &to.rows, sizeof(to.rows))) memcpy(rows, &to.rows, sizeof(to.rows));
+    if (!memcmp(root, &to.root, sizeof(to.root)) && !memcmp(rows, &to.rows, sizeof(to.rows))) return YES;
+    if (!memcmp(root, &to.root, sizeof(to.root))) memcpy(root, &from.root, sizeof(from.root));
+    if (!memcmp(rows, &to.rows, sizeof(to.rows))) memcpy(rows, &from.rows, sizeof(from.rows));
+    return NO;
+}
+
+static BOOL BeginListHeights(DYYYPanelGlass *s) {
+    if (!NSThread.isMainThread || !s.busy || s.expanded || s.endPending || s.heightHolder ||
+        !s.expansionActive || !HeightInputsAvailable()) return NO;
+    UIViewController *controller = s.expansionListController;
+    id holder = ReadObject(controller, @selector(viewHolder));
+    UIView *root = s.expansionListRoot;
+    UICollectionView *list = s.expansionList;
+    id state = ReadObject(s.outer, @selector(state));
+    if (![holder isKindOfClass:listHolderClass] || ![controller isKindOfClass:listClass] ||
+        ReadObject(holder, @selector(view)) != root || !CGAffineTransformIsIdentity(root.transform) ||
+        !NativeStateIsOff(state, @selector(isCommentVCFullScreen)) ||
+        !NativeStateIsOff(state, @selector(isCommentPanelInputViewFullscreen)) ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        list.dragging || list.decelerating || s.expansionTabs.dragging || s.expansionTabs.decelerating ||
+        !ReflowListIsCurrent(s, controller, list, root) || s.activeList != list ||
+        s.player.viewIfLoaded.window != s.window || ReadObject(controller, @selector(viewHolder)) != holder ||
+        !SameRect(root.frame, s.expansionListHost.bounds) || !SameRect(s.root.frame, s.folded) ||
+        !SameRect([list convertRect:list.bounds toView:s.root], s.foldedRows) || s.endPending) return NO;
+    DYYYListHeights native = ReadListHeights(holder, controller);
+    DYYYListHeightChange change;
+    if (!DYYYCommentGlassPlanHeights(native, s.foldedBody, s.targetBody, s.foldedRows.size.height, &change) ||
+        !ChangeListHeights(holder, controller, change.before, change.applied)) return NO;
+    s.heightChange = change;
+    s.heightHolder = holder;
+    return YES;
+}
+
+// 关闭/切后台时可能已经离窗。只认原页、原模型、原控制器和原列表；
+// 不能用当前选中页代替旧引用，也不能把展开前的值写回别的页面。
+static BOOL SameHeightPanel(DYYYPanelGlass *s) {
+    id page = s.expansionPageContext;
+    return page && s.pageContext == page && State(s.outer) == s && s.root &&
+        s.inner.viewIfLoaded == s.root && ReadObject(s.outer, @selector(currentPageContext)) == page &&
+        CommentPage(s.inner) == page && s.model && ReadObject(s.outer, @selector(model)) == s.model &&
+        [s.item isEqual:ReadObject(s.model, @selector(itemID))] && s.expansionWindow &&
+        (!s.root.window || s.root.window == s.expansionWindow);
+}
+
+static void ReleaseListHeights(DYYYPanelGlass *s) {
+    id holder = s.heightHolder;
+    UIViewController *controller = s.expansionListController;
+    UICollectionView *list = s.expansionList;
+    UIView *root = s.expansionListRoot;
+    DYYYListHeightChange change = s.heightChange;
+    s.heightHolder = nil;
+    s.heightChange = (DYYYListHeightChange){0};
+    if (!holder || !controller || !root || !list || !SameHeightPanel(s) ||
+        s.listController != controller || s.list != list || controller.viewIfLoaded != root ||
+        list.superview != root || (list.window && list.window != s.expansionWindow) ||
+        objc_getAssociatedObject(list, &listStateKey) != s ||
+        objc_getAssociatedObject(controller, &listControllerStateKey) != s ||
+        ReadObject(controller, @selector(viewHolder)) != holder || ReadObject(holder, @selector(view)) != root ||
+        ReadObject(holder, @selector(pageContext)) != s.expansionPageContext) return;
+    DYYYListHeights current = ReadListHeights(holder, controller);
+    ChangeListHeights(holder, controller, current, DYYYCommentGlassReturnHeights(change, current));
+}
+
 static BOOL Reflow(DYYYPanelGlass *s, CGRect frame) {
     UIViewController *controller = s.listController;
     UICollectionView *list = s.list;
@@ -641,19 +786,24 @@ static BOOL Reflow(DYYYPanelGlass *s, CGRect frame) {
     if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
     [s.expansionItemCell setNeedsLayout]; [s.expansionItemCell layoutIfNeeded];
     if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
-    if (!SyncItemHeight(s, listRoot)) return NO;
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    CGFloat target = s.expanded ? s.targetBody : s.foldedBody;
+    CGFloat prior = s.expanded ? s.foldedBody : s.targetBody;
+    if (!CGAffineTransformIsIdentity(listRoot.transform) ||
+        fabs(s.bodyCell.bounds.size.height - target) > 1 ||
+        fabs(s.expansionListHost.bounds.size.height - target) > 1) return NO;
     [listRoot setNeedsLayout]; [listRoot layoutIfNeeded];
     if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
-    id holder = ReadObject(controller, @selector(viewHolder));
-    Method update = holder && listHolderClass && [holder isKindOfClass:listHolderClass] &&
-        ReadObject(holder, @selector(view)) == listRoot
-        ? class_getInstanceMethod(object_getClass(holder), @selector(updateLayout)) : NULL;
-    const char *types = update ? method_getTypeEncoding(update) : NULL;
-    if (types && !strcmp(types, "v16@0:8"))
+    // 原生通常已经消耗两个输入，只对还停在原尺寸的对应布局请求一次刷新。
+    if (fabs(listRoot.frame.size.height - prior) <= 1) {
+        id holder = ReadObject(controller, @selector(viewHolder));
+        Method update = [holder isKindOfClass:listHolderClass] && ReadObject(holder, @selector(view)) == listRoot
+            ? class_getInstanceMethod(object_getClass(holder), @selector(updateLayout)) : NULL;
+        const char *types = update ? method_getTypeEncoding(update) : NULL;
+        if (!types || strcmp(types, "v16@0:8")) return NO;
         ((void (*)(id, SEL))objc_msgSend)(holder, @selector(updateLayout));
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
-    // 仅当正文仍停在上一步尺寸时请求原生重排，不覆盖原生新值。
+        if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    }
+    if (!SameRect(listRoot.frame, s.expansionListHost.bounds)) return NO;
     CGFloat delta = s.targetBody - s.foldedBody;
     CGFloat previous = s.foldedRows.size.height + (s.expanded ? 0 : delta);
     if (fabs(list.bounds.size.height - previous) <= 1 && origListCustomLayout) {
@@ -674,10 +824,108 @@ static BOOL SamePanel(DYYYPanelGlass *s) {
         CommentPage(s.inner) == s.expansionPageContext &&
         ReadObject(s.outer, @selector(currentPageContext)) == s.expansionPageContext && SameMedia(s);
 }
+static char searchLeaseKey;
+
+// The feed bar is hidden; its entrance is a reference, never the write target.
+static UIView *SearchReference(UIViewController *page, UIViewController **feedOut, UIView **topOut) {
+    if (![page isKindOfClass:NSClassFromString(@"AWEFeedRootViewController")]) return nil;
+    UIViewController *feed = ReadObject(page, sel_registerName("contentViewController"));
+    if (![feed isKindOfClass:NSClassFromString(@"AWEFeedContainerViewController")]) return nil;
+    UIView *top = ReadObject(feed, sel_registerName("topBarContainer"));
+    if (!top || object_getClass(top) != NSClassFromString(@"AWEFeedTopBarContainer")) return nil;
+    UIView *home = ReadObject(top, sel_registerName("discoverEntranceView"));
+    if (!home || object_getClass(home) != NSClassFromString(@"AWEHPDiscoverFeedEntranceView")) return nil;
+    *feedOut = feed; *topOut = top;
+    return home;
+}
+
+static BOOL SearchIdentity(DYYYPanelGlass *s, UIView *copy, BOOL returning) {
+    UIViewController *page = s.searchPage, *feed = nil;
+    UIView *base = s.searchBase, *top = nil, *home = SearchReference(page, &feed, &top);
+    UIWindow *w = s.searchWindow;
+    UIGestureRecognizer *tap = s.searchTap;
+    if (!home || home != s.searchHome || top != s.searchTop || feed != s.searchFeed ||
+        !base || base != page.viewIfLoaded || !s.searchHost || s.searchHost != s.host ||
+        s.host != s.outer.viewIfLoaded || s.host.superview != base || s.outer.parentViewController != page ||
+        State(s.outer) != s || !s.searchContext || s.searchContext != s.expansionPageContext ||
+        s.searchContext != s.pageContext || ReadObject(s.outer, @selector(currentPageContext)) != s.searchContext ||
+        !s.searchModel || s.searchModel != s.model || ReadObject(s.outer, @selector(model)) != s.searchModel ||
+        ![s.searchItem isEqual:ReadObject(s.searchModel, @selector(itemID))] ||
+        !copy || object_getClass(copy) != UIView.class || copy == home || copy == s.host ||
+        copy.superview != base || !tap || tap.view != copy || copy.gestureRecognizers.count != 1 ||
+        copy.gestureRecognizers.firstObject != tap || !home.accessibilityLabel.length ||
+        ![home.accessibilityLabel isEqualToString:copy.accessibilityLabel] ||
+        !w || w != s.expansionWindow || (base.window && base.window != w) ||
+        (home.window && home.window != w) || (copy.window && copy.window != w)) return NO;
+    // Detachment or a lost list may trigger release. Never retarget the hit after reflow.
+    if (returning) return YES;
+    return w == s.window && base.window == w && top.window == w && home.window == w && copy.window == w &&
+        top.hidden && !home.hidden && !copy.hidden && copy.userInteractionEnabled && tap.enabled && !tap.delegate &&
+        SameRect([home convertRect:home.bounds toView:w], [copy convertRect:copy.bounds toView:w]) &&
+        SamePanel(s) && ExpansionBindingIsCurrent(s);
+}
+
+static void ReleaseSearchCopy(DYYYPanelGlass *s) {
+    if (!NSThread.isMainThread || !s) return;
+    UIView *copy = s.searchCopy;
+    NSObject *lease = s.searchLease;
+    BOOL restore = NO;
+    @try {
+        restore = lease && copy && copy.hidden && SearchIdentity(s, copy, YES);
+    } @catch (NSException *exception) { restore = NO; }
+    s.searchLease = nil; s.searchCopy = nil; s.searchTap = nil;
+    s.searchPage = nil; s.searchFeed = nil; s.searchBase = nil; s.searchHost = nil;
+    s.searchTop = nil; s.searchHome = nil; s.searchWindow = nil;
+    s.searchContext = nil; s.searchModel = nil; s.searchItem = nil;
+    if (!lease || !copy || objc_getAssociatedObject(copy, &searchLeaseKey) != lease) return;
+    objc_setAssociatedObject(copy, &searchLeaseKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (restore && copy.hidden) copy.hidden = NO;
+}
+
+static void CaptureSearchCopy(DYYYPanelGlass *s) {
+    if (!NSThread.isMainThread || !s || s.searchLease || s.searchCopy) return;
+    @try {
+        if (!SamePanel(s) || !ExpansionBindingIsCurrent(s)) return;
+        UIViewController *page = s.outer.parentViewController, *feed = nil;
+        UIView *base = s.host.superview, *top = nil, *home = SearchReference(page, &feed, &top);
+        UIWindow *w = s.window;
+        if (!home || !w || base != page.viewIfLoaded || base.window != w || !top.hidden ||
+            home.window != w || home.hidden || top.window != w) return;
+        CGRect ref = [home convertRect:home.bounds toView:w];
+        if (CGRectIsEmpty(ref) || !CGRectContainsRect(w.bounds, ref)) return;
+        CGPoint center = CGPointMake(CGRectGetMidX(ref), CGRectGetMidY(ref));
+        UIView *copy = [w hitTest:center withEvent:nil];
+        if (object_getClass(copy) != UIView.class || copy == home || copy == s.host ||
+            copy.superview != base || copy.hidden || copy.window != w) return;
+        UIGestureRecognizer *tap = copy.gestureRecognizers.firstObject;
+        if (!tap || object_getClass(tap) != NSClassFromString(@"AWEAlphaTapGesture")) return;
+        s.searchPage = page; s.searchFeed = feed; s.searchBase = base; s.searchHost = s.host;
+        s.searchTop = top; s.searchHome = home; s.searchWindow = w;
+        s.searchContext = s.expansionPageContext; s.searchModel = s.model; s.searchItem = s.item;
+        s.searchTap = tap; s.searchCopy = copy;
+        if (!SearchIdentity(s, copy, NO)) ReleaseSearchCopy(s);
+    } @catch (NSException *exception) { ReleaseSearchCopy(s); }
+}
+
+static void HideSearchCopy(DYYYPanelGlass *s) {
+    if (!NSThread.isMainThread || !s.expanded || !s.ownsButtons || s.searchLease) return;
+    UIView *copy = s.searchCopy;
+    @try {
+        if (!copy || !SearchIdentity(s, copy, NO) || copy.hidden) return;
+        s.searchLease = [NSObject new];
+        objc_setAssociatedObject(copy, &searchLeaseKey, s.searchLease, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        copy.hidden = YES;
+        if (!copy.hidden) ReleaseSearchCopy(s);
+    } @catch (NSException *exception) { ReleaseSearchCopy(s); }
+}
+
 static BOOL Collapse(DYYYPanelGlass *s) {
     if (!s || !s.expanded) return NO;
     BOOL busy = s.busy, restored = NO;
-    s.busy = YES; s.expanded = NO;
+    s.busy = YES;
+    ReleaseSearchCopy(s);
+    ReleaseListHeights(s);
+    s.expanded = NO;
     if (SamePanel(s) && SameRect(s.host.bounds, s.hostBounds) && SameRect(s.root.frame, s.target)) {
         if (ExpansionBindingIsCurrent(s) && Attached(s) && OwnList(s, s.list)) {
             restored = Reflow(s, s.folded) && SamePanel(s) &&
@@ -689,14 +937,18 @@ static BOOL Collapse(DYYYPanelGlass *s) {
             s.root.frame = s.folded; [s.root setNeedsLayout];
         }
     }
-    if (s.ownsButtons && SamePanel(s) && s.magnify.superview == s.root &&
+    id buttons = ReadObject(s.inner, @selector(viewHolder));
+    if (s.ownsButtons && SameHeightPanel(s) && [buttons isKindOfClass:holderClass] &&
+        object_getIvar(buttons, holderMagnifyIvar) == s.magnify &&
+        object_getIvar(buttons, holderShrinkIvar) == s.shrink && s.magnify.superview == s.root &&
         s.shrink.superview == s.root && s.magnify.hidden && !s.shrink.hidden) {
         s.magnify.hidden = NO; s.shrink.hidden = YES;
         restored = restored && !s.magnify.hidden && s.shrink.hidden && SameRect(s.root.frame, s.folded);
     } else restored = NO;
-    s.ownsListHeight = NO; s.ownsButtons = NO;
+    s.ownsButtons = NO;
     ClearExpansionBinding(s);
     s.busy = busy;
+    if (!busy && s.endPending) DYYYCommentGlassEnd(s.outer);
     return restored;
 }
 static BOOL Expand(DYYYPanelGlass *s) {
@@ -733,7 +985,16 @@ static BOOL Expand(DYYYPanelGlass *s) {
     s.target = CGRectMake(original.origin.x, top, original.size.width, original.size.height + delta);
     s.foldedBody = bodyHeight; s.targetBody = bodyHeight + delta;
     s.player = player; s.model = model; s.item = item;
-    s.busy = YES; s.expanded = YES;
+    s.busy = YES;
+    CaptureSearchCopy(s);
+    if (!BeginListHeights(s)) {
+        ReleaseSearchCopy(s);
+        ClearExpansionBinding(s);
+        s.busy = NO;
+        if (s.endPending) DYYYCommentGlassEnd(s.outer);
+        return NO;
+    }
+    s.expanded = YES;
     BOOL laidOut = Reflow(s, s.target);
     CGRect rows = laidOut ? [s.list convertRect:s.list.bounds toView:s.root] : CGRectZero;
     if (!laidOut || !DYYYCommentGlassOwnsExpansion(s.inner, s.outer) || !OwnList(s, s.list) ||
@@ -744,16 +1005,22 @@ static BOOL Expand(DYYYPanelGlass *s) {
                                  s.folded.size.height - CGRectGetMaxY(s.foldedRows),
                                  s.target.size.height - CGRectGetMaxY(rows)) ||
         grow.superview != s.root || shrink.superview != s.root || grow.hidden || !shrink.hidden) {
-        Collapse(s); s.busy = NO; return NO;
+        s.busy = NO;
+        Collapse(s);
+        return NO;
     }
     grow.hidden = YES; shrink.hidden = NO; s.ownsButtons = YES;
+    HideSearchCopy(s);
     s.busy = NO;
+    if (s.endPending) { DYYYCommentGlassEnd(s.outer); return NO; }
     return YES;
 }
 void DYYYCommentGlassEnd(UIViewController *outer) {
     if (!NSThread.isMainThread) return;
     DYYYPanelGlass *s = State(outer);
-    if (!s || s.busy) return;
+    if (!s) return;
+    if (s.busy) { if (s.expansionActive) s.endPending = YES; return; }
+    s.endPending = NO;
     s.busy = YES;
     Collapse(s);
     DYYYCommentPageLink *link = PageLink(s.pageContext, NO);
@@ -776,8 +1043,9 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     if (!DYYYGetBool(@"DYYYEnableCommentBlur") || [outer.parentViewController isKindOfClass:nativeFullClass]) {
         DYYYCommentGlassEnd(outer); return;
     }
-    if (!s.root.window || s.root.hidden || CGRectIsEmpty(s.root.bounds) || !s.shell || s.shell.superview != s.root) return;
     if (s.expanded && (!DYYYCommentGlassOwnsExpansion(inner, outer) || !SameRect(s.host.bounds, s.hostBounds))) Collapse(s);
+    if (State(outer) != s || !s.root.window || s.root.hidden || CGRectIsEmpty(s.root.bounds) ||
+        !s.shell || s.shell.superview != s.root) return;
     s.window = s.root.window;
     s.busy = YES;
     ClearPlate(s, s.root);
@@ -791,6 +1059,7 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     s.pendingEmptyCell = nil;
     if (pending && pending.superview == s.list && pending.window == s.window) ApplyCell(s, pending);
     s.busy = NO;
+    if (s.endPending) DYYYCommentGlassEnd(outer);
 }
 void DYYYCommentGlassRefresh(UIViewController *outer) {
     if (!NSThread.isMainThread || ![outer isKindOfClass:outerClass]) return;
@@ -809,9 +1078,8 @@ BOOL DYYYCommentGlassListLayout(UICollectionView *list) {
     }
     if (!s.busy) ReconcileList(s, list);
     // The caller may resize the collection. Page identity grants color only.
-    // 保留原生半屏底距；仅原先已经铺满且仍属当前分区的列表可沿用旧的铺满处理。
-    if (s.expansionActive && (fabs(s.foldedRows.size.height - s.foldedBody) > 1 ||
-        !ExpansionBindingIsCurrent(s) || !SameMedia(s))) return NO;
+    // 收放时由正文控制器消费高度，不能再走旧的铺满和 166pt inset 路径。
+    if (s.expansionActive) return NO;
     return SameSectionBinding(s);
 }
 UIColor *DYYYCommentGlassPanelColorForCell(UICollectionViewCell *cell) {

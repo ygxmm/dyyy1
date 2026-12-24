@@ -8,17 +8,35 @@ static inline double DYYYCommentGlassSectionHeight(double native, double folded,
     return expanded;
 }
 
-// 父容器须先到达目标。子视图只有处在前一合法高度时才允许补一次同步。
-typedef enum {
-    DYYYGlassReject, DYYYGlassAlreadyFits, DYYYGlassSyncHeight
-} DYYYGlassHeightAction;
-static inline DYYYGlassHeightAction DYYYCommentGlassHeightAction(double previous, double target,
-                                                                double host, double current) {
-    if (!isfinite(previous) || !isfinite(target) || !isfinite(host) || !isfinite(current) ||
-        previous <= 0 || target <= 0 || host <= 0 || current <= 0 || fabs(host - target) > 1)
-        return DYYYGlassReject;
-    if (fabs(current - host) <= 1) return DYYYGlassAlreadyFits;
-    return fabs(current - previous) <= 1 ? DYYYGlassSyncHeight : DYYYGlassReject;
+// 根与正文分别由 holder 和列表控制器消费，不能把两者都改为分区高度。
+typedef struct {
+    double root, rows;
+} DYYYListHeights;
+typedef struct {
+    DYYYListHeights before, applied;
+} DYYYListHeightChange;
+
+static inline int DYYYCommentGlassPlanHeights(DYYYListHeights native, double folded, double target,
+                                              double rows, DYYYListHeightChange *out) {
+    if (!out || !isfinite(native.root) || !isfinite(native.rows) || !isfinite(folded) ||
+        !isfinite(target) || !isfinite(rows) || folded <= 0 || rows <= 0 || rows > folded + .5 ||
+        native.root <= 0 || native.rows <= 0 || native.rows > native.root + .5 ||
+        fabs(native.root - folded) > .1 || fabs(native.rows - rows) > .1) return 0;
+    double delta = target - folded;
+    DYYYListHeights applied = {native.root + delta, native.rows + delta};
+    if (delta <= 1 || !isfinite(applied.root) || !isfinite(applied.rows) ||
+        applied.root <= native.root || applied.rows <= native.rows) return 0;
+    out->before = native;
+    out->applied = applied;
+    return 1;
+}
+
+// 同一绑定也可能被键盘等原生逻辑重新布局，按字段精确交还，不覆盖新值。
+static inline DYYYListHeights DYYYCommentGlassReturnHeights(DYYYListHeightChange change,
+                                                           DYYYListHeights current) {
+    if (current.root == change.applied.root) current.root = change.before.root;
+    if (current.rows == change.applied.rows) current.rows = change.before.rows;
+    return current;
 }
 
 // 原生列表可能保留输入区。要求列表与面板增长量一致，不能把原有底距当作未铺满。

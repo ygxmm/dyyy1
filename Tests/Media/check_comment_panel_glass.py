@@ -48,7 +48,8 @@ class Panel(unittest.TestCase):
         self.assertNotIn('class_getInstanceVariable', G)
         # 除空态标签外，只允许精确持有者的原生放大、缩小按钮。
         self.assertCountEqual(re.findall(r'object_getIvar\(([^)]+)\)', G),
-                              ['cell, emptyLabelIvar', 'holder, holderMagnifyIvar', 'holder, holderShrinkIvar'])
+                              ['cell, emptyLabelIvar', 'holder, holderMagnifyIvar', 'holder, holderShrinkIvar',
+                               'buttons, holderMagnifyIvar', 'buttons, holderShrinkIvar'])
         self.assertIn('object_getIvar(cell, emptyLabelIvar)', _body('static UILabel *EmptyLabelForCell'))
         self.assertNotIn('itemViewControllerAtIndex:', G)
         self.assertNotIn('selectedViewController', G)
@@ -133,7 +134,16 @@ class Panel(unittest.TestCase):
                       's.list == list', 'controller.viewIfLoaded == root', 'list.superview == root',
                       'root.window == s.window', 'list.window == s.window', 'OwnList(s, list)'):
             self.assertIn(token, binding)
-        self.assertGreaterEqual(flow.count('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;'), 10)
+        # 每个会产生回调的阶段都需要重新确认列表身份，不能靠总次数证明。
+        stages = ['[s.root layoutIfNeeded]', '[s.shell layoutIfNeeded]', '[tabs layoutIfNeeded]',
+                  '[s.expansionItemCell layoutIfNeeded]', '[listRoot layoutIfNeeded]',
+                  'objc_msgSend)(holder, @selector(updateLayout))',
+                  'objc_msgSend)(controller, @selector(customLayoutCollectionView:), list)',
+                  '[list.collectionViewLayout invalidateLayout]', '[list layoutIfNeeded]']
+        points = [flow.index(x) for x in stages] + [len(flow)]
+        self.assertEqual(points, sorted(points))
+        for start, end in zip(points, points[1:]):
+            self.assertIn('ReflowListIsCurrent(s, controller, list, listRoot)', flow[start:end])
         self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;'),
                         flow.index('s.root.frame = frame;'))
         self.assertLess(flow.index('[listRoot layoutIfNeeded]'), flow.index('@selector(updateLayout)'))
@@ -231,8 +241,8 @@ class Panel(unittest.TestCase):
                           'owner.expansionListController != controller', 'owner.expansionList != list'):
             self.assertLess(capture.index(condition), capture.index('link.controller = controller;'))
         layout = _body('BOOL DYYYCommentGlassListLayout')
-        self.assertIn('fabs(s.foldedRows.size.height - s.foldedBody)', layout)
-        self.assertIn('!ExpansionBindingIsCurrent(s)', layout)
+        self.assertLess(layout.index('if (s.expansionActive) return NO;'),
+                        layout.index('return SameSectionBinding(s);'))
 
     def test_restore_requires_actual_rows_and_live_binding(self):
         live = _body('static BOOL SelectedListIsCurrent')
@@ -244,17 +254,54 @@ class Panel(unittest.TestCase):
         self.assertIn('return Collapse(s);', _body('static BOOL HandlePanelTap'))
         self.assertIn('return restored;', collapse)
 
-    def test_resize_only_current_item_view(self):
+    def test_bound_height_inputs_before_first_layout_and_before_restore(self):
         flow = _body('static BOOL Reflow(')
-        sync = _body('static BOOL SyncItemHeight')
-        self.assertLess(flow.index('[s.expansionItemCell layoutIfNeeded]'), flow.index('SyncItemHeight(s, listRoot)'))
-        self.assertLess(flow.index('SyncItemHeight(s, listRoot)'), flow.index('[listRoot layoutIfNeeded]'))
-        self.assertLess(flow.index('SyncItemHeight(s, listRoot)'), flow.index('customLayoutCollectionView:'))
-        for key in ('listRoot.superview != host', 'DYYYCommentGlassHeightAction', 's.ownsListHeight',
-                    'frame.size.height = expected.size.height;', 'listRoot.frame = frame;'):
-            self.assertIn(key, sync)
-        self.assertIn('!DYYYCommentGlassRowsFit(', _body('static BOOL Expand'))
-        self.assertNotRegex(flow+sync, r'\b(?:list|cell|player|host)\.(?:frame|bounds|contentOffset|transform)\s*=(?!=)')
+        expand = _body('static BOOL Expand(')
+        collapse = _body('static BOOL Collapse(')
+        begin = _body('static BOOL BeginListHeights(')
+        end = _body('static void ReleaseListHeights(')
+        for old in ('SyncItemHeight', 'ownsListHeight', 'DYYYGlassSyncHeight'):
+            self.assertNotIn(old, G)
+        self.assertNotRegex(G, r'\b(?:listRoot|list|cell|player|host)\.(?:frame|bounds|contentOffset|transform)\s*=(?!=)')
+        self.assertIn('!DYYYCommentGlassRowsFit(', expand)
+        self.assertIn('SameRect(listRoot.frame, s.expansionListHost.bounds)', flow)
+        self.assertLess(expand.index('BeginListHeights(s)'), expand.index('s.expanded = YES'))
+        self.assertLess(expand.index('s.expanded = YES'), expand.index('Reflow(s, s.target)'))
+        self.assertLess(collapse.index('ReleaseListHeights(s)'), collapse.index('s.expanded = NO'))
+        self.assertLess(collapse.index('s.expanded = NO'), collapse.index('Reflow(s, s.folded)'))
+        for token in ('HeightInputsAvailable()', 'ReflowListIsCurrent(', 'DYYYCommentGlassPlanHeights(',
+                      'isCommentVCFullScreen', 'isCommentPanelInputViewFullscreen', 's.activeList != list'):
+            self.assertLess(begin.index(token), begin.index('ChangeListHeights('))
+        for token in ('SameHeightPanel(s)', 's.expansionListController', 's.expansionListRoot',
+                      'list.superview != root', 's.expansionPageContext', '@selector(viewHolder)) != holder',
+                      '@selector(view)) != root', 'DYYYCommentGlassReturnHeights('):
+            self.assertIn(token, end)
+        self.assertNotIn('list.window != s.window', end)
+
+    def test_height_metadata_must_agree_with_objc_layout(self):
+        resolve = _body('static ptrdiff_t HeightOffset(')
+        gate = _body('static BOOL HeightInputsAvailable(')
+        for token in ('com.ss.iphone.ugc.Aweme', '416027', 'HeightOffset(listHolderClass, "viewHeight")',
+                      'HeightOffset(listClass, "collectionViewHeight")'):
+            self.assertIn(token, gate)
+        for token in ('class_copyIvarList', 'ivar_getOffset', 'class_getInstanceSize', '_Alignof(CGFloat)',
+                      'recursiveChildOffset', 'recursiveChildMetadata', 'info.isStrong', 'info.isVar',
+                      'strcmp(info.name, key)', 'CoreGraphics.CGFloat', 'info.freeName(info.name)'):
+            self.assertIn(token, resolve)
+
+    def test_search_copy_only_after_inline_acceptance(self):
+        exp = _body('static BOOL Expand(')
+        self.assertLess(exp.index('CaptureSearchCopy(s)'), exp.index('BeginListHeights(s)'))
+        self.assertLess(exp.index('DYYYCommentGlassRowsFit('), exp.index('HideSearchCopy(s)'))
+        self.assertLess(exp.index('s.ownsButtons = YES'), exp.index('HideSearchCopy(s)'))
+        collapse = _body('static BOOL Collapse(')
+        self.assertLess(collapse.index('ReleaseSearchCopy(s)'), collapse.index('ClearExpansionBinding(s)'))
+        code = G[G.index('static char searchLeaseKey'):G.index('static BOOL Collapse(')]
+        for token in ('discoverEntranceView', 'AWEAlphaTapGesture', 'hitTest:', 'copy.superview != base',
+                      'copy == home', 'tap.view != copy', 'copy.hidden = YES', 'copy.hidden = NO',
+                      'objc_getAssociatedObject(copy, &searchLeaseKey) != lease'):
+            self.assertIn(token, code)
+        self.assertNotRegex(code, r'(home|top)\.hidden\s*=|\.alpha\s*=|@"搜索"')
 
     def test_policy_and_build_registration(self):
         for unit in ('DYYYCommentGlass.m', 'DYYYCommentMetadataGlass.m',
@@ -276,14 +323,37 @@ assert(H(533.3333,533.34,726)==726);
 assert(H(645,645,785)==785);
 assert(H(521,523,753)==521);
 assert(isnan(H(NAN,500,600)));
-#define A DYYYCommentGlassHeightAction
 #define F DYYYCommentGlassRowsFit
-assert(A(539.36,753,753,539.36)==DYYYGlassSyncHeight);
-assert(A(753,539.36,539.36,753)==DYYYGlassSyncHeight);
-assert(A(539.36,753,753,753)==DYYYGlassAlreadyFits);
-assert(A(539.36,753,539.36,539.36)==DYYYGlassReject);
-assert(A(539.36,753,753,650)==DYYYGlassReject);
-assert(A(539.36,753,753,NAN)==DYYYGlassReject);
+#define P DYYYCommentGlassPlanHeights
+#define R DYYYCommentGlassReturnHeights
+DYYYListHeightChange change;
+DYYYListHeights native = {539.36,479.36};
+assert(P(native,539.36,753,479.36,&change));
+assert(!P(native,539.36,539.36,479.36,&change));
+assert(!P(native,539.36,753,439.36,&change));
+assert(!P(native,540.36,753,479.36,&change));
+assert(!P(native,539.36,NAN,479.36,&change));
+assert(!P(((DYYYListHeights){NAN,479.36}),539.36,753,479.36,&change));
+assert(!P(((DYYYListHeights){539.36,INFINITY}),539.36,753,479.36,&change));
+assert(!P(change.applied,539.36,753,479.36,&change));
+// Repeated native holder/custom callbacks independently consume the two inputs.
+for (int mask=0;mask<4;mask++) {
+    double root=0, rows=0;
+    for(int n=0;n<3;n++) {
+        root=(mask&1)?change.applied.root:native.root;
+        rows=(mask&2)?change.applied.rows:native.rows;
+        int accept=fabs(root-753)<.5 && F(539.36,753,479.36,rows,60,793-40-rows);
+        assert(accept==(mask==3));
+    }
+}
+DYYYListHeights current = R(change, change.applied);
+assert(current.root==native.root && current.rows==native.rows);
+current=R(change,((DYYYListHeights){change.applied.root,411}));
+assert(current.root==native.root && current.rows==411);
+current=R(change,((DYYYListHeights){752.99,change.applied.rows}));
+assert(current.root==752.99 && current.rows==native.rows);
+assert(P(((DYYYListHeights){501,420}),501,701,420,&change));
+assert(change.applied.root==701 && change.applied.rows==620);
 assert(F(539.36,753,479.36,693,60,60));
 assert(F(539.36,753,539.36,753,0,0));
 assert(F(501,701,420,620,81,81));
