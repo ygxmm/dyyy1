@@ -39,6 +39,31 @@ static inline DYYYListHeights DYYYCommentGlassReturnHeights(DYYYListHeightChange
     return current;
 }
 
+// 只允许同一展开框顶边精确回到折叠起点的原生回弹；宽高、横向位置和其他变形都拒绝。
+typedef enum {
+    DYYYGlassPanelFrameReject,
+    DYYYGlassPanelFrameTarget,
+    DYYYGlassPanelFrameFoldedTop
+} DYYYCommentGlassPanelFrameAction;
+
+static inline DYYYCommentGlassPanelFrameAction DYYYCommentGlassPanelFrame(
+        double x, double y, double width, double height,
+        double foldedX, double foldedY, double targetX, double targetY,
+        double targetWidth, double targetHeight) {
+    // 只忽略坐标运算的浮点尾差，不把一物理像素的移动当作原位。
+    const double tolerance = 1e-5;
+    if (!isfinite(x) || !isfinite(y) || !isfinite(width) || !isfinite(height) ||
+        !isfinite(foldedX) || !isfinite(foldedY) || !isfinite(targetX) || !isfinite(targetY) ||
+        !isfinite(targetWidth) || !isfinite(targetHeight) || targetWidth <= 0 || targetHeight <= 0 ||
+        width <= 0 || height <= 0 || foldedY - targetY <= 1 ||
+        fabs(foldedX - targetX) > tolerance || fabs(x - targetX) > tolerance ||
+        fabs(width - targetWidth) > tolerance || fabs(height - targetHeight) > tolerance)
+        return DYYYGlassPanelFrameReject;
+    if (fabs(y - targetY) <= tolerance) return DYYYGlassPanelFrameTarget;
+    if (fabs(y - foldedY) <= tolerance) return DYYYGlassPanelFrameFoldedTop;
+    return DYYYGlassPanelFrameReject;
+}
+
 // 原生列表可能保留输入区。要求列表与面板增长量一致，不能把原有底距当作未铺满。
 static inline int DYYYCommentGlassRowsFit(double folded, double target, double before, double after,
                                          double oldBottom, double newBottom) {

@@ -679,13 +679,14 @@ static BOOL HeightInputsAvailable(void) {
 }
 
 static BOOL ReflowListIsCurrent(DYYYPanelGlass *s, UIViewController *controller,
-                                UICollectionView *list, UIView *root) {
-    return NSThread.isMainThread && controller && list && root && s.window &&
-        (!s.expanded || (s.heightHolder && ReadObject(controller, @selector(viewHolder)) == s.heightHolder)) &&
+                                UICollectionView *list, UIView *root, id holder) {
+    return NSThread.isMainThread && controller && list && root && s.window && !s.endPending &&
+        SameRect(s.host.bounds, s.hostBounds) &&
         ExpansionBindingIsCurrent(s) && Attached(s) && SameMedia(s) &&
         s.listController == controller && s.list == list &&
         controller.viewIfLoaded == root && root.window == s.window && list.window == s.window &&
-        list.superview == root && !root.hidden && !list.hidden && OwnList(s, list);
+        list.superview == root && !root.hidden && !list.hidden && OwnList(s, list) &&
+        holder && ReadObject(controller, @selector(viewHolder)) == holder;
 }
 
 static BOOL NativeStateIsOff(id state, SEL sel) {
@@ -728,8 +729,8 @@ static BOOL BeginListHeights(DYYYPanelGlass *s) {
         !NativeStateIsOff(state, @selector(isCommentPanelInputViewFullscreen)) ||
         UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
         list.dragging || list.decelerating || s.expansionTabs.dragging || s.expansionTabs.decelerating ||
-        !ReflowListIsCurrent(s, controller, list, root) || s.activeList != list ||
-        s.player.viewIfLoaded.window != s.window || ReadObject(controller, @selector(viewHolder)) != holder ||
+        !ReflowListIsCurrent(s, controller, list, root, holder) || s.activeList != list ||
+        s.player.viewIfLoaded.window != s.window ||
         !SameRect(root.frame, s.expansionListHost.bounds) || !SameRect(s.root.frame, s.folded) ||
         !SameRect([list convertRect:list.bounds toView:s.root], s.foldedRows) || s.endPending) return NO;
     DYYYListHeights native = ReadListHeights(holder, controller);
@@ -752,7 +753,8 @@ static BOOL SameHeightPanel(DYYYPanelGlass *s) {
         (!s.root.window || s.root.window == s.expansionWindow);
 }
 
-static void ReleaseListHeights(DYYYPanelGlass *s) {
+// 只有双高度都已交还，才将原 holder 传给本次同步收起；不从回调后的控制器重新选取。
+static id ReleaseListHeights(DYYYPanelGlass *s) {
     id holder = s.heightHolder;
     UIViewController *controller = s.expansionListController;
     UICollectionView *list = s.expansionList;
@@ -766,54 +768,57 @@ static void ReleaseListHeights(DYYYPanelGlass *s) {
         objc_getAssociatedObject(list, &listStateKey) != s ||
         objc_getAssociatedObject(controller, &listControllerStateKey) != s ||
         ReadObject(controller, @selector(viewHolder)) != holder || ReadObject(holder, @selector(view)) != root ||
-        ReadObject(holder, @selector(pageContext)) != s.expansionPageContext) return;
+        ReadObject(holder, @selector(pageContext)) != s.expansionPageContext) return nil;
     DYYYListHeights current = ReadListHeights(holder, controller);
-    ChangeListHeights(holder, controller, current, DYYYCommentGlassReturnHeights(change, current));
+    // 仍逐项交还自己写入的值。任一高度已被原生接管时，不再按旧快照重排。
+    BOOL owned = current.root == change.applied.root && current.rows == change.applied.rows;
+    if (!ChangeListHeights(holder, controller, current, DYYYCommentGlassReturnHeights(change, current))) return nil;
+    return owned ? holder : nil;
 }
 
-static BOOL Reflow(DYYYPanelGlass *s, CGRect frame) {
+static BOOL Reflow(DYYYPanelGlass *s, CGRect frame, id holder) {
     UIViewController *controller = s.listController;
     UICollectionView *list = s.list;
     UIView *listRoot = controller.viewIfLoaded;
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     s.root.frame = frame;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     [s.root setNeedsLayout]; [s.root layoutIfNeeded];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     [s.shell.collectionViewLayout invalidateLayout]; [s.shell layoutIfNeeded];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     UICollectionView *tabs = s.expansionTabs;
     [tabs.collectionViewLayout invalidateLayout]; [tabs layoutIfNeeded];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     [s.expansionItemCell setNeedsLayout]; [s.expansionItemCell layoutIfNeeded];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     CGFloat target = s.expanded ? s.targetBody : s.foldedBody;
     CGFloat prior = s.expanded ? s.foldedBody : s.targetBody;
     if (!CGAffineTransformIsIdentity(listRoot.transform) ||
         fabs(s.bodyCell.bounds.size.height - target) > 1 ||
         fabs(s.expansionListHost.bounds.size.height - target) > 1) return NO;
     [listRoot setNeedsLayout]; [listRoot layoutIfNeeded];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     // 原生通常已经消耗两个输入，只对还停在原尺寸的对应布局请求一次刷新。
     if (fabs(listRoot.frame.size.height - prior) <= 1) {
-        id holder = ReadObject(controller, @selector(viewHolder));
         Method update = [holder isKindOfClass:listHolderClass] && ReadObject(holder, @selector(view)) == listRoot
             ? class_getInstanceMethod(object_getClass(holder), @selector(updateLayout)) : NULL;
         const char *types = update ? method_getTypeEncoding(update) : NULL;
         if (!types || strcmp(types, "v16@0:8")) return NO;
         ((void (*)(id, SEL))objc_msgSend)(holder, @selector(updateLayout));
-        if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+        if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     }
     if (!SameRect(listRoot.frame, s.expansionListHost.bounds)) return NO;
     CGFloat delta = s.targetBody - s.foldedBody;
     CGFloat previous = s.foldedRows.size.height + (s.expanded ? 0 : delta);
     if (fabs(list.bounds.size.height - previous) <= 1 && origListCustomLayout) {
         ((void (*)(id, SEL, id))objc_msgSend)(controller, @selector(customLayoutCollectionView:), list);
-        if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+        if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     }
     [list.collectionViewLayout invalidateLayout];
-    if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;
+    if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
     [list setNeedsLayout]; [list layoutIfNeeded];
-    return ReflowListIsCurrent(s, controller, list, listRoot) && SameRect(s.root.frame, frame) &&
+    return ReflowListIsCurrent(s, controller, list, listRoot, holder) && SameRect(s.root.frame, frame) &&
         SameRect(listRoot.frame, s.expansionListHost.bounds);
 }
 static BOOL SamePanel(DYYYPanelGlass *s) {
@@ -919,29 +924,96 @@ static void HideSearchCopy(DYYYPanelGlass *s) {
     } @catch (NSException *exception) { ReleaseSearchCopy(s); }
 }
 
+static DYYYCommentGlassPanelFrameAction PanelPosition(DYYYPanelGlass *s) {
+    CGRect frame = s.root.frame, folded = s.folded, target = s.target;
+    return DYYYCommentGlassPanelFrame(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+        folded.origin.x, folded.origin.y, target.origin.x, target.origin.y, target.size.width, target.size.height);
+}
+
+static BOOL CanMoveInlinePanel(DYYYPanelGlass *s) {
+    id state = ReadObject(s.outer, @selector(state));
+    return !s.endPending && SamePanel(s) && Attached(s) && s.host.window == s.window &&
+        CGRectEqualToRect(s.host.bounds, s.hostBounds) && CGAffineTransformIsIdentity(s.host.transform) &&
+        CGAffineTransformIsIdentity(s.root.transform) && !s.outer.navigationController.transitionCoordinator &&
+        !s.outer.presentedViewController && NativeStateIsOff(state, @selector(isCommentVCFullScreen)) &&
+        NativeStateIsOff(state, @selector(isCommentPanelInputViewFullscreen));
+}
+
+static BOOL OwnsExpandedButtons(DYYYPanelGlass *s) {
+    id buttons = ReadObject(s.inner, @selector(viewHolder));
+    return s.ownsButtons && SameHeightPanel(s) && [buttons isKindOfClass:holderClass] &&
+        object_getIvar(buttons, holderMagnifyIvar) == s.magnify &&
+        object_getIvar(buttons, holderShrinkIvar) == s.shrink && s.magnify.superview == s.root &&
+        s.shrink.superview == s.root && s.magnify.hidden && !s.shrink.hidden;
+}
+
+static BOOL InlineRowsMatch(DYYYPanelGlass *s) {
+    CGRect rows = [s.list convertRect:s.list.bounds toView:s.root];
+    return fabs(s.bodyCell.bounds.size.height - s.targetBody) <= 1 &&
+        fabs(rows.origin.x - s.foldedRows.origin.x) <= 1 && fabs(rows.size.width - s.foldedRows.size.width) <= 1 &&
+        DYYYCommentGlassRowsFit(s.foldedBody, s.targetBody, s.foldedRows.size.height, rows.size.height,
+                                 s.folded.size.height - CGRectGetMaxY(s.foldedRows),
+                                 s.target.size.height - CGRectGetMaxY(rows));
+}
+
+// 只处理正文仍按展开尺寸显示、原生仅改写了根顶边的情况。正文可以在滚动，标签页不可以。
+static BOOL CanRestoreTop(DYYYPanelGlass *s) {
+    if (!s.expanded || !CanMoveInlinePanel(s) || !OwnsExpandedButtons(s) ||
+        !DYYYGetBoolCached(@"DYYYEnableFullScreen") || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") ||
+        UIApplication.sharedApplication.applicationState != UIApplicationStateActive ||
+        s.player.viewIfLoaded.window != s.window || CGRectIsEmpty(s.player.viewIfLoaded.bounds) ||
+        s.effect.superview != s.root || s.activeList != s.list || s.expansionTabs.dragging ||
+        s.expansionTabs.decelerating || !CGAffineTransformIsIdentity(s.expansionListRoot.transform) ||
+        !SameRect(s.shell.frame, s.root.bounds) || !SameRect(s.expansionListRoot.frame, s.expansionListHost.bounds) ||
+        !InlineRowsMatch(s)) return NO;
+    id holder = s.heightHolder;
+    UIViewController *controller = s.expansionListController;
+    if (!holder || !ReflowListIsCurrent(s, controller, s.expansionList, s.expansionListRoot, holder) ||
+        ReadObject(holder, @selector(view)) != s.expansionListRoot ||
+        ReadObject(holder, @selector(pageContext)) != s.expansionPageContext || s.endPending) return NO;
+    DYYYListHeights current = ReadListHeights(holder, controller), applied = s.heightChange.applied;
+    return current.root == applied.root && current.rows == applied.rows &&
+        fabs(s.expansionListRoot.frame.size.height - applied.root) <= 1 &&
+        fabs(s.list.bounds.size.height - applied.rows) <= 1;
+}
+
+static BOOL MaintainExpansion(DYYYPanelGlass *s) {
+    DYYYCommentGlassPanelFrameAction position = PanelPosition(s);
+    if (position == DYYYGlassPanelFrameTarget)
+        return SameRect(s.host.bounds, s.hostBounds) && DYYYCommentGlassOwnsExpansion(s.inner, s.outer);
+    if (position != DYYYGlassPanelFrameFoldedTop) return NO;
+    // 不重跑展开事务，也不使拖动中的列表布局失效。写入会同步回调，返回后必须重新验收。
+    s.busy = YES;
+    BOOL restored = NO;
+    if (CanRestoreTop(s) && PanelPosition(s) == DYYYGlassPanelFrameFoldedTop) {
+        s.root.frame = s.target;
+        restored = CanRestoreTop(s) && PanelPosition(s) == DYYYGlassPanelFrameTarget &&
+            DYYYCommentGlassOwnsExpansion(s.inner, s.outer);
+    }
+    s.busy = NO;
+    return restored;
+}
+
 static BOOL Collapse(DYYYPanelGlass *s) {
     if (!s || !s.expanded) return NO;
     BOOL busy = s.busy, restored = NO;
     s.busy = YES;
     ReleaseSearchCopy(s);
-    ReleaseListHeights(s);
+    id returnedHolder = ReleaseListHeights(s);
     s.expanded = NO;
-    if (SamePanel(s) && SameRect(s.host.bounds, s.hostBounds) && SameRect(s.root.frame, s.target)) {
-        if (ExpansionBindingIsCurrent(s) && Attached(s) && OwnList(s, s.list)) {
-            restored = Reflow(s, s.folded) && SamePanel(s) &&
+    if (CanMoveInlinePanel(s)) {
+        DYYYCommentGlassPanelFrameAction position = PanelPosition(s);
+        if (returnedHolder && (position == DYYYGlassPanelFrameTarget || position == DYYYGlassPanelFrameFoldedTop)) {
+            restored = Reflow(s, s.folded, returnedHolder) && SamePanel(s) &&
                 SameRect([s.list convertRect:s.list.bounds toView:s.root], s.foldedRows);
         }
-        // 换绑后只回收本次仍持有的外壳，不向旧列表补写尺寸。
-        if (!restored && SamePanel(s) && SameRect(s.root.frame, s.target) &&
-            SameRect(s.host.bounds, s.hostBounds)) {
+        // 列表失权时仅回收仍属于本次展开的精确目标外框。回弹框、原生转场或换页不补写。
+        if (!restored && position == DYYYGlassPanelFrameTarget && (returnedHolder || OwnsExpandedButtons(s)) &&
+            CanMoveInlinePanel(s) && PanelPosition(s) == DYYYGlassPanelFrameTarget) {
             s.root.frame = s.folded; [s.root setNeedsLayout];
         }
     }
-    id buttons = ReadObject(s.inner, @selector(viewHolder));
-    if (s.ownsButtons && SameHeightPanel(s) && [buttons isKindOfClass:holderClass] &&
-        object_getIvar(buttons, holderMagnifyIvar) == s.magnify &&
-        object_getIvar(buttons, holderShrinkIvar) == s.shrink && s.magnify.superview == s.root &&
-        s.shrink.superview == s.root && s.magnify.hidden && !s.shrink.hidden) {
+    if (OwnsExpandedButtons(s)) {
         s.magnify.hidden = NO; s.shrink.hidden = YES;
         restored = restored && !s.magnify.hidden && s.shrink.hidden && SameRect(s.root.frame, s.folded);
     } else restored = NO;
@@ -995,15 +1067,9 @@ static BOOL Expand(DYYYPanelGlass *s) {
         return NO;
     }
     s.expanded = YES;
-    BOOL laidOut = Reflow(s, s.target);
-    CGRect rows = laidOut ? [s.list convertRect:s.list.bounds toView:s.root] : CGRectZero;
+    BOOL laidOut = Reflow(s, s.target, s.heightHolder);
     if (!laidOut || !DYYYCommentGlassOwnsExpansion(s.inner, s.outer) || !OwnList(s, s.list) ||
-        !SamePanel(s) || !SameRect(s.host.bounds, s.hostBounds) ||
-        fabs(s.bodyCell.bounds.size.height - s.targetBody) > 1 ||
-        fabs(rows.origin.x - s.foldedRows.origin.x) > 1 || fabs(rows.size.width - s.foldedRows.size.width) > 1 ||
-        !DYYYCommentGlassRowsFit(s.foldedBody, s.targetBody, s.foldedRows.size.height, rows.size.height,
-                                 s.folded.size.height - CGRectGetMaxY(s.foldedRows),
-                                 s.target.size.height - CGRectGetMaxY(rows)) ||
+        !SamePanel(s) || !SameRect(s.host.bounds, s.hostBounds) || !InlineRowsMatch(s) ||
         grow.superview != s.root || shrink.superview != s.root || grow.hidden || !shrink.hidden) {
         s.busy = NO;
         Collapse(s);
@@ -1043,7 +1109,10 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     if (!DYYYGetBool(@"DYYYEnableCommentBlur") || [outer.parentViewController isKindOfClass:nativeFullClass]) {
         DYYYCommentGlassEnd(outer); return;
     }
-    if (s.expanded && (!DYYYCommentGlassOwnsExpansion(inner, outer) || !SameRect(s.host.bounds, s.hostBounds))) Collapse(s);
+    if (s.expanded && !MaintainExpansion(s)) {
+        if (s.endPending) { DYYYCommentGlassEnd(outer); return; }
+        Collapse(s);
+    }
     if (State(outer) != s || !s.root.window || s.root.hidden || CGRectIsEmpty(s.root.bounds) ||
         !s.shell || s.shell.superview != s.root) return;
     s.window = s.root.window;

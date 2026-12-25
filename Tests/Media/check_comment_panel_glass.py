@@ -126,7 +126,8 @@ class Panel(unittest.TestCase):
         self.assertIn('listHolderClass && buttonReady', _body('void DYYYCommentGlassInstall'))
         flow = _body('static BOOL Reflow(')
         binding = _body('static BOOL ReflowListIsCurrent')
-        for token in ('@selector(viewHolder)', '@selector(view)', '@selector(updateLayout)',
+        self.assertIn('@selector(viewHolder)', binding)
+        for token in ('@selector(view)', '@selector(updateLayout)',
                       '"v16@0:8"', 'ReadObject(holder, @selector(view)) == listRoot',
                       '[list.collectionViewLayout invalidateLayout]', '[listRoot layoutIfNeeded]'):
             self.assertIn(token, flow)
@@ -143,8 +144,8 @@ class Panel(unittest.TestCase):
         points = [flow.index(x) for x in stages] + [len(flow)]
         self.assertEqual(points, sorted(points))
         for start, end in zip(points, points[1:]):
-            self.assertIn('ReflowListIsCurrent(s, controller, list, listRoot)', flow[start:end])
-        self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot)) return NO;'),
+            self.assertIn('ReflowListIsCurrent(s, controller, list, listRoot, holder)', flow[start:end])
+        self.assertLess(flow.index('if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;'),
                         flow.index('s.root.frame = frame;'))
         self.assertLess(flow.index('[listRoot layoutIfNeeded]'), flow.index('@selector(updateLayout)'))
         self.assertNotIn('[s.list layoutIfNeeded]', flow)
@@ -181,9 +182,9 @@ class Panel(unittest.TestCase):
         self.assertFalse(gate.valid())
         self.assertIn('ExpansionBindingIsCurrent(s)', reflow)
         self.assertEqual(expand.count('CaptureExpansionBinding(s)'), 1)
-        self.assertLess(expand.index('CaptureExpansionBinding(s)'), expand.index('Reflow(s, s.target)'))
+        self.assertLess(expand.index('CaptureExpansionBinding(s)'), expand.index('Reflow(s, s.target, s.heightHolder)'))
         self.assertEqual(collapse.count('ClearExpansionBinding(s)'), 1)
-        self.assertLess(collapse.index('Reflow(s, s.folded)'), collapse.index('ClearExpansionBinding(s)'))
+        self.assertLess(collapse.index('Reflow(s, s.folded, returnedHolder)'), collapse.index('ClearExpansionBinding(s)'))
 
     def test_inline_reflow_preserves_player_and_exact_binding(self):
         flow = G[G.index('static BOOL Reflow('):G.index('static BOOL Collapse')]
@@ -249,7 +250,7 @@ class Panel(unittest.TestCase):
         self.assertIn('SectionForBody(s.expansionShell, body) != section', live)
         self.assertIn('path.item != selected', live)
         collapse = _body('static BOOL Collapse')
-        self.assertIn('restored = Reflow(s, s.folded)', collapse)
+        self.assertIn('restored = Reflow(s, s.folded, returnedHolder)', collapse)
         self.assertIn('SameRect([s.list convertRect:s.list.bounds toView:s.root], s.foldedRows)', collapse)
         self.assertIn('return Collapse(s);', _body('static BOOL HandlePanelTap'))
         self.assertIn('return restored;', collapse)
@@ -259,16 +260,17 @@ class Panel(unittest.TestCase):
         expand = _body('static BOOL Expand(')
         collapse = _body('static BOOL Collapse(')
         begin = _body('static BOOL BeginListHeights(')
-        end = _body('static void ReleaseListHeights(')
+        end = _body('static id ReleaseListHeights(')
         for old in ('SyncItemHeight', 'ownsListHeight', 'DYYYGlassSyncHeight'):
             self.assertNotIn(old, G)
         self.assertNotRegex(G, r'\b(?:listRoot|list|cell|player|host)\.(?:frame|bounds|contentOffset|transform)\s*=(?!=)')
-        self.assertIn('!DYYYCommentGlassRowsFit(', expand)
+        self.assertIn('!InlineRowsMatch(s)', expand)
+        self.assertIn('DYYYCommentGlassRowsFit(', _body('static BOOL InlineRowsMatch'))
         self.assertIn('SameRect(listRoot.frame, s.expansionListHost.bounds)', flow)
         self.assertLess(expand.index('BeginListHeights(s)'), expand.index('s.expanded = YES'))
-        self.assertLess(expand.index('s.expanded = YES'), expand.index('Reflow(s, s.target)'))
+        self.assertLess(expand.index('s.expanded = YES'), expand.index('Reflow(s, s.target, s.heightHolder)'))
         self.assertLess(collapse.index('ReleaseListHeights(s)'), collapse.index('s.expanded = NO'))
-        self.assertLess(collapse.index('s.expanded = NO'), collapse.index('Reflow(s, s.folded)'))
+        self.assertLess(collapse.index('s.expanded = NO'), collapse.index('Reflow(s, s.folded, returnedHolder)'))
         for token in ('HeightInputsAvailable()', 'ReflowListIsCurrent(', 'DYYYCommentGlassPlanHeights(',
                       'isCommentVCFullScreen', 'isCommentPanelInputViewFullscreen', 's.activeList != list'):
             self.assertLess(begin.index(token), begin.index('ChangeListHeights('))
@@ -292,7 +294,7 @@ class Panel(unittest.TestCase):
     def test_search_copy_only_after_inline_acceptance(self):
         exp = _body('static BOOL Expand(')
         self.assertLess(exp.index('CaptureSearchCopy(s)'), exp.index('BeginListHeights(s)'))
-        self.assertLess(exp.index('DYYYCommentGlassRowsFit('), exp.index('HideSearchCopy(s)'))
+        self.assertLess(exp.index('!InlineRowsMatch(s)'), exp.index('HideSearchCopy(s)'))
         self.assertLess(exp.index('s.ownsButtons = YES'), exp.index('HideSearchCopy(s)'))
         collapse = _body('static BOOL Collapse(')
         self.assertLess(collapse.index('ReleaseSearchCopy(s)'), collapse.index('ClearExpansionBinding(s)'))
@@ -302,6 +304,110 @@ class Panel(unittest.TestCase):
                       'objc_getAssociatedObject(copy, &searchLeaseKey) != lease'):
             self.assertIn(token, code)
         self.assertNotRegex(code, r'(home|top)\.hidden\s*=|\.alpha\s*=|@"搜索"')
+
+    def test_native_top_rebound_during_inline_expansion_is_restored(self):
+        own = _body('BOOL DYYYCommentGlassOwnsExpansion')
+        self.assertIn('SameRect(s.root.frame, s.target)', own)
+        layout = _body('void DYYYCommentGlassLayout')
+        self.assertIn('if (s.expanded && !MaintainExpansion(s)) {', layout)
+        self.assertNotIn('Reflow(', layout)
+        self.assertLess(layout.index('Collapse(s)'), layout.index('EnsurePanelEffect('))
+        inner = _body('static void InnerLayout')
+        self.assertLess(inner.index('origInnerLayout)(inner, cmd)'), inner.index('DYYYCommentGlassLayout(inner)'))
+        guard = _body('static BOOL CanRestoreTop')
+        for token in ('CanMoveInlinePanel(s)', 'OwnsExpandedButtons(s)', 'ReflowListIsCurrent(',
+                      's.player.viewIfLoaded.window != s.window', 's.activeList != s.list',
+                      'current.root == applied.root && current.rows == applied.rows',
+                      's.expansionTabs.dragging', 's.expansionTabs.decelerating', '!InlineRowsMatch(s)'):
+            self.assertIn(token, guard)
+        self.assertNotRegex(guard, r's\.list\.(?:dragging|decelerating)')
+        for token in ('SamePanel(s)', 's.hostBounds', 's.root.transform', 's.host.transform',
+                      'isCommentVCFullScreen', 'isCommentPanelInputViewFullscreen', 'transitionCoordinator'):
+            self.assertIn(token, _body('static BOOL CanMoveInlinePanel'))
+        collapse = _body('static BOOL Collapse')
+        self.assertIn('if (returnedHolder && (position == DYYYGlassPanelFrameTarget', collapse)
+        self.assertIn('position == DYYYGlassPanelFrameFoldedTop', collapse)
+        self.assertIn('s.magnify.hidden = NO; s.shrink.hidden = YES;', collapse)
+        self.assertNotIn('listRoot.frame =', G)
+
+    def test_reflow_guards_same_holder_through_collapse(self):
+        release = _body('static id ReleaseListHeights(')
+        self.assertLess(release.index('id holder = s.heightHolder;'), release.index('s.heightHolder = nil;'))
+        self.assertLess(release.index('ChangeListHeights('), release.index('return owned ? holder : nil;'))
+        collapse = _body('static BOOL Collapse(')
+        self.assertIn('id returnedHolder = ReleaseListHeights(s);', collapse)
+        self.assertIn('Reflow(s, s.folded, returnedHolder)', collapse)
+        live = _body('static BOOL ReflowListIsCurrent(')
+        self.assertNotIn('!s.expanded', live)
+        self.assertIn('holder && ReadObject(controller, @selector(viewHolder)) == holder', live)
+        flow = _body('static BOOL Reflow(')
+        self.assertNotIn('id holder = ReadObject(', flow)
+        self.assertIn('Reflow(s, s.target, s.heightHolder)', _body('static BOOL Expand('))
+
+    def test_panel_only_recovery_does_not_require_old_list_ownership(self):
+        collapse = _body('static BOOL Collapse(')
+        self.assertIn('if (CanMoveInlinePanel(s)) {', collapse)
+        self.assertIn('if (returnedHolder && (position == DYYYGlassPanelFrameTarget', collapse)
+        self.assertIn('if (!restored && position == DYYYGlassPanelFrameTarget', collapse)
+        fallback = collapse.split('if (!restored && position == DYYYGlassPanelFrameTarget', 1)[1].split('s.root.frame = s.folded;', 1)
+        self.assertEqual(len(fallback), 2)
+        self.assertIn('(returnedHolder || OwnsExpandedButtons(s))', fallback[0])
+        self.assertIn('CanMoveInlinePanel(s)', fallback[0])
+        self.assertIn('PanelPosition(s) == DYYYGlassPanelFrameTarget', fallback[0])
+        self.assertNotIn('Reflow(', fallback[1])
+
+    def test_execute_maintenance_branch(self):
+        # Run the production decision and frame classifier, not a parallel Python model.
+        # Use C fields for ObjC properties and stand-ins for the identity/window checks.
+        maintain = _body('static BOOL MaintainExpansion(')
+        self.assertNotIn('Reflow(', maintain)
+        self.assertNotIn('BeginListHeights(', maintain)
+        self.assertEqual(maintain.count('s.root.frame = s.target;'), 1)
+        bodies = _body('static DYYYCommentGlassPanelFrameAction PanelPosition(') + '\n' + maintain
+        bodies = bodies.replace('s.root.frame = s.target;', 'writeTop(s);').replace('s.', 's->')
+        src = r'''#include <assert.h>
+#include "DYYYCommentGlassPolicy.h"
+#define YES 1
+#define NO 0
+typedef int BOOL;
+typedef struct { struct {double x,y;} origin; struct {double width,height;} size; } CGRect;
+typedef struct {
+    struct {CGRect frame;} root; struct {CGRect bounds;} host;
+    CGRect target, folded, hostBounds;
+    int inner,outer,busy,valid,owns,checks,writes,after;
+} DYYYPanelGlass;
+#define SameRect(a,b) ((a).size.height == (b).size.height)
+#define DYYYCommentGlassOwnsExpansion(i,o) (s->owns && s->root.frame.origin.y == s->target.origin.y)
+static BOOL CanRestoreTop(DYYYPanelGlass *s) { assert(s->busy); s->checks++; return s->valid; }
+static void writeTop(DYYYPanelGlass *s) {
+    assert(s->busy && s->valid && s->checks==1); s->writes++;
+    if(s->after!=1) s->root.frame=s->target;
+    if(s->after==2) s->valid=0;
+    if(s->after==3) s->owns=0;
+}
+''' + bodies + r'''
+int main(void) {
+    DYYYPanelGlass p={.valid=1,.owns=1,.target={{0,59},{393,793}},.folded={{0,272.64},{393,579.36}}};
+    p.root.frame=p.target;
+    for(int i=0;i<32;i++) assert(MaintainExpansion(&p));
+    assert(!p.writes && !p.checks && !p.busy);
+    p.root.frame.origin.y=p.folded.origin.y;
+    assert(MaintainExpansion(&p)); assert(p.writes==1 && p.checks==2 && !p.busy);
+    assert(MaintainExpansion(&p)); assert(p.writes==1 && p.checks==2);
+    p.owns=0; assert(!MaintainExpansion(&p)); assert(p.writes==1);
+    p.owns=1; p.root.frame.origin.y=180;
+    assert(!MaintainExpansion(&p)); assert(p.writes==1 && p.checks==2);
+    for(int i=0;i<=3;i++) {
+        p.valid=i!=0; p.after=i; p.writes=p.checks=0; p.owns=1; p.root.frame.origin.y=p.folded.origin.y;
+        assert(!MaintainExpansion(&p)); assert(!p.busy && p.writes==(i!=0));
+    }
+    return 0;
+}'''
+        with tempfile.TemporaryDirectory() as d:
+            path = str(Path(d)/'rebound')
+            subprocess.run([os.environ.get('CC','cc'),'-std=c11','-x','c','-I',str(F),'-','-o',path,'-lm'],
+                           input=src,text=True,check=True)
+            subprocess.run([path],check=True)
 
     def test_policy_and_build_registration(self):
         for unit in ('DYYYCommentGlass.m', 'DYYYCommentMetadataGlass.m',
@@ -323,6 +429,20 @@ assert(H(533.3333,533.34,726)==726);
 assert(H(645,645,785)==785);
 assert(H(521,523,753)==521);
 assert(isnan(H(NAN,500,600)));
+#define Q DYYYCommentGlassPanelFrame
+assert(Q(0,59,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameTarget);
+assert(Q(0,272.64,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameFoldedTop);
+assert(Q(0,272.64,393,579.36,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64,392,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(1,272.64,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,280,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,NAN,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64+1e-10,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameFoldedTop);
+assert(Q(.333,272.64,393,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64,393.333,793,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64,393,792.667,0,272.64,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64,393,793,0,272.307,0,59,393,793)==DYYYGlassPanelFrameReject);
+assert(Q(0,272.64,393,793,0,272.64,0,INFINITY,393,793)==DYYYGlassPanelFrameReject);
 #define F DYYYCommentGlassRowsFit
 #define P DYYYCommentGlassPlanHeights
 #define R DYYYCommentGlassReturnHeights
