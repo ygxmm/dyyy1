@@ -41,6 +41,8 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
 @end
 
+// MARK: - 备用设置页初始化与外观
+
 @interface DYYYSettingViewController () <UITableViewDelegate, UITableViewDataSource>
 
 @property(nonatomic, strong) UITableView *tableView;
@@ -91,6 +93,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 }
 
 - (BOOL)isSpeedButtonSettingEnabledForKey:(NSString *)key {
+    // 仅贴边的倍速按钮支持自动隐藏；还需开启自动隐藏，才能编辑等待时间。
     if ([key isEqualToString:@"DYYYAutoHideSpeedButton"]) {
         return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYEnableFloatSpeedButton"] &&
                [[NSUserDefaults standardUserDefaults] boolForKey:DYYY_SPEED_BUTTON_STICK_TO_EDGE_KEY];
@@ -155,7 +158,10 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
     [self.view addSubview:self.tableView];
 }
 
+// MARK: - 设置分组与标题
+
 - (void)setupSettingItems {
+    // 组标题和展开状态都按分区下标查找，调整顺序时需同步两处标题定义。
     self.settingSections = @[
         @[
             [DYYYSettingItem itemWithTitle:@"视频背景颜色" key:@"DYYYVideoBGColor" type:DYYYSettingItemTypeTextField placeholder:@"十六进制"],
@@ -474,10 +480,9 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
 - (NSArray *)optionsForKey:(NSString *)key {
     if ([key isEqualToString:@"DYYYDefaultSpeed"] || [key isEqualToString:@"DYYYLongPressSpeed"]) {
-        // 倍速选项
+        // 倍速选项保留数值类型，只有显示标题时才格式化。
         return @[ @0.75, @1.0, @1.25, @1.5, @2.0, @2.5, @3.0 ];
     } else if ([key isEqualToString:@"DYYYLiveQuality"]) {
-        // 直播清晰度选项
         return @[ @"蓝光帧彩", @"蓝光", @"超清", @"高清", @"标清", @"自动" ];
     } else if ([key isEqualToString:@"DYYYHDRMode"]) {
         return @[ @"关闭（交给抖音）", @"全局过滤HDR作品" ];
@@ -489,11 +494,9 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
 - (NSString *)displayValueForKey:(NSString *)key value:(id)value {
     if ([key isEqualToString:@"DYYYDefaultSpeed"] || [key isEqualToString:@"DYYYLongPressSpeed"]) {
-        // 倍速显示格式
         float speedValue = [value floatValue];
         return [NSString stringWithFormat:@"%.2f", speedValue];
     } else if ([key isEqualToString:@"DYYYLiveQuality"]) {
-        // 直播清晰度直接显示
         return value ?: @"自动";
     } else if ([key isEqualToString:@"DYYYHDRMode"]) {
         return value ?: @"关闭（交给抖音）";
@@ -680,6 +683,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
         cell.layer.maskedCorners = 0;
     }
 
+    // 开关和输入框用 tag 回查设置项，每组行号须小于 1000。
     if (item.type == DYYYSettingItemTypeSwitch) {
         UISwitch *switchView = [[UISwitch alloc] init];
         [switchView setOn:[DYYYSettingsHelper getUserDefaults:item.key]];
@@ -729,7 +733,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 
         UILabel *pickerLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 80, 44)];
-        // 获取当前值
+        // 画质显示值还取决于旧总开关，不能只读已保存的策略。
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         id currentValue = [item.key isEqualToString:DYYY_VIDEO_QUALITY_POLICY_KEY]
             ? DYYYVideoQualitySettingDisplayValue([defaults boolForKey:DYYY_ENABLE_HIGHEST_VIDEO_QUALITY_KEY],
@@ -744,7 +748,6 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
         pickerLabel.textAlignment = NSTextAlignmentRight;
         pickerLabel.tag = indexPath.section * 1000 + indexPath.row;
 
-        // 添加垂直居中约束
         pickerLabel.translatesAutoresizingMaskIntoConstraints = NO;
         UIView *containerView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 80, 44)];
         [containerView addSubview:pickerLabel];
@@ -770,6 +773,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     DYYYSettingItem *item = self.settingSections[indexPath.section][indexPath.row];
+    // 重置位置沿用选择行样式，但不弹出选项；按钮未创建时直接清除保存的坐标。
     if ([item.key isEqualToString:DYYY_RESET_SPEED_BUTTON_POSITION_KEY]) {
         if (speedButton) {
             [speedButton resetToDefaultPosition];
@@ -814,7 +818,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
         UIAlertAction *action = [UIAlertAction actionWithTitle:title
                                                          style:UIAlertActionStyleDefault
                                                        handler:^(UIAlertAction *_Nonnull action) {
-                                                         // 保存对应设置；画质选项还需同步旧运行时键。
+                                                         // 画质选择需同步旧运行时键，其他选项按原类型保存。
                                                          NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
                                                          if ([item.key isEqualToString:DYYY_VIDEO_QUALITY_POLICY_KEY]) {
                                                              DYYYStoreVideoQualitySelection(defaults, option);
@@ -822,7 +826,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
                                                              [defaults setObject:option forKey:item.key];
                                                          }
 
-                                                         // 更新对应的cell显示
+                                                         // 选项弹出后原行可能已不可见，按位置重新获取单元格。
                                                          UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:indexPath];
                                                          UIView *containerView = cell.accessoryView;
                                                          if (containerView && containerView.subviews.count > 0) {
@@ -879,6 +883,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
     }
     if ([item.key isEqualToString:DYYY_SPEED_BUTTON_STICK_TO_EDGE_KEY]) {
         if (speedButton) {
+            // 清屏导致的隐藏由清屏流程恢复，切换贴边设置时不提前显示按钮。
             if (speedButton.isEdgeHidden && !speedButton.dyyyEdgeHiddenByClearMode) {
                 [speedButton dyyy_restoreFromEdgeHidden];
             }
@@ -917,6 +922,7 @@ typedef NS_ENUM(NSInteger, DYYYSettingItemType) { DYYYSettingItemTypeSwitch, DYY
 }
 
 - (void)textFieldDidChange:(UITextField *)textField {
+    // 此回调绑定编辑结束事件，校验不通过时恢复原值，不写入无效输入。
     NSIndexPath *indexPath = [NSIndexPath indexPathForRow:textField.tag % 1000 inSection:textField.tag / 1000];
     DYYYSettingItem *item = self.settingSections[indexPath.section][indexPath.row];
     if ([item.key isEqualToString:@"DYYYEnableFloatClearButtonSize"] || [item.key isEqualToString:@"DYYYSpeedButtonSize"]) {

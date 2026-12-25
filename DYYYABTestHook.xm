@@ -9,7 +9,8 @@ static BOOL s_isApplyingFixedData = NO;
 static NSDictionary *s_localABTestData = nil;
 static DYYYABConfigMode s_fileMode = DYYYABConfigModeUnspecified;
 
-// 默认远程配置地址常量
+// MARK: - 配置来源与串行队列
+
 static NSString *const kDefaultRemoteConfigURL = DYYY_DEFAULT_ABTEST_URL;
 static NSString *const kDYYYTabBarHeightKey = @"DYYYTabBarHeight";
 static NSString *const kDYYYABTestTabBarHeightConfigKey = @"hp_tab_bar_custom_height_config";
@@ -151,6 +152,8 @@ static void DYYYApplyTabBarHeightToCurrentABTestDataIfNeeded(void) {
     NSLog(@"[DYYY] 已通过 ABTest 注入底栏高度: %@", contentHeight);
 }
 
+// MARK: - 工作模式与本地配置
+
 @implementation DYYYABTestHook
 
 /** 依据 DYYYABTestModeString 判断模式：YES 覆写，NO 替换。 */
@@ -264,6 +267,9 @@ static void DYYYApplyTabBarHeightToCurrentABTestDataIfNeeded(void) {
 }
 
 /** 按当前模式把本地 ABTest 数据应用到 Manager，内部含应用条件判断。 */
+
+// MARK: - 配置应用与远程更新
+
 + (void)applyFixedABTestData {
     DYYYQueueAsync(^{
       if (!s_abTestBlockEnabled || !s_localABTestData) {
@@ -372,14 +378,15 @@ static void DYYYApplyTabBarHeightToCurrentABTestDataIfNeeded(void) {
 
 @end
 
+// MARK: - 宿主配置回调
+
 %hook AWEABTestManager
 
 /** Hook 设置 ABTest 数据：禁止下发模式下拦截，正在应用本地配置时放行。 */
 - (void)setAbTestData:(id)data {
     __block BOOL shouldBlock = NO;
     DYYYQueueSync(^{
-      // 在队列上安全地检查禁止下发标志 和 正在应用本地数据的标志
-      // 如果禁止下发开启 并且 不是正在应用本地数据，则阻止
+      // 与本地应用标记一起读取，避免拦截自己的配置写入。
       if (s_abTestBlockEnabled && !s_isApplyingFixedData) {
           shouldBlock = YES;
       }
@@ -478,14 +485,15 @@ static void DYYYApplyTabBarHeightToCurrentABTestDataIfNeeded(void) {
 
 %end
 
+// MARK: - 启动与初始加载
+
 %ctor {
 
-    // 预初始化队列以避免早期访问为 NULL
+    // 在首次读取前初始化串行队列。
     DYYYABTestQueue();
 
     %init;
 
-    // 在队列上异步读取初始状态并加载/应用配置
     DYYYQueueAsync(^{
       s_abTestBlockEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYABTestBlockEnabled"];
 

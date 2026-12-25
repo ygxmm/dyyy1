@@ -63,7 +63,8 @@ def source_contract(xm, header):
         matches = re.findall(r"^%hook " + name + r"\s*$(.*?)^%end\s*$", xm, re.M | re.S)
         hooks[name] = matches[0] if len(matches) == 1 else ""
     controller_hooks = (hooks["AWEPlayInteractionProgressController"], hooks["AWEDProgressCoreContainer"])
-    unified = xm[xm.find("@implementation UIView (DYYYProgressSchedule)"):xm.find("// 关闭不可见水印")]
+    category = re.search(r'^@implementation UIView \(DYYYProgressSchedule\)\s*$(.*?)^@end\b', xm, re.M | re.S)
+    unified = category[1] if category else ""
     render = body(xm, "static void DYYYRenderScheduleLabels(")
     label = body(xm, "static void DYYYRenderScheduleLabel(")
     refresh = body(xm, "static void DYYYRequestScheduleLabelRefresh(")

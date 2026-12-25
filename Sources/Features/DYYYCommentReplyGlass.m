@@ -6,8 +6,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Bind only the declared expandButton ivar and its direct label/footer/list
-// chain. Button classes and displayed strings are not identity checks.
+// MARK: - 展开回复按钮与标题背景记录
+
+// 只认页脚声明的 expandButton 字段，并逐层核对标题、按钮、页脚与列表的直接归属。
+// 不能仅凭按钮类型或文案识别展开按钮。
 static Class gDYYYReplyBaseFooterClass;
 static Class gDYYYReplyFooterClass;
 static Class gDYYYReplyMagicListClass;
@@ -63,6 +65,8 @@ static NSMutableArray<DYYYCommentReplyGlassEntry *> *DYYYReplyEntryList(void) {
     if (!gDYYYReplyEntries) gDYYYReplyEntries = [NSMutableArray array];
     return gDYYYReplyEntries;
 }
+
+// MARK: - 标题归属校验与背景恢复
 
 static void DYYYReplyDropEntry(DYYYCommentReplyGlassEntry *entry, BOOL restore);
 
@@ -174,6 +178,8 @@ static void DYYYReplyDropEntriesNotForList(UICollectionView *list) {
     }
 }
 
+// MARK: - 按钮绑定与透明背景更新
+
 static BOOL DYYYReplyBinding(UIButton *button, UIView **baseFooterOut,
                              UILabel **labelOut, UIView **footerOut,
                              UICollectionView **listOut) {
@@ -229,13 +235,11 @@ static void DYYYReplyReconcileEntry(DYYYCommentReplyGlassEntry *entry,
     }
     UILabel *label = entry.label;
     if (entry.applied && DYYYReplyHasOwnedClearColor(entry)) {
-        // The exact expandButton label still owns our transparent background.
+        // 标题仍保留插件写入的透明色，无需重复处理。
         return;
     }
     if (entry.applied) {
-        // Native has written a different background.  Do not restore the old
-        // baseline over it.  If the new value is the measured native color,
-        // it becomes the fresh baseline for this same expandButton label.
+        // 原生已改写底色，不能回填旧值。只有新颜色符合实测底色，才能用它作为该标题的恢复基准。
         if (!DYYYReplyIsMeasuredBackground(label.backgroundColor, label.traitCollection)) {
             DYYYReplyDropEntry(entry, NO);
             return;
@@ -252,6 +256,8 @@ static void DYYYReplyReconcileEntry(DYYYCommentReplyGlassEntry *entry,
         DYYYReplyApplyEntry(entry, list);
     }
 }
+
+// MARK: - 按钮布局、底色变化与页脚复用
 
 static void DYYYReplyHandleObservedButton(UIButton *button) {
     DYYYReplyPruneDeadEntries();
@@ -354,6 +360,8 @@ static void DYYYReplyFooterPrepareForReuse(id self, SEL cmd) {
     }
 }
 
+// MARK: - 字段与方法签名校验
+
 static Ivar DYYYReplyDeclaredIvar(Class cls, const char *name) {
     if (!cls || !name) return NULL;
     unsigned int count = 0;
@@ -368,8 +376,8 @@ static Ivar DYYYReplyDeclaredIvar(Class cls, const char *name) {
 }
 
 static BOOL DYYYReplyIvarEncodingIsCompatible(const char *encoding, BOOL verifiedSwiftBuild) {
-    // Aweme 416027 exposes this exact Swift lazy UIButton with no ObjC type.
-    // Don't infer an object from an untyped slot on an unverified build.
+    // 抖音 416027 的这个 Swift 懒加载字段没有 Objective-C 类型编码，已实测为 UIButton。
+    // 其他构建若缺少编码，不能据此认定字段存放对象。
     return encoding && encoding[0] ? encoding[0] == '@' : verifiedSwiftBuild;
 }
 
@@ -447,6 +455,8 @@ void DYYYCommentReplyGlassInstall(void) {
     gDYYYReplyInstalled = YES;
 }
 
+// MARK: - 列表换绑、暂停与重新激活
+
 void DYYYCommentReplyGlassSetList(UICollectionView *list, BOOL active) {
     if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy) return;
     gDYYYReplyBusy = YES;
@@ -464,8 +474,7 @@ void DYYYCommentReplyGlassSetList(UICollectionView *list, BOOL active) {
     if (gDYYYReplyActive && previous != list) {
         DYYYReplyReleaseAllEntries();
     } else if (!gDYYYReplyActive) {
-        // Layout may have happened before activation.  Keep only the records
-        // belonging to the list that is now explicitly bound.
+        // 布局可能早于启用，先剔除不属于当前列表的登记。
         DYYYReplyDropEntriesNotForList(list);
     }
     gDYYYReplyBoundList = list;
@@ -477,9 +486,8 @@ void DYYYCommentReplyGlassSetList(UICollectionView *list, BOOL active) {
 }
 
 void DYYYCommentReplyGlassSuspendList(UICollectionView *list) {
-    // Only the currently bound exact list may suspend.  Entries stay registered
-    // under that same weak list binding so a later SetList(list, YES) reconciles
-    // and reapplies them, while every still-owned label returns to native.
+    // 只暂停当前绑定的列表，恢复仍由插件控制的标题底色。
+    // 保留列表弱引用和登记记录，重新激活时再核对归属并应用透明背景。
     if (!NSThread.isMainThread || !gDYYYReplyInstalled || gDYYYReplyBusy) return;
     if (!list || !gDYYYReplyMagicListClass || ![list isKindOfClass:gDYYYReplyMagicListClass]) return;
     if (!gDYYYReplyActive || gDYYYReplyBoundList != list) return;

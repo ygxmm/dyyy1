@@ -18,10 +18,10 @@ def section(source, start, end):
 
 CANCEL_ONE = section(MANAGER, "- (void)cancelDownloadWithID:(NSString *)downloadID {", "+ (void)cancelAllDownloads")
 CANCEL_ALL = section(MANAGER, "+ (void)cancelAllDownloads {", "+ (void)downloadAudioAndMergeVideo:")
-IMAGES = section(MANAGER, "+ (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:", "// 设置批量下载信息")
+IMAGES = section(MANAGER, "+ (void)downloadAllImagesWithProgress:(NSMutableArray *)imageURLs albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:", "- (void)setBatchInfo:")
 LIVE = section(MANAGER, "+ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:", "- (void)addMetadataToVideoWithLocalVars:")
 CHAIN = section(MANAGER, "+ (void)saveGalleryImages:(NSArray<NSString *> *)imageURLs livePhotos:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription {", "+ (void)batchDownloadResources:")
-COMPLETE = section(MANAGER, "- (void)completeBatchDownload:(NSString *)downloadID success:(BOOL)success fileURL:(NSURL *)fileURL {", "#pragma mark - NSURLSessionDownloadDelegate")
+COMPLETE = section(MANAGER, "- (void)completeBatchDownload:(NSString *)downloadID success:(BOOL)success fileURL:(NSURL *)fileURL {", "- (void)URLSession:(NSURLSession *)session downloadTask:")
 ASSET = section(MANAGER, "reportResult:(void (^)(BOOL success))reportResult {", "+ (NSURL *)temporaryImageURLByEmbeddingDescription:")
 
 

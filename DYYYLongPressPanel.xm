@@ -9,6 +9,9 @@
 #import "DYYYToast.h"
 #import "DYYYUtils.h"
 
+// MARK: - 过滤用户标识
+
+// 优先读“昵称|标识”，兼容旧记录的连字符分隔。
 static NSString *DYYYLongPressFilterUserTokenFromStoredEntry(NSString *entry) {
     NSString *token = [entry stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     NSRange canonicalSeparatorRange = [token rangeOfString:@"|" options:NSBackwardsSearch];
@@ -74,6 +77,9 @@ static NSString *DYYYLongPressFilterUserDisplayID(AWEUserModel *author) {
     return author.shortID ?: @"";
 }
 
+// MARK: - 当前图片和过滤弹窗
+
+// 图集页码从 1 开始，越界时回退到首图。
 static AWEImageAlbumImageModel *DYYYLongPressCurrentAlbumImage(AWEAwemeModel *model) {
     NSInteger index = model.currentImageIndex;
     NSArray<AWEImageAlbumImageModel *> *images = model.albumImages;
@@ -185,31 +191,17 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
     [filterView show];
 }
 
-%hook AWELongPressPanelViewGroupModel
-%property(nonatomic, assign) BOOL isDYYYCustomGroup;
-%end
+// MARK: - 原生菜单筛选
 
-// Modern风格长按面板（新版UI）
-%hook AWEModernLongPressPanelTableViewController
-- (NSArray *)dataArray {
-    // 检查是否开启精简模式
-    BOOL simplifyPanel = DYYYGetBool(@"DYYYSimplifyLongPressPanel");
-
-    NSArray *originalArray = %orig;
-    if (!originalArray) {
-        originalArray = @[];
-    }
-
-    // 如果开启精简模式，直接跳过原始面板处理，只返回自定义选项
+// 精简模式直接舍弃原分组。仅新版面板复制 isModern，经典面板保留原生默认值。
+static NSArray *DYYYLongPressFilterOriginalGroups(NSArray *originalArray, BOOL simplifyPanel, BOOL modern) {
     if (simplifyPanel) {
-        originalArray = @[]; // 清空原始数组
+        originalArray = @[];
     } else {
-        // 获取需要隐藏的按钮设置（从文本输入框读取，逗号分隔）
         NSString *hidePanelItems = DYYYGetString(@"DYYYHidePanelItems");
         NSMutableSet<NSString *> *hideItemsLowerSet = [NSMutableSet set];
 
         if (hidePanelItems && hidePanelItems.length > 0) {
-            // 支持中英文逗号分隔
             NSString *normalizedItems = [hidePanelItems stringByReplacingOccurrencesOfString:@"，" withString:@","];
             NSArray *items = [normalizedItems componentsSeparatedByString:@","];
             for (NSString *item in items) {
@@ -220,7 +212,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
             }
         }
 
-        // 如果有需要隐藏的项目，才进行过滤
         if (hideItemsLowerSet.count > 0) {
             NSMutableArray *modifiedOriginalGroups = [NSMutableArray array];
 
@@ -238,11 +229,10 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
                             if (descString && descString.length > 0) {
                                 NSString *descLower = [descString lowercaseString];
 
-                                // 精确匹配
+                                // 先匹配完整标题，再检查标题和隐藏词是否互相包含。
                                 if ([hideItemsLowerSet containsObject:descLower]) {
                                     shouldHide = YES;
                                 } else {
-                                    // 部分匹配
                                     for (NSString *hideItemLower in hideItemsLowerSet) {
                                         if ([descLower containsString:hideItemLower] || [hideItemLower containsString:descLower]) {
                                             shouldHide = YES;
@@ -263,7 +253,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
                     if (filteredGroupArr.count > 0) {
                         AWELongPressPanelViewGroupModel *filteredGroup = [[%c(AWELongPressPanelViewGroupModel) alloc] init];
                         filteredGroup.groupType = groupModel.groupType;
-                        filteredGroup.isModern = groupModel.isModern;
+                        if (modern) filteredGroup.isModern = groupModel.isModern;
                         filteredGroup.groupArr = filteredGroupArr;
                         [modifiedOriginalGroups addObject:filteredGroup];
                     }
@@ -274,39 +264,57 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
             originalArray = modifiedOriginalGroups;
         }
     }
+    return originalArray;
+}
 
-    // 检查是否启用了任意长按功能
-    BOOL hasAnyFeatureEnabled = NO;
-    // 检查各个单独的功能开关
-    BOOL enableSaveVideo = DYYYGetBool(@"DYYYLongPressSaveVideo");
-    BOOL enableSaveCover = DYYYGetBool(@"DYYYLongPressSaveCover");
-    BOOL enableSaveAudio = DYYYGetBool(@"DYYYLongPressSaveAudio");
-    BOOL enableSaveCurrentImage = DYYYGetBool(@"DYYYLongPressSaveCurrentImage");
-    BOOL enableSaveAllImages = DYYYGetBool(@"DYYYLongPressSaveAllImages");
-    BOOL enableCopyText = DYYYGetBool(@"DYYYLongPressCopyText");
-    BOOL enableCopyLink = DYYYGetBool(@"DYYYLongPressCopyLink");
-    BOOL enableApiDownload = DYYYGetBool(@"DYYYLongPressApiDownload");
-    BOOL enableFilterUser = DYYYGetBool(@"DYYYLongPressFilterUser");
-    BOOL enableFilterKeyword = DYYYGetBool(@"DYYYLongPressFilterTitle");
-    BOOL enableTimerClose = DYYYGetBool(@"DYYYLongPressTimerClose");
-    BOOL enableCreateVideo = DYYYGetBool(@"DYYYLongPressCreateVideo");
+// MARK: - 两种面板共用的菜单项
 
-    // 检查是否有任何功能启用
-    hasAnyFeatureEnabled = enableSaveVideo || enableSaveCover || enableSaveAudio || enableSaveCurrentImage || enableSaveAllImages || enableCopyText || enableCopyLink || enableApiDownload ||
-                           enableFilterUser || enableFilterKeyword || enableTimerClose || enableCreateVideo;
+struct DYYYLongPressMenuOptions {
+    BOOL enableSaveVideo;
+    BOOL enableSaveCover;
+    BOOL enableSaveAudio;
+    BOOL enableSaveCurrentImage;
+    BOOL enableSaveAllImages;
+    BOOL enableCopyText;
+    BOOL enableCopyLink;
+    BOOL enableApiDownload;
+    BOOL enableFilterUser;
+    BOOL enableFilterKeyword;
+    BOOL enableTimerClose;
+    BOOL enableCreateVideo;
+    BOOL hasAnyFeatureEnabled;
+};
 
-    // 如果没有任何功能启用，仅使用官方按钮
-    if (!hasAnyFeatureEnabled) {
-        return originalArray;
-    }
+static DYYYLongPressMenuOptions DYYYLongPressReadMenuOptions(void) {
+    DYYYLongPressMenuOptions options = {};
+    options.enableSaveVideo = DYYYGetBool(@"DYYYLongPressSaveVideo");
+    options.enableSaveCover = DYYYGetBool(@"DYYYLongPressSaveCover");
+    options.enableSaveAudio = DYYYGetBool(@"DYYYLongPressSaveAudio");
+    options.enableSaveCurrentImage = DYYYGetBool(@"DYYYLongPressSaveCurrentImage");
+    options.enableSaveAllImages = DYYYGetBool(@"DYYYLongPressSaveAllImages");
+    options.enableCopyText = DYYYGetBool(@"DYYYLongPressCopyText");
+    options.enableCopyLink = DYYYGetBool(@"DYYYLongPressCopyLink");
+    options.enableApiDownload = DYYYGetBool(@"DYYYLongPressApiDownload");
+    options.enableFilterUser = DYYYGetBool(@"DYYYLongPressFilterUser");
+    options.enableFilterKeyword = DYYYGetBool(@"DYYYLongPressFilterTitle");
+    options.enableTimerClose = DYYYGetBool(@"DYYYLongPressTimerClose");
+    options.enableCreateVideo = DYYYGetBool(@"DYYYLongPressCreateVideo");
 
-    // 创建自定义功能按钮
-    NSMutableArray *viewModels = [NSMutableArray array];
+    options.hasAnyFeatureEnabled =
+        options.enableSaveVideo || options.enableSaveCover || options.enableSaveAudio ||
+        options.enableSaveCurrentImage || options.enableSaveAllImages || options.enableCopyText ||
+        options.enableCopyLink || options.enableApiDownload || options.enableFilterUser ||
+        options.enableFilterKeyword || options.enableTimerClose || options.enableCreateVideo;
+    return options;
+}
 
+// 显式传入 decltype(self)，保留两种控制器的类型和 ARC 限定。动作触发时再读作品，不缓存模型。
+template <typename Controller>
+static void DYYYLongPressAppendMenuItems(Controller self, NSMutableArray *viewModels, const DYYYLongPressMenuOptions &options) {
     BOOL isNewLivePhoto = (self.awemeModel.video && self.awemeModel.animatedImageVideoInfo != nil);
 
-    // 视频下载功能 (非实况照片才显示)
-    if (enableSaveVideo && self.awemeModel.awemeType != 68 && !isNewLivePhoto) {
+    // 普通视频和新版实况共用保存开关，按作品类型显示其一。
+    if (options.enableSaveVideo && self.awemeModel.awemeType != 68 && !isNewLivePhoto) {
         AWELongPressPanelBaseViewModel *downloadViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         downloadViewModel.awemeModel = self.awemeModel;
         downloadViewModel.actionType = 666;
@@ -320,8 +328,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:downloadViewModel];
     }
 
-    //  新版实况照片保存
-    if (enableSaveVideo && self.awemeModel.awemeType != 68 && isNewLivePhoto) {
+    if (options.enableSaveVideo && self.awemeModel.awemeType != 68 && isNewLivePhoto) {
         AWELongPressPanelBaseViewModel *livePhotoViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         livePhotoViewModel.awemeModel = self.awemeModel;
         livePhotoViewModel.actionType = 679;
@@ -335,8 +342,8 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:livePhotoViewModel];
     }
 
-    // 当前图片/实况下载功能
-    if (enableSaveCurrentImage && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 0) {
+    // 图集按当前页区分静图与实况。
+    if (options.enableSaveCurrentImage && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 0) {
         AWELongPressPanelBaseViewModel *imageViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         imageViewModel.awemeModel = self.awemeModel;
         imageViewModel.actionType = 669;
@@ -364,14 +371,13 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:imageViewModel];
     }
 
-    // 保存所有图片/实况功能
-    if (enableSaveAllImages && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 1) {
+    if (options.enableSaveAllImages && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 1) {
         AWELongPressPanelBaseViewModel *allImagesViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         allImagesViewModel.awemeModel = self.awemeModel;
         allImagesViewModel.actionType = 670;
         allImagesViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
         allImagesViewModel.describeString = @"保存所有图片";
-        // 检查是否有实况照片并更改按钮文字
+        // 图集中任一页带视频时，整组按钮标为“保存所有实况”。
         BOOL hasLivePhoto = NO;
         for (AWEImageAlbumImageModel *imageModel in self.awemeModel.albumImages) {
             if (imageModel.clipVideo != nil) {
@@ -390,9 +396,9 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:allImagesViewModel];
     }
 
-    // 接口保存功能
+    // 接口保存还需要已配置的解析地址。
     NSString *apiKey = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYInterfaceDownload"];
-    if (enableApiDownload && apiKey.length > 0) {
+    if (options.enableApiDownload && apiKey.length > 0) {
         AWELongPressPanelBaseViewModel *apiDownload = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         apiDownload.awemeModel = self.awemeModel;
         apiDownload.actionType = 673;
@@ -404,7 +410,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
               [DYYYUtils showToast:@"无法获取分享链接"];
               return;
           }
-          // 使用封装的方法进行解析下载
           [DYYYManager parseAndDownloadVideoWithShareLink:shareLink apiKey:apiKey
                                        albumDescription:[DYYYManager albumDescriptionForAwemeModel:self.awemeModel]];
           AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
@@ -413,8 +418,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:apiDownload];
     }
 
-    // 封面下载功能
-    if (enableSaveCover && self.awemeModel.awemeType != 68) {
+    if (options.enableSaveCover && self.awemeModel.awemeType != 68) {
         AWELongPressPanelBaseViewModel *coverViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         coverViewModel.awemeModel = self.awemeModel;
         coverViewModel.actionType = 667;
@@ -428,8 +432,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:coverViewModel];
     }
 
-    // 音频下载功能
-    if (enableSaveAudio) {
+    if (options.enableSaveAudio) {
         AWELongPressPanelBaseViewModel *audioViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         audioViewModel.awemeModel = self.awemeModel;
         audioViewModel.actionType = 668;
@@ -449,8 +452,8 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:audioViewModel];
     }
 
-    // 创建视频功能
-    if (enableCreateVideo && self.awemeModel.awemeType == 68) {
+    // 制作视频沿用图集原始顺序。
+    if (options.enableCreateVideo && self.awemeModel.awemeType == 68) {
         AWELongPressPanelBaseViewModel *createVideoViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         createVideoViewModel.awemeModel = self.awemeModel;
         createVideoViewModel.actionType = 677;
@@ -467,8 +470,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:createVideoViewModel];
     }
 
-    // 复制文案功能
-    if (enableCopyText) {
+    if (options.enableCopyText) {
         AWELongPressPanelBaseViewModel *copyText = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         copyText.awemeModel = self.awemeModel;
         copyText.actionType = 671;
@@ -484,8 +486,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:copyText];
     }
 
-    // 复制分享链接功能
-    if (enableCopyLink) {
+    if (options.enableCopyLink) {
         AWELongPressPanelBaseViewModel *copyShareLink = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         copyShareLink.awemeModel = self.awemeModel;
         copyShareLink.actionType = 672;
@@ -502,8 +503,8 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:copyShareLink];
     }
 
-    // 过滤用户功能
-    if (enableFilterUser) {
+    // 先取要过滤的内容，收起长按面板后再显示设置。
+    if (options.enableFilterUser) {
         AWELongPressPanelBaseViewModel *filterKeywords = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         filterKeywords.awemeModel = self.awemeModel;
         filterKeywords.actionType = 674;
@@ -518,8 +519,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:filterKeywords];
     }
 
-    // 过滤文案功能
-    if (enableFilterKeyword) {
+    if (options.enableFilterKeyword) {
         AWELongPressPanelBaseViewModel *filterKeywords = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         filterKeywords.awemeModel = self.awemeModel;
         filterKeywords.actionType = 675;
@@ -538,12 +538,12 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [viewModels addObject:filterKeywords];
     }
 
-    if (enableTimerClose) {
+    if (options.enableTimerClose) {
         AWELongPressPanelBaseViewModel *timerCloseViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
         timerCloseViewModel.awemeModel = self.awemeModel;
         timerCloseViewModel.actionType = 676;
         timerCloseViewModel.duxIconName = @"ic_c_alarm_outlined";
-        // 检查是否已有定时任务在运行
+        // 显示时决定按钮标题，点击时重新判断任务是否仍有效。
         NSNumber *shutdownTime = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimerShutdownTime"];
         BOOL hasActiveTimer = shutdownTime != nil && [shutdownTime doubleValue] > [[NSDate date] timeIntervalSince1970];
         timerCloseViewModel.describeString = hasActiveTimer ? @"取消定时" : @"定时关闭";
@@ -557,7 +557,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
               [DYYYUtils showToast:@"已取消定时关闭任务"];
               return;
           }
-          // 读取上次设置的时间
           NSInteger defaultMinutes = [[NSUserDefaults standardUserDefaults] integerForKey:@"DYYYTimerCloseMinutes"];
           if (defaultMinutes <= 0) {
               defaultMinutes = 5;
@@ -569,7 +568,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
             if (minutes <= 0) {
                 minutes = 5;
             }
-            // 保存用户设置的时间以供下次使用
             [[NSUserDefaults standardUserDefaults] setInteger:minutes forKey:@"DYYYTimerCloseMinutes"];
             NSInteger seconds = minutes * 60;
             NSTimeInterval shutdownTimeValue = [[NSDate date] timeIntervalSince1970] + seconds;
@@ -579,7 +577,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
               NSNumber *currentShutdownTime = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimerShutdownTime"];
               if (currentShutdownTime != nil && [currentShutdownTime doubleValue] <= [[NSDate date] timeIntervalSince1970]) {
                   [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"DYYYTimerShutdownTime"];
-                  // 显示确认关闭弹窗，而不是直接退出
+                  // 到时只提示确认，不直接退出。
                   DYYYConfirmCloseView *confirmView = [[DYYYConfirmCloseView alloc] initWithTitle:@"定时关闭" message:@"定时关闭时间已到，是否关闭抖音？"];
                   [confirmView show];
               }
@@ -589,16 +587,40 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         };
         [viewModels addObject:timerCloseViewModel];
     }
+}
 
-    // 创建自定义组
+// MARK: - 新版长按面板
+
+%hook AWELongPressPanelViewGroupModel
+%property(nonatomic, assign) BOOL isDYYYCustomGroup;
+%end
+
+%hook AWEModernLongPressPanelTableViewController
+- (NSArray *)dataArray {
+    BOOL simplifyPanel = DYYYGetBool(@"DYYYSimplifyLongPressPanel");
+
+    NSArray *originalArray = %orig;
+    if (!originalArray) {
+        originalArray = @[];
+    }
+
+    originalArray = DYYYLongPressFilterOriginalGroups(originalArray, simplifyPanel, YES);
+
+    DYYYLongPressMenuOptions options = DYYYLongPressReadMenuOptions();
+    if (!options.hasAnyFeatureEnabled) {
+        return originalArray;
+    }
+
+    NSMutableArray *viewModels = [NSMutableArray array];
+    DYYYLongPressAppendMenuItems<decltype(self)>(self, viewModels, options);
+
+    // 新版最多分两行，自定义组排在原分组前。
     NSMutableArray *customGroups = [NSMutableArray array];
     NSInteger totalButtons = viewModels.count;
 
-    // 根据按钮总数确定每行的按钮数
     NSInteger firstRowCount = 0;
     NSInteger secondRowCount = 0;
 
-    // 按当前按钮数量拆成两行排布
     if (totalButtons <= 2) {
         firstRowCount = totalButtons;
     } else if (totalButtons <= 4) {
@@ -606,9 +628,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         secondRowCount = totalButtons - firstRowCount;
     } else if (totalButtons <= 5) {
         firstRowCount = 3;
-        secondRowCount = totalButtons - firstRowCount;
-    } else if (totalButtons <= 6) {
-        firstRowCount = 4;
         secondRowCount = totalButtons - firstRowCount;
     } else if (totalButtons <= 8) {
         firstRowCount = 4;
@@ -618,7 +637,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         secondRowCount = totalButtons - firstRowCount;
     }
 
-    // 创建第一行
     if (firstRowCount > 0) {
         NSArray<AWELongPressPanelBaseViewModel *> *firstRowButtons = [viewModels subarrayWithRange:NSMakeRange(0, firstRowCount)];
         AWELongPressPanelViewGroupModel *firstRowGroup = [[%c(AWELongPressPanelViewGroupModel) alloc] init];
@@ -629,7 +647,6 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
         [customGroups addObject:firstRowGroup];
     }
 
-    // 创建第二行
     if (secondRowCount > 0) {
         NSArray<AWELongPressPanelBaseViewModel *> *secondRowButtons = [viewModels subarrayWithRange:NSMakeRange(firstRowCount, secondRowCount)];
         AWELongPressPanelViewGroupModel *secondRowGroup = [[%c(AWELongPressPanelViewGroupModel) alloc] init];
@@ -644,7 +661,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
 }
 %end
 
-// 修复Modern风格长按面板水平设置单元格的大小计算
+// 横向设置行均分宽度，原生分组沿用默认尺寸。
 %hook AWEModernLongPressHorizontalSettingCell
 - (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
     if (self.longPressViewGroupModel && [self.longPressViewGroupModel isDYYYCustomGroup]) {
@@ -660,7 +677,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
 }
 %end
 
-// 修复Modern风格长按面板交互单元格的大小计算
+// 交互行先扣除按钮间距，再均分剩余宽度。
 %hook AWEModernLongPressInteractiveCell
 - (CGSize)collectionView:(UICollectionView *)collectionView layout:(UICollectionViewLayout *)layout sizeForItemAtIndexPath:(NSIndexPath *)indexPath {
     if (self.longPressViewGroupModel && [self.longPressViewGroupModel isDYYYCustomGroup]) {
@@ -676,415 +693,37 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
 }
 %end
 
-// 经典风格长按面板
+// MARK: - 经典长按面板
+
 %hook AWELongPressPanelTableViewController
 - (NSArray *)dataArray {
     NSArray *originalArray = %orig;
     if (!originalArray) {
         originalArray = @[];
     }
+    // 仅经典面板在作者昵称缺失时保留原始数据源。
     if (!self.awemeModel.author.nickname) {
         return originalArray;
     }
 
-    // 检查是否开启精简模式
     BOOL simplifyPanel = DYYYGetBool(@"DYYYSimplifyLongPressPanel");
 
-    // 如果开启精简模式，直接跳过原始面板处理，只返回自定义选项
-    if (simplifyPanel) {
-        originalArray = @[]; // 清空原始数组
-    } else {
-        // 获取需要隐藏的按钮设置（从文本输入框读取，逗号分隔）
-        NSString *hidePanelItems = DYYYGetString(@"DYYYHidePanelItems");
-        NSMutableSet<NSString *> *hideItemsLowerSet = [NSMutableSet set];
+    originalArray = DYYYLongPressFilterOriginalGroups(originalArray, simplifyPanel, NO);
 
-        if (hidePanelItems && hidePanelItems.length > 0) {
-            // 支持中英文逗号分隔
-            NSString *normalizedItems = [hidePanelItems stringByReplacingOccurrencesOfString:@"，" withString:@","];
-            NSArray *items = [normalizedItems componentsSeparatedByString:@","];
-            for (NSString *item in items) {
-                NSString *trimmedItem = [item stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                if (trimmedItem.length > 0) {
-                    [hideItemsLowerSet addObject:[trimmedItem lowercaseString]];
-                }
-            }
-        }
-
-        // 如果有需要隐藏的项目，才进行过滤
-        if (hideItemsLowerSet.count > 0) {
-            NSMutableArray *modifiedOriginalGroups = [NSMutableArray array];
-
-            for (id group in originalArray) {
-                if ([group isKindOfClass:%c(AWELongPressPanelViewGroupModel)]) {
-                    AWELongPressPanelViewGroupModel *groupModel = (AWELongPressPanelViewGroupModel *)group;
-                    NSMutableArray *filteredGroupArr = [NSMutableArray array];
-
-                    for (id item in groupModel.groupArr) {
-                        if ([item isKindOfClass:%c(AWELongPressPanelBaseViewModel)]) {
-                            AWELongPressPanelBaseViewModel *viewModel = (AWELongPressPanelBaseViewModel *)item;
-                            NSString *descString = viewModel.describeString;
-
-                            BOOL shouldHide = NO;
-                            if (descString && descString.length > 0) {
-                                NSString *descLower = [descString lowercaseString];
-
-                                // 精确匹配
-                                if ([hideItemsLowerSet containsObject:descLower]) {
-                                    shouldHide = YES;
-                                } else {
-                                    // 部分匹配
-                                    for (NSString *hideItemLower in hideItemsLowerSet) {
-                                        if ([descLower containsString:hideItemLower] || [hideItemLower containsString:descLower]) {
-                                            shouldHide = YES;
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (!shouldHide) {
-                                [filteredGroupArr addObject:item];
-                            }
-                        } else {
-                            [filteredGroupArr addObject:item];
-                        }
-                    }
-
-                    if (filteredGroupArr.count > 0) {
-                        AWELongPressPanelViewGroupModel *filteredGroup = [[%c(AWELongPressPanelViewGroupModel) alloc] init];
-                        filteredGroup.groupType = groupModel.groupType;
-                        filteredGroup.groupArr = filteredGroupArr;
-                        [modifiedOriginalGroups addObject:filteredGroup];
-                    }
-                } else {
-                    [modifiedOriginalGroups addObject:group];
-                }
-            }
-            originalArray = modifiedOriginalGroups;
-        }
-    }
-
-    // 检查是否启用了任意长按功能
-    BOOL hasAnyFeatureEnabled = NO;
-
-    // 检查各个单独的功能开关
-    BOOL enableSaveVideo = DYYYGetBool(@"DYYYLongPressSaveVideo");
-    BOOL enableSaveCover = DYYYGetBool(@"DYYYLongPressSaveCover");
-    BOOL enableSaveAudio = DYYYGetBool(@"DYYYLongPressSaveAudio");
-    BOOL enableSaveCurrentImage = DYYYGetBool(@"DYYYLongPressSaveCurrentImage");
-    BOOL enableSaveAllImages = DYYYGetBool(@"DYYYLongPressSaveAllImages");
-    BOOL enableCopyText = DYYYGetBool(@"DYYYLongPressCopyText");
-    BOOL enableCopyLink = DYYYGetBool(@"DYYYLongPressCopyLink");
-    BOOL enableApiDownload = DYYYGetBool(@"DYYYLongPressApiDownload");
-    BOOL enableFilterUser = DYYYGetBool(@"DYYYLongPressFilterUser");
-    BOOL enableFilterKeyword = DYYYGetBool(@"DYYYLongPressFilterTitle");
-    BOOL enableTimerClose = DYYYGetBool(@"DYYYLongPressTimerClose");
-    BOOL enableCreateVideo = DYYYGetBool(@"DYYYLongPressCreateVideo");
-
-    // 检查是否有任何功能启用
-    hasAnyFeatureEnabled = enableSaveVideo || enableSaveCover || enableSaveAudio || enableSaveCurrentImage || enableSaveAllImages || enableCopyText || enableCopyLink || enableApiDownload ||
-                           enableFilterUser || enableFilterKeyword || enableTimerClose || enableCreateVideo;
-
-    if (!hasAnyFeatureEnabled) {
+    DYYYLongPressMenuOptions options = DYYYLongPressReadMenuOptions();
+    if (!options.hasAnyFeatureEnabled) {
         return originalArray;
     }
 
-    // 创建自定义功能组
+    // 经典面板先创建单个分组，再填入菜单项。
     AWELongPressPanelViewGroupModel *newGroupModel = [[%c(AWELongPressPanelViewGroupModel) alloc] init];
     newGroupModel.groupType = 0;
     NSMutableArray *viewModels = [NSMutableArray array];
-
-    BOOL isNewLivePhoto = (self.awemeModel.video && self.awemeModel.animatedImageVideoInfo != nil);
-
-    // 视频下载功能 (非实况照片才显示)
-    if (enableSaveVideo && self.awemeModel.awemeType != 68 && !isNewLivePhoto) {
-        AWELongPressPanelBaseViewModel *downloadViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        downloadViewModel.awemeModel = self.awemeModel;
-        downloadViewModel.actionType = 666;
-        downloadViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-        downloadViewModel.describeString = @"保存视频";
-        downloadViewModel.action = ^{
-          DYYYSaveMenuMedia(self.awemeModel, DYYYMenuMediaSaveVideo);
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:downloadViewModel];
-    }
-
-    //  新版实况照片保存
-    if (enableSaveVideo && self.awemeModel.awemeType != 68 && isNewLivePhoto) {
-        AWELongPressPanelBaseViewModel *livePhotoViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        livePhotoViewModel.awemeModel = self.awemeModel;
-        livePhotoViewModel.actionType = 679;
-        livePhotoViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-        livePhotoViewModel.describeString = @"保存实况";
-        livePhotoViewModel.action = ^{
-          DYYYSaveMenuMedia(self.awemeModel, DYYYMenuMediaSaveCurrent);
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:livePhotoViewModel];
-    }
-
-    // 当前图片/实况下载功能
-    if (enableSaveCurrentImage && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 0) {
-        AWELongPressPanelBaseViewModel *imageViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        imageViewModel.awemeModel = self.awemeModel;
-        imageViewModel.actionType = 669;
-        imageViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-
-        if (self.awemeModel.albumImages.count == 1) {
-            imageViewModel.describeString = @"保存图片";
-        } else {
-            imageViewModel.describeString = @"保存当前图片";
-        }
-
-        AWEImageAlbumImageModel *currimge = DYYYLongPressCurrentAlbumImage(self.awemeModel);
-        if (currimge.clipVideo != nil || self.awemeModel.isLivePhoto) {
-            if (self.awemeModel.albumImages.count == 1) {
-                imageViewModel.describeString = @"保存实况";
-            } else {
-                imageViewModel.describeString = @"保存当前实况";
-            }
-        }
-
-        imageViewModel.action = ^{
-          DYYYSaveMenuMedia(self.awemeModel, DYYYMenuMediaSaveCurrent);
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:imageViewModel];
-    }
-
-    // 保存所有图片/实况功能
-    if (enableSaveAllImages && self.awemeModel.awemeType == 68 && self.awemeModel.albumImages.count > 1) {
-        AWELongPressPanelBaseViewModel *allImagesViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        allImagesViewModel.awemeModel = self.awemeModel;
-        allImagesViewModel.actionType = 670;
-        allImagesViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-        allImagesViewModel.describeString = @"保存所有图片";
-        // 检查是否有实况照片并更改按钮文字
-        BOOL hasLivePhoto = NO;
-        for (AWEImageAlbumImageModel *imageModel in self.awemeModel.albumImages) {
-            if (imageModel.clipVideo != nil) {
-                hasLivePhoto = YES;
-                break;
-            }
-        }
-        if (hasLivePhoto) {
-            allImagesViewModel.describeString = @"保存所有实况";
-        }
-        allImagesViewModel.action = ^{
-          DYYYSaveMenuMedia(self.awemeModel, DYYYMenuMediaSaveAll);
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:allImagesViewModel];
-    }
-
-    // 接口保存功能
-    NSString *apiKey = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYInterfaceDownload"];
-    if (enableApiDownload && apiKey.length > 0) {
-        AWELongPressPanelBaseViewModel *apiDownload = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        apiDownload.awemeModel = self.awemeModel;
-        apiDownload.actionType = 673;
-        apiDownload.duxIconName = @"ic_cloudarrowdown_outlined_20";
-        apiDownload.describeString = @"接口保存";
-        apiDownload.action = ^{
-          NSString *shareLink = [self.awemeModel valueForKey:@"shareURL"];
-          if (shareLink.length == 0) {
-              [DYYYUtils showToast:@"无法获取分享链接"];
-              return;
-          }
-          // 使用封装的方法进行解析下载
-          [DYYYManager parseAndDownloadVideoWithShareLink:shareLink apiKey:apiKey
-                                       albumDescription:[DYYYManager albumDescriptionForAwemeModel:self.awemeModel]];
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:apiDownload];
-    }
-
-    // 封面下载功能
-    if (enableSaveCover && self.awemeModel.awemeType != 68) {
-        AWELongPressPanelBaseViewModel *coverViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        coverViewModel.awemeModel = self.awemeModel;
-        coverViewModel.actionType = 667;
-        coverViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-        coverViewModel.describeString = @"保存封面";
-        coverViewModel.action = ^{
-          DYYYSaveMenuMedia(self.awemeModel, DYYYMenuMediaSaveCover);
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:coverViewModel];
-    }
-
-    // 音频下载功能
-    if (enableSaveAudio) {
-        AWELongPressPanelBaseViewModel *audioViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        audioViewModel.awemeModel = self.awemeModel;
-        audioViewModel.actionType = 668;
-        audioViewModel.duxIconName = @"ic_boxarrowdownhigh_outlined";
-        audioViewModel.describeString = @"保存音频";
-        audioViewModel.action = ^{
-          AWEAwemeModel *awemeModel = self.awemeModel;
-          AWEMusicModel *musicModel = awemeModel.music;
-          if (musicModel && musicModel.playURL && musicModel.playURL.originURLList.count > 0) {
-              NSURL *url = [NSURL URLWithString:musicModel.playURL.originURLList.firstObject];
-              [DYYYManager downloadMedia:url mediaType:MediaTypeAudio audio:nil
-                       albumDescription:[DYYYManager albumDescriptionForAwemeModel:awemeModel] completion:nil];
-          }
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:audioViewModel];
-    }
-
-    // 创建视频功能
-    if (enableCreateVideo && self.awemeModel.awemeType == 68) {
-        AWELongPressPanelBaseViewModel *createVideoViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        createVideoViewModel.awemeModel = self.awemeModel;
-        createVideoViewModel.actionType = 677;
-        createVideoViewModel.duxIconName = @"ic_videosearch_outlined_20";
-        createVideoViewModel.describeString = @"制作视频";
-        createVideoViewModel.action = ^{
-          AWEAwemeModel *awemeModel = self.awemeModel;
-
-          [DYYYManager createVideoFromAlbumImages:awemeModel.albumImages music:awemeModel.music];
-
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:createVideoViewModel];
-    }
-
-    // 复制文案功能
-    if (enableCopyText) {
-        AWELongPressPanelBaseViewModel *copyText = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        copyText.awemeModel = self.awemeModel;
-        copyText.actionType = 671;
-        copyText.duxIconName = @"ic_xiaoxihuazhonghua_outlined";
-        copyText.describeString = @"复制文案";
-        copyText.action = ^{
-          NSString *descText = [self.awemeModel valueForKey:@"descriptionString"];
-          [[UIPasteboard generalPasteboard] setString:descText];
-          [DYYYToast showSuccessToastWithMessage:@"文案已复制"];
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:copyText];
-    }
-
-    // 复制分享链接功能
-    if (enableCopyLink) {
-        AWELongPressPanelBaseViewModel *copyShareLink = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        copyShareLink.awemeModel = self.awemeModel;
-        copyShareLink.actionType = 672;
-        copyShareLink.duxIconName = @"ic_share_outlined";
-        copyShareLink.describeString = @"复制链接";
-        copyShareLink.action = ^{
-          NSString *shareLink = [self.awemeModel valueForKey:@"shareURL"];
-          NSString *cleanedURL = cleanShareURL(shareLink);
-          [[UIPasteboard generalPasteboard] setString:cleanedURL];
-          [DYYYToast showSuccessToastWithMessage:@"分享链接已复制"];
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-        };
-        [viewModels addObject:copyShareLink];
-    }
-
-    // 过滤用户功能
-    if (enableFilterUser) {
-        AWELongPressPanelBaseViewModel *filterKeywords = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        filterKeywords.awemeModel = self.awemeModel;
-        filterKeywords.actionType = 674;
-        filterKeywords.duxIconName = @"ic_userban_outlined_20";
-        filterKeywords.describeString = @"过滤用户";
-        filterKeywords.action = ^{
-          AWEUserModel *author = self.awemeModel.author;
-          DYYYLongPressDismissPanelThen(^{
-            DYYYLongPressPresentFilterUserAlert(author);
-          });
-        };
-        [viewModels addObject:filterKeywords];
-    }
-
-    // 过滤文案功能
-    if (enableFilterKeyword) {
-        AWELongPressPanelBaseViewModel *filterKeywords = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        filterKeywords.awemeModel = self.awemeModel;
-        filterKeywords.actionType = 675;
-        filterKeywords.duxIconName = @"ic_funnel_outlined_20";
-        filterKeywords.describeString = @"过滤文案";
-        filterKeywords.action = ^{
-          NSString *descText = [self.awemeModel valueForKey:@"descriptionString"];
-          NSString *propName = nil;
-          if (self.awemeModel.propGuideV2) {
-              propName = self.awemeModel.propGuideV2.propName;
-          }
-          DYYYLongPressDismissPanelThen(^{
-            DYYYLongPressPresentFilterKeywordPanel(descText, propName);
-          });
-        };
-        [viewModels addObject:filterKeywords];
-    }
-
-    if (enableTimerClose) {
-        AWELongPressPanelBaseViewModel *timerCloseViewModel = [[%c(AWELongPressPanelBaseViewModel) alloc] init];
-        timerCloseViewModel.awemeModel = self.awemeModel;
-        timerCloseViewModel.actionType = 676;
-        timerCloseViewModel.duxIconName = @"ic_c_alarm_outlined";
-        // 检查是否已有定时任务在运行
-        NSNumber *shutdownTime = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimerShutdownTime"];
-        BOOL hasActiveTimer = shutdownTime != nil && [shutdownTime doubleValue] > [[NSDate date] timeIntervalSince1970];
-        timerCloseViewModel.describeString = hasActiveTimer ? @"取消定时" : @"定时关闭";
-        timerCloseViewModel.action = ^{
-          AWELongPressPanelManager *panelManager = [%c(AWELongPressPanelManager) shareInstance];
-          [panelManager dismissWithAnimation:YES completion:nil];
-          NSNumber *shutdownTime = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimerShutdownTime"];
-          BOOL hasActiveTimer = shutdownTime != nil && [shutdownTime doubleValue] > [[NSDate date] timeIntervalSince1970];
-          if (hasActiveTimer) {
-              [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"DYYYTimerShutdownTime"];
-              [DYYYUtils showToast:@"已取消定时关闭任务"];
-              return;
-          }
-          // 读取上次设置的时间
-          NSInteger defaultMinutes = [[NSUserDefaults standardUserDefaults] integerForKey:@"DYYYTimerCloseMinutes"];
-          if (defaultMinutes <= 0) {
-              defaultMinutes = 5;
-          }
-          NSString *defaultText = [NSString stringWithFormat:@"%ld", (long)defaultMinutes];
-          DYYYCustomInputView *inputView = [[DYYYCustomInputView alloc] initWithTitle:@"设置定时关闭时间" defaultText:defaultText placeholder:@"请输入关闭时间(单位:分钟)"];
-          inputView.onConfirm = ^(NSString *inputText) {
-            NSInteger minutes = [inputText integerValue];
-            if (minutes <= 0) {
-                minutes = 5;
-            }
-            // 保存用户设置的时间以供下次使用
-            [[NSUserDefaults standardUserDefaults] setInteger:minutes forKey:@"DYYYTimerCloseMinutes"];
-            NSInteger seconds = minutes * 60;
-            NSTimeInterval shutdownTimeValue = [[NSDate date] timeIntervalSince1970] + seconds;
-            [[NSUserDefaults standardUserDefaults] setObject:@(shutdownTimeValue) forKey:@"DYYYTimerShutdownTime"];
-            [DYYYUtils showToast:[NSString stringWithFormat:@"抖音将在%ld分钟后关闭...", (long)minutes]];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-              NSNumber *currentShutdownTime = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYTimerShutdownTime"];
-              if (currentShutdownTime != nil && [currentShutdownTime doubleValue] <= [[NSDate date] timeIntervalSince1970]) {
-                  [[NSUserDefaults standardUserDefaults] removeObjectForKey:@"DYYYTimerShutdownTime"];
-                  // 显示确认关闭弹窗，而不是直接退出
-                  DYYYConfirmCloseView *confirmView = [[DYYYConfirmCloseView alloc] initWithTitle:@"定时关闭" message:@"定时关闭时间已到，是否关闭抖音？"];
-                  [confirmView show];
-              }
-            });
-          };
-          [inputView show];
-        };
-        [viewModels addObject:timerCloseViewModel];
-    }
+    DYYYLongPressAppendMenuItems<decltype(self)>(self, viewModels, options);
 
     newGroupModel.groupArr = viewModels;
 
-    // 返回自定义组+原始组的结果
+    // 即使没有适用的菜单项，也保留首位自定义组。
     if (originalArray.count > 0) {
         NSMutableArray *resultArray = [originalArray mutableCopy];
         [resultArray insertObject:newGroupModel atIndex:0];
@@ -1095,7 +734,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
 }
 %end
 
-// 隐藏评论分享功能
+// MARK: - 评论分享栏
 
 %hook AWEIMCommentShareUserHorizontalCollectionViewCell
 
@@ -1136,6 +775,8 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
     }
 
 }
+
+// MARK: - 评论长按菜单过滤
 
 %group DYYYFilterSetterGroup
 
@@ -1206,6 +847,7 @@ static void DYYYLongPressPresentFilterKeywordPanel(NSString *descText, NSString 
 
 %ctor {
 
+    // 评论菜单单独注册，仅在宿主类存在时启用。
     Class ownerClass = objc_getClass("AWECommentLongPressPanelSwiftImpl.CommentLongPressPanelNormalSectionViewModel");
     if (ownerClass) {
         %init(DYYYFilterSetterGroup, HOOK_TARGET_OWNER_CLASS = ownerClass);

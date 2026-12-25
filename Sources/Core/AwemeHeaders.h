@@ -11,21 +11,20 @@ FOUNDATION_EXPORT void DYYYNSLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2)
 #define NSLog(...) DYYYNSLog(__VA_ARGS__)
 #endif
 
-// 获取指定类型设置
+// MARK: - 设置读取与缓存
+
+// 按存储类型读取设置。
 #define DYYYGetBool(key) [[NSUserDefaults standardUserDefaults] boolForKey:key]
 #define DYYYGetFloat(key) [[NSUserDefaults standardUserDefaults] floatForKey:key]
 #define DYYYGetInteger(key) [[NSUserDefaults standardUserDefaults] integerForKey:key]
 #define DYYYGetString(key) [[NSUserDefaults standardUserDefaults] stringForKey:key]
 #define DYYY_IGNORE_GLOBAL_ALPHA_TAG 114514
 
-// 设置项代际号：每当 NSUserDefaults 发生变更即自增，由 DYYYUtils 统一维护并广播。
+// DYYYUtils 在收到设置变更通知时递增代际号，供各读取点判断缓存是否失效。
 FOUNDATION_EXPORT uint32_t gDYYYSettingsGeneration;
 
-// 热路径设置读取。
-// -layoutSubviews / -setFrame: 一类钩子在滚动时每帧会被调用上千次，逐次查询
-// NSUserDefaults 会带来可观的键哈希与加锁开销。此宏让每个调用点各自缓存上次读到的值，
-// 仅在代际号变化时回源，读取结果与 DYYYGetBool 完全一致。
-// 仅适用于取值频繁且允许在同一 runloop 内复用结果的场景，普通调用继续用 DYYYGetBool。
+// 仅在频繁读取同一个固定键时使用。每个调用点独立缓存，代际号变化后再读取偏好。
+// 动态键或要求立即读回的场景应直接使用 DYYYGetBool。
 #define DYYYGetBoolCached(key)                                                                                                                                 \
     ({                                                                                                                                                         \
         static uint32_t _dyyyCachedGeneration = UINT32_MAX;                                                                                                    \
@@ -40,7 +39,7 @@ FOUNDATION_EXPORT uint32_t gDYYYSettingsGeneration;
 
 typedef NS_ENUM(NSInteger, MediaType) { MediaTypeVideo, MediaTypeImage, MediaTypeAudio, MediaTypeHeic };
 
-// 调节模式&全局状态
+// 手势调节模式与共享状态
 typedef NS_ENUM(NSUInteger, DYEdgeMode) {
     DYEdgeModeNone = 0,
     DYEdgeModeBrightness = 1,
@@ -79,6 +78,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)showWithCenterPoint:(CGPoint)centerPoint;
 - (void)showOnView:(UIView *)view withCenterPoint:(CGPoint)centerPoint;
 @end
+
+// MARK: - 媒体地址、视频与音乐模型
 
 @interface AWEURLModel : NSObject
 @property(nonatomic, copy) NSArray *originURLList;
@@ -267,6 +268,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (id)getValueOfConsistentABTestWithKey:(id)arg1;
 + (id)sharedManager;
 @end
+
+// MARK: - 长按菜单与分组
 
 @interface AWELongPressPanelBaseViewModel : NSObject
 @property(nonatomic, copy) NSString *describeString;
@@ -518,7 +521,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @property(retain, nonatomic) id progressSlider;
 - (NSString *)formatTimeFromSeconds:(CGFloat)seconds;
 - (NSString *)convertSecondsToTimeString:(NSInteger)totalSeconds;
-// v657: 进度条位置计算（真实头文件 AWEPlayInteractionProgressController.h 336-344 行）
+// 进度条的纵向偏移及常规、唤醒两种布局。
 - (double)sliderYOffset;
 - (double)posAdjustY;
 - (CGRect)progressSliderNormalFrame;
@@ -581,7 +584,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)setCurrentPlayIndex:(NSInteger)index;
 - (void)playVideo:(id)video;
 - (void)playVideoOnScrollDidEnd;
-// 41.0 转储 AWEFeedTableViewController.h:563（AO 自身即 dataSource/delegate）
+// 抖音 41.0 的信息流列表高度与分页接口。
 - (double)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath;
 - (double)cellHeight;
 - (double)tableViewBottomInsetForAllPlatform;
@@ -713,6 +716,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 @interface CommentInputContainerView : UIView
 @end
+
+// MARK: - 经典与新版长按面板
 
 @interface AWELongPressPanelTableViewController : UIViewController
 @property(nonatomic, strong) AWEAwemeModel *awemeModel;
@@ -1048,7 +1053,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
                           callback:(id)callback;
 @end
 
-// AWEVersionUpdateManager相关接口声明
+// 版本更新管理器接口
 @interface AWEVersionUpdateManager : NSObject
 @property(nonatomic, strong) id networkModule;
 @property(nonatomic, strong) id badgeModule;
@@ -1291,6 +1296,9 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 
 @interface AWEPlayInteractionDescriptionLabel : UILabel
 @end
+
+// MARK: - 直播入口与互动组件
+
 // 关注直播
 @interface AWEConcernSkylightCapsuleView : UIView
 @end
@@ -1299,7 +1307,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)showControlView:(BOOL)show animation:(BOOL)animation;
 - (void)autoOpenRevisitSection;
 @end
-// 直播 退出清屏、投屏按钮
+// 直播间退出清屏与投屏按钮
 @interface IESLiveButton : UIView
 @end
 // 直播右上关闭按钮
@@ -1706,6 +1714,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWEFeedUnfollowFamiliarFollowAndDislikeView : UIView
 @end
 
+// MARK: - 视频播放控制器
+
 @interface AWEDPlayerFeedPlayerViewController : UIViewController
 @property(nonatomic) UIView *contentView;
 - (BOOL)enableHDR;
@@ -1971,6 +1981,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWEMixVideoPanelMoreView : UIView
 @end
 
+// MARK: - 头像、关注与装饰
+
 @interface AWEPlayInteractionUserAvatarElement : NSObject
 @property(retain, nonatomic) AWEAwemeModel *model;
 @end
@@ -2149,7 +2161,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWEDPlayerVideoDisplayOptState : NSObject
 - (BOOL)enableHDR;
 - (void)setEnableHDR:(BOOL)enableHDR;
-// 41.1 转储 AWEDPlayerVideoDisplayOptState.h:38-41
+// 抖音 41.1 的 HDR 显示模式接口。
 - (id)HDRVideoMode;
 - (void)setHDRVideoMode:(id)mode;
 @end
@@ -2464,9 +2476,6 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @interface AWEFeedMultiTabSelectedContainerView : UIView
 @end
 
-
-
-
 @interface TTPlayerView : UIView
 - (void)setFrame:(CGRect)frame;
 @end
@@ -2475,16 +2484,11 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)setFrame:(CGRect)frame;
 @end
 
-
-
-
-
-
-
+// MARK: - 播放互动层
 
 @interface AWEPlayInteractionViewController : UIViewController
 @property (nonatomic, strong) id model;
-// v657: 交互层锚点（真实头文件 AWEPlayInteractionViewController.h 220/224/225/268 行）
+// 互动层底部预留与信息区高度。
 - (double)leftContainerBottomOffset;
 - (double)p_stackContainerViewBottomOffset;
 - (double)p_leftAndRightContainerBottomOffset;
@@ -2504,12 +2508,8 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (void)awe_updateFoldElementLayoutIfViewSizeChanged;
 @end
 
+// MARK: - 图文详情页与媒体容器
 
-// ===== 图文详情页容器 =====
-
-
-
-// ===== 图文页原生方法声明（来自 classdump，补齐 ObjC 类）=====
 @interface RichContentContainerViewController : UIViewController
 @property (nonatomic, copy) NSString *referString;
 @property (nonatomic) BOOL isFullScreen;
@@ -2530,13 +2530,9 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 - (struct CGRect)currentContentRect;
 @end
 
-// 注意：AWEStoryContainerCollectionView 在 662 行已经声明过了（类型是 UIView，先不动）
-
-
 @interface AWEAwemeDetailTableViewCell : UITableViewCell
 - (BOOL)enableFullScreenPlay:(unsigned long long)type;
 @end
-
 
 // MARK: - 评论区图片大图页
 @interface AWECommentMediaFeedViewController : UIViewController
@@ -2556,13 +2552,14 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 + (BOOL)enableCommentRenderingOptimize:(id)context;
 @end
 
-// v441: 详情页 cell VC，interactionController 属性直取用
+// 详情单元格的互动层控制器。
 @interface AWEAwemeDetailCellViewController : NSObject
 @property (nonatomic, readonly, strong) id interactionController;
 @end
 
+// MARK: - 时长标签与播放信息
 
-// v464: DYYY 时长标签唯一入口；实现位于 DYYY.xm 的 UIView 分类。
+// 时长标签由 DYYY.xm 中的 UIView 分类统一更新。
 // 允许控制器 model 与 slider delegate model 作为实时 total 的兜底来源。
 @interface UIView (DYYYProgressSchedule)
 - (void)dyyy_updateScheduleLabelsWithCurrentTime:(CGFloat)currentTime
@@ -2581,7 +2578,6 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @end
 
 // 系统 MediaPlayer 框架类补全（SDK 未公开完整声明）
-// 同上功能配套：清空系统媒体信息
 @interface MPNowPlayingInfoCenter : NSObject
 @property(nonatomic, copy) NSDictionary *nowPlayingInfo;              // 正在播放信息字典
 + (instancetype)defaultCenter;                                        // 单例入口
@@ -2592,7 +2588,7 @@ typedef NS_ENUM(NSUInteger, DYEdgeMode) {
 @property (nonatomic) long long hdrType;
 @end
 
-// 41.1 转储 AWENewNearbyListDataController.h:164 / AWEMultiTabNearbyListDataController.h:158
+// 抖音 41.1 的同城列表模型过滤接口。
 @interface AWENewNearbyListDataController : NSObject
 - (id)__filterAwemeModels:(id)models;
 @end

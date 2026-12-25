@@ -5,16 +5,14 @@
 //  Channel: @huamidev
 //  Created on: 2024/10/04
 //
-// ============================================================
-// 系统框架
-// ============================================================
+
+// MARK: - 依赖与公共状态
+
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 
-// ============================================================
-// C 标准库
-// ============================================================
+// C 标准库与系统接口
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,17 +23,13 @@
 #include <sys/stat.h>
 #include <pthread.h>
 
-// ============================================================
-// 运行时 / 第三方
-// ============================================================
+// Objective-C 运行时
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
 #import <substrate.h>
 
-// ============================================================
-// 项目核心
-// ============================================================
+// 宿主声明与业务模块
 #import "AwemeHeaders.h"
 #import "DYYYFullscreenCoordinator.h"
 #import "DYYYCommentGlass.h"
@@ -45,61 +39,22 @@
 #import "DYYYLikeLongPressSave.h"
 #import "DYYYVideoQualityPolicy.h"
 
-
 #import "DYYYConstants.h"
 #import "DYYYUtils.h"
 #import "AWMSafeDispatchTimer.h"
 #import "CityManager.h"
 
-// ============================================================
-// 项目管理器
-// ============================================================
+// 管理器
 #import "DYYYManager.h"
 #import "DYYYHookManager.h"
 #import "DYYYRuntimeHookInstaller.h"
 #import "DYYYLoginBypassManager.h"
 
-// setFrame 钩子重入闸：钩子内部会改 frame，可能触发新一轮布局并重入本方法
-// ============================================================
-// 全屏逻辑入口一览（都由 DYYYEnableFullScreen 一个开关控制）
-// 关掉开关时，下面每一处都必须原样走 %orig，与抖音原生一致。
-//
-//   1. 首页信息流
-//      AWEFeedTableViewController / AWEFeedModuleService：原有首页的底部预留
-//      AWEFeedLayoutContainer：41.3 关注流独立读取的底部预留
-//      全屏只调整对应的原生输入，行高和翻页继续由原生计算。
-//   2. 详情页
-//      AWEAwemeDetailTableView -setFrame:          → 792 夹成屏高
-//      AWEAwemeDetailTableViewController            → 底栏约束归零 / tableViewBottomMargin=0 /
-//                                                    tableViewBottomInsetForAllPlatform=0 /
-//                                                    smartSlidePageSnapCellHeightForIndex:=屏高
-//      AWEDetailFeedListContainer                   → 行高 / 分页偏移回答屏高基
-//      AWEAwemeDetailTableViewCell -enableFullScreenPlay: → YES
-//   3. 交互层（HUD）
-//      AWEPlayInteractionViewController -viewDidLayoutSubviews
-//                                                  → 隐藏顶部 59pt 纯黑条（交互层遮挡块，
-//                                                    归「评论区磨砂」DYYYEnableCommentBlur 管）
-//      p_stackContainerViewBottomOffset            → 详情页异常负值归位
-//   4. 播放器容器
-//      AWEDPlayerViewController_Merge / AWEDPlayerFeedPlayerViewController
-//        -viewDidLayoutSubviews                    → DYYYFullscreenCoordinator.layoutPlayerContainer:
-// ============================================================
-
-static __thread int gDYYYSetFrameDepth = 0;
-
-// v687: 详情行高归一化（定义在文件后部，这里先声明）
-static double DYYYDetailRowHeight(UITableView *table, double nativeH);
-static void DYYYSetFrameDepthDec(int *p) { (void)p; gDYYYSetFrameDepth--; }
-
-
 #import "DYYYLivePreStreamLayoutCoordinator.h"
-
 #import "DYYYPrivacyRecordUploadGuard.h"
 #import "DYYYMiniProgramRewardBypass.h"
 
-// ============================================================
-// 项目 Hook 模块
-// ============================================================
+// 功能模块
 #import "DYYYLoginRepairHooks.h"
 #import "DYYYHideMusicButtonHooks.h"
 #import "DYYYHideShareContentViewHooks.h"
@@ -108,9 +63,7 @@ static void DYYYSetFrameDepthDec(int *p) { (void)p; gDYYYSetFrameDepth--; }
 #import "DYYYHideTemplateCollectionHooks.h"
 #import "DYYYSearchKeyboardVoiceHooks.h"
 
-// ============================================================
-// 项目 UI 模块
-// ============================================================
+// 界面组件
 #import "DYYYBottomAlertView.h"
 #import "DYYYGlassConfirmView.h"
 #import "DYYYFloatClearButton.h"
@@ -119,14 +72,12 @@ static void DYYYSetFrameDepthDec(int *p) { (void)p; gDYYYSetFrameDepth--; }
 #import "DYYYSettingViewController.h"
 #import "DYYYToast.h"
 
-// ============================================================
-// 前向声明（v278）
-// ============================================================
-static BOOL DYYYIsHomePlayInteraction(UIView *view);
+// 布局回调可能再次触发 setFrame:，按线程记录嵌套层数。
+static __thread int gDYYYSetFrameDepth = 0;
+static void DYYYSetFrameDepthDec(int *p) { (void)p; gDYYYSetFrameDepth--; }
+static double DYYYDetailRowHeight(UITableView *table, double nativeH);
 
 static CGFloat gStartY = 0.0;
-
-
 static CGFloat gStartVal = 0.0;
 static DYEdgeMode gMode = DYEdgeModeNone;
 static __weak UICollectionView *gFeedCV = nil;
@@ -137,14 +88,11 @@ static CGFloat gGlobalTransparency = kInvalidAlpha;
 static CGFloat gCurrentTabBarHeight = kInvalidHeight;
 static CGFloat originalTabBarHeight = kInvalidHeight;
 
-// v590: 全屏几何异步归位的历史约束：不要在布局回调里无条件反复改写 frame。
-// 只处理“详情页 / 全屏 feed”的大画面，避免误拉伸搜索列表小卡片。
-// 当前以绑定、实际父容器和底栏边界为准，仅在目标几何变化时提交。
-
 static NSString *const kDYYYGlobalTransparencyKey = @"DYYYGlobalTransparency";
 static NSString *const kDYYYGlobalTransparencyDidChangeNotification = @"DYYYGlobalTransparencyDidChangeNotification";
 static NSString *const kDYYYEnableLoginBypassKey = @"DYYYEnableLoginBypass";
 static char kDYYYGlobalTransparencyBaseAlphaKey;
+
 // 只存外部写入的未缩放透明度；清屏保存/恢复均以它为准。
 CGFloat DYYYClearNativeAlpha(UIView *view, CGFloat fallback) {
     NSNumber *stored = objc_getAssociatedObject(view, &kDYYYGlobalTransparencyBaseAlphaKey);
@@ -162,6 +110,8 @@ static CGFloat DYYYResolvedViewAlpha(UIView *view, CGFloat nativeAlpha) {
     if (view.tag == DYYY_IGNORE_GLOBAL_ALPHA_TAG || gGlobalTransparency == kInvalidAlpha) return nativeAlpha;
     return MIN(MAX(nativeAlpha, 0.0), 1.0) * gGlobalTransparency;
 }
+
+// MARK: - 启动条件与旧版兼容
 
 static BOOL DYYYLoginBypassEnabled(void) {
     return [DYYYLoginBypassManager isLoginBypassEnabled];
@@ -486,6 +436,8 @@ static NSURL *DYYYLoginBypassURLByReplacingBundleIdentifier(NSURL *url) {
 %end
 %end
 
+// MARK: - 透明度、顶栏标题与图标缓存
+
 static void updateGlobalTransparencyCache() {
     NSString *transparentValue = DYYYGetString(kDYYYGlobalTransparencyKey);
     if (transparentValue.length > 0) {
@@ -661,6 +613,8 @@ static UIImage *DYYYLoadCustomImage(NSString *fileName, CGSize targetSize) {
     }
     return nil;
 }
+
+// MARK: - 播放页识别与常规倍速
 
 static __weak AWEPlayInteractionViewController *dyyyActivePlaybackInteractionController = nil;
 static __weak UIViewController *dyyyActiveSpeedPlayerViewController = nil;
@@ -859,7 +813,7 @@ static AWEAwemeModel *DYYYSpeedAwemeFromObject(id object) {
     return nil;
 }
 
-// 沿用子控制器先序和展示链顺序；直接写入本轮有序集合，不为每个子树复制临时数组。
+// 按原有顺序将子控制器直接加入有序集合，避免为每棵子树创建临时数组。
 static void DYYYAppendPlaybackControllers(UIViewController *controller,
                                           NSMutableOrderedSet<UIViewController *> *controllers) {
     [controllers addObject:controller];
@@ -872,7 +826,7 @@ static NSArray<UIViewController *> *DYYYViewControllersInActiveWindowHierarchy(v
     UIWindow *window = [DYYYUtils getActiveWindow];
     UIViewController *rootViewController = window.rootViewController;
     NSMutableOrderedSet<UIViewController *> *viewControllers = [NSMutableOrderedSet orderedSet];
-    // v492: 加上最大遍历深度限制
+    // 展示链含根控制器最多访问 50 层；子控制器仍按先序收集。
     int guard = 0;
     while (rootViewController && guard++ < 50) {
         DYYYAppendPlaybackControllers(rootViewController, viewControllers);
@@ -1086,6 +1040,8 @@ static BOOL DYYYSetPlaybackRateOnTarget(id target, double speed) {
         return NO;
     }
 }
+
+// MARK: - 图文和视频的倍速同步
 
 static BOOL DYYYIsImageAlbumAweme(AWEAwemeModel *model) {
     return model && [model respondsToSelector:@selector(awemeType)] && model.awemeType == 68;
@@ -1386,6 +1342,8 @@ static void DYYYApplyNormalPlaybackSpeedToPlayerFallback(id playerViewController
     }
 }
 
+// MARK: - 评论开合与当前作品跟踪
+
 static NSObject *DYYYCommentPauseViewModelRegistryLock(void) {
     static NSObject *lock = nil;
     static dispatch_once_t onceToken;
@@ -1602,11 +1560,9 @@ static void DYYYScheduleCurrentAwemeTracking(AWEPlayInteractionViewController *s
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), track);
 }
 
-// v464: 4 处进度条分类声明已挪到 Sources/Core/AwemeHeaders.h
-// （给 %new 方法做前置声明，硬约束 12；@implementation 仍在本文件）
+// MARK: - 进度条时长标签
 
-// v464: 进度条时长标签统一实现：控制器只提交一次，所有 UIView 滑块共用同一渲染器。
-// 仅持有本功能创建的 UILabel，不按 tag 搜索或删除宿主的其他标签。
+// 控制器只提交一次时长。滑块共用渲染器，只回收本功能创建的标签。
 static char kDYYYScheduleLabelStateKey;
 
 @interface DYYYScheduleLabelState : NSObject
@@ -2042,6 +1998,8 @@ static void DYYYRequestScheduleLabelRefresh(UIView *slider) {
 
 @end
 
+// MARK: - 作品展示与隐私设置
+
 // 关闭不可见水印
 
 %hook AWEHPChannelInvisibleWaterMarkModel
@@ -2271,7 +2229,6 @@ static BOOL DYYYTryBlockPrivacyNetworkRequest(NSString *URLString, id completion
 %end
 %end
 
-
 // Upstream Aweme 41.5 dump omits these legacy TTNetworkManager entry points;
 // the checked-in AwemeHeaders.h retains declarations for compatibility. Installation
 // still requires all three exact methods to exist on the runtime class.
@@ -2322,7 +2279,6 @@ static BOOL DYYYTryBlockPrivacyNetworkRequest(NSString *URLString, id completion
 
 %end
 %end
-
 
 static BOOL DYYYShouldSkipPrivacyRecordTaskStart(id task) {
     BOOL shouldBlock = [DYYYPrivacyRecordUploadGuard isTaskMarkedForBlocking:task] ||
@@ -2474,9 +2430,7 @@ static BOOL DYYYShouldSkipPrivacyRecordTaskStart(id task) {
 
 %end
 
-// v464: SDK 补全类已挪到 Sources/Core/AwemeHeaders.h
-
-// 媒体信息由 Sources/Features/DYYYNowPlayingPrivacy.m 的统一运行时策略处理。
+// MARK: - 播放清晰度与 HDR 设置
 
 static DYYYPlaybackQualityMode DYYYConfiguredPlaybackQuality(void) {
     // Store generation and enum together: playback getters also run off main.
@@ -2643,8 +2597,7 @@ static void DYYYMigrateCombinedHDRModeIfNeeded(void) {
     });
 }
 
-// v792: 「关闭」改名为「关闭（交给抖音）」，语义即完全不干预 HDR。
-// v1 迁移早已跑完，这里单独补一次标签纠正，旧值仍按关闭处理。
+// 旧配置可能已完成模式迁移，仍需单独将旧标签映射为「关闭（交给抖音）」。
 static void DYYYMigrateHDRModeLabelIfNeeded(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -2790,48 +2743,9 @@ static id DYYYIvarValueIfPossible(id object, const char *ivarName) {
     return nil;
 }
 
+// MARK: - 头像与收藏按钮的图层显隐
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-// v222: CALayer hook 快速短路
+// 关闭对应功能时，直接走原生图层写入。
 static inline BOOL DYYYLayerHookNeeded(void) {
     static uint32_t lastGen = UINT32_MAX;
     static BOOL lastVal = NO;
@@ -2982,6 +2896,8 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
 %end
 
+// MARK: - 直播人数与评论时间
+
 // 直播间真实人数
 %hook IESLiveUserSeqlistFragment
 
@@ -2996,7 +2912,7 @@ static void DYYYMarkFeedVideoCollectButtonViewHidden(UIView *view);
 
 %end
 
-// 评论具体时间
+// 评论的精确时间显示
 %hook AWEDateTimeFormatter
 
 + (id)formattedDateForTimestamp:(double)timestamp {
@@ -3060,7 +2976,7 @@ static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
 %hook AWECommentSwiftBizUI_CommentInteractionBaseLabel
 
 - (void)setText:(NSString *)text {
-    %orig(text); // 先让系统把文本赋上去
+    %orig(text);
     DYYYCommentMetadataObserveLabel((UILabel *)self);
 
     if (!DYYYGetBool(@"DYYYCommentExactTime")) {
@@ -3070,23 +2986,21 @@ static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
     UILabel *label = (UILabel *)self;
     if (!text || text.length == 0) return;
 
-    // --- 1. 拦截翻译文本，将其绝对定位在屏幕右侧 100 像素 ---
+    // 翻译按钮的右边缘距屏幕右侧 100 pt。
     if ([text isEqualToString:@"翻译"] || [text isEqualToString:@"隐藏翻译"]) {
         CGRect currentFrame = label.frame;
         CGFloat screenWidth = [UIScreen mainScreen].bounds.size.width;
-        // 重新计算 X 坐标：屏幕宽度 - 100 - 标签自身宽度
         currentFrame.origin.x = screenWidth - 100.0 - currentFrame.size.width;
         label.frame = currentFrame;
         return;
     }
 
-    // --- 2. 拦截时间文本，如果不够宽则扩充宽度 ---
     UIFont *font = label.font;
     if (font) {
         CGFloat expectedWidth = ceilf([text sizeWithAttributes:@{NSFontAttributeName: font}].width);
         CGRect currentFrame = label.frame;
 
-        // 如果当前宽度不够，并且不是尚未初始化的状态（>0），则强行修改并重新赋值
+        // 仅扩展已完成初次布局的标签，保留原生零宽占位。
         if (currentFrame.size.width < expectedWidth && currentFrame.size.width > 0) {
             currentFrame.size.width = expectedWidth;
             label.frame = currentFrame;
@@ -3105,12 +3019,11 @@ static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
     NSString *text = label.text;
 
     if (text && text.length > 0) {
-        // --- 1. 拦截翻译文本，将其绝对定位在屏幕右侧 100 像素 ---
+        // 宿主重新设置位置时沿用文本更新时的右边距。
         if ([text isEqualToString:@"翻译"] || [text isEqualToString:@"隐藏翻译"]) {
             CGFloat screenWidth = [UIScreen mainScreen].bounds.size.width;
             frame.origin.x = screenWidth - 100.0 - frame.size.width;
         }
-        // --- 2. 拦截时间文本，如果不够宽则扩充宽度 ---
         else if ([self respondsToSelector:@selector(font)]) {
             UIFont *font = label.font;
             if (font) {
@@ -3129,10 +3042,9 @@ static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
 %end
 %end
 
-// 前面的AWEDateTimeFormatter会导致图文视频展开时间文本变成时间戳，这里处理下
+// 图文展开后可能显示原始时间戳，只替换富文本中匹配的部分。
 %hook YYLabel
 
-// 1. Hook 富文本赋值方法 (核心)
 - (void)setAttributedText:(NSAttributedString *)attributedText {
     if (!DYYYGetBool(@"DYYYCommentExactTime") || !attributedText || attributedText.length == 0) {
         %orig(attributedText);
@@ -3186,6 +3098,8 @@ static NSRegularExpression *DYYYCommentExactTimePrefixRegex(void) {
 }
 
 %end
+
+// MARK: - 首页频道与横屏手势
 
 // Prefer the native title when available. Keep the original medium-video key for 精选.
 static NSString *DYYYVideoTabTitle(AWEHPTopTabItemModel *model) {
@@ -3373,6 +3287,8 @@ static BOOL DYYYMediaResolveListFrame(UIView *view, CGRect proposed, CGRect *res
 
 %end
 
+// MARK: - 关注确认与结果提示
+
 // 关注二次确认：弹窗关闭后再触发原逻辑，且不再传入已失效的手势对象。
 static void DYYYRunDeferredFollowConfirm(void (^action)(void)) {
     if (!action) {
@@ -3406,6 +3322,46 @@ static BOOL DYYYAvatarSurroundingHidden(DYYYAvatarSurroundingKind kind) {
     return (hiddenKinds & kind) != 0;
 }
 
+// 头像元素和关注控制器共用作品模型。提示条的来源不同，仍由它自己的入口取作者。
+static AWEUserModel *DYYYFeedFollowAuthor(id source) {
+    if (![source respondsToSelector:@selector(model)]) return nil;
+    id model = [source model];
+    return [model isKindOfClass:NSClassFromString(@"AWEAwemeModel")] ? [model valueForKey:@"author"] : nil;
+}
+
+// 只共用视频页确认框。个人主页使用独立的弹窗、默认文案和防重入逻辑。
+static void DYYYShowFeedFollowConfirm(AWEUserModel *author, dispatch_block_t confirm) {
+    NSString *nickname = @"";
+    NSString *signature = @"";
+    NSString *avatarURL = @"";
+    if ([author respondsToSelector:@selector(nickname)]) {
+        nickname = [author valueForKey:@"nickname"] ?: @"";
+    }
+    if ([author respondsToSelector:@selector(signature)]) {
+        signature = [author valueForKey:@"signature"] ?: @"";
+    }
+    if ([author respondsToSelector:@selector(avatarThumb)]) {
+        AWEURLModel *avatarThumb = [author valueForKey:@"avatarThumb"];
+        if (avatarThumb && avatarThumb.originURLList.count > 0) {
+            avatarURL = avatarThumb.originURLList.firstObject;
+        }
+    }
+
+    NSMutableString *message = [NSMutableString string];
+    if (signature.length > 0) [message appendFormat:@"%@", signature];
+    NSString *title = nickname.length > 0 ? nickname : @"关注确认";
+    [DYYYBottomAlertView showAlertWithTitle:title
+                                    message:message
+                                  avatarURL:avatarURL
+                           cancelButtonText:@"取消"
+                          confirmButtonText:@"关注"
+                               cancelAction:nil
+                                closeAction:nil
+                              confirmAction:^{
+                                  DYYYRunDeferredFollowConfirm(confirm);
+                              }];
+}
+
 %hook AWEPlayInteractionUserAvatarElement
 - (BOOL)shouldShowColorRing {
     return DYYYAvatarSurroundingHidden(DYYYAvatarSurroundingStoryRing) ? NO : %orig;
@@ -3416,124 +3372,26 @@ static BOOL DYYYAvatarSurroundingHidden(DYYYAvatarSurroundingKind kind) {
 }
 
 - (void)onFollowViewClicked:(UITapGestureRecognizer *)gesture {
-    if (DYYYGetBool(@"DYYYFollowTips")) {
-        // 获取用户信息
-        AWEUserModel *author = nil;
-        NSString *nickname = @"";
-        NSString *signature = @"";
-        NSString *avatarURL = @"";
-
-        if ([self respondsToSelector:@selector(model)]) {
-            id model = [self model];
-            if ([model isKindOfClass:NSClassFromString(@"AWEAwemeModel")]) {
-                author = [model valueForKey:@"author"];
-            }
-        }
-
-        if (author) {
-            // 获取昵称
-            if ([author respondsToSelector:@selector(nickname)]) {
-                nickname = [author valueForKey:@"nickname"] ?: @"";
-            }
-
-            // 获取签名
-            if ([author respondsToSelector:@selector(signature)]) {
-                signature = [author valueForKey:@"signature"] ?: @"";
-            }
-
-            // 获取头像URL
-            if ([author respondsToSelector:@selector(avatarThumb)]) {
-                AWEURLModel *avatarThumb = [author valueForKey:@"avatarThumb"];
-                if (avatarThumb && avatarThumb.originURLList.count > 0) {
-                    avatarURL = avatarThumb.originURLList.firstObject;
-                }
-            }
-        }
-
-        NSMutableString *messageContent = [NSMutableString string];
-        if (signature.length > 0) {
-            [messageContent appendFormat:@"%@", signature];
-        }
-
-        NSString *title = nickname.length > 0 ? nickname : @"关注确认";
-
-        [DYYYBottomAlertView showAlertWithTitle:title
-                                        message:messageContent
-                                      avatarURL:avatarURL
-                               cancelButtonText:@"取消"
-                              confirmButtonText:@"关注"
-                                   cancelAction:nil
-                                    closeAction:nil
-                                  confirmAction:^{
-                                    DYYYRunDeferredFollowConfirm(^{
-                                        %orig(nil);
-                                    });
-                                  }];
-    } else {
+    if (!DYYYGetBool(@"DYYYFollowTips")) {
         %orig;
+        return;
     }
+    DYYYShowFeedFollowConfirm(DYYYFeedFollowAuthor(self), ^{
+        %orig(nil);
+    });
 }
 
 %end
 
 %hook AWEPlayInteractionUserAvatarFollowController
 - (void)onFollowViewClicked:(UITapGestureRecognizer *)gesture {
-    if (DYYYGetBool(@"DYYYFollowTips")) {
-        // 获取用户信息
-        AWEUserModel *author = nil;
-        NSString *nickname = @"";
-        NSString *signature = @"";
-        NSString *avatarURL = @"";
-
-        if ([self respondsToSelector:@selector(model)]) {
-            id model = [self model];
-            if ([model isKindOfClass:NSClassFromString(@"AWEAwemeModel")]) {
-                author = [model valueForKey:@"author"];
-            }
-        }
-
-        if (author) {
-            // 获取昵称
-            if ([author respondsToSelector:@selector(nickname)]) {
-                nickname = [author valueForKey:@"nickname"] ?: @"";
-            }
-
-            // 获取签名
-            if ([author respondsToSelector:@selector(signature)]) {
-                signature = [author valueForKey:@"signature"] ?: @"";
-            }
-
-            // 获取头像URL
-            if ([author respondsToSelector:@selector(avatarThumb)]) {
-                AWEURLModel *avatarThumb = [author valueForKey:@"avatarThumb"];
-                if (avatarThumb && avatarThumb.originURLList.count > 0) {
-                    avatarURL = avatarThumb.originURLList.firstObject;
-                }
-            }
-        }
-
-        NSMutableString *messageContent = [NSMutableString string];
-        if (signature.length > 0) {
-            [messageContent appendFormat:@"%@", signature];
-        }
-
-        NSString *title = nickname.length > 0 ? nickname : @"关注确认";
-
-        [DYYYBottomAlertView showAlertWithTitle:title
-                                        message:messageContent
-                                      avatarURL:avatarURL
-                               cancelButtonText:@"取消"
-                              confirmButtonText:@"关注"
-                                   cancelAction:nil
-                                    closeAction:nil
-                                  confirmAction:^{
-                                    DYYYRunDeferredFollowConfirm(^{
-                                        %orig(nil);
-                                    });
-                                  }];
-    } else {
+    if (!DYYYGetBool(@"DYYYFollowTips")) {
         %orig;
+        return;
     }
+    DYYYShowFeedFollowConfirm(DYYYFeedFollowAuthor(self), ^{
+        %orig(nil);
+    });
 }
 
 %end
@@ -3546,7 +3404,7 @@ static BOOL DYYYIsFollowRelationToastText(NSString *text) {
            [text containsString:@"取消关注成功"];
 }
 
-// 统一到视频页「已取消关注」高度：安全区顶部 + 76pt（对齐用户参考图1）
+// 关注和取消关注共用安全区顶部偏移。
 static const CGFloat kDYYYFollowToastTopOffset = 76.0;
 
 static UIWindow *DYYYToastReferenceWindow(void) {
@@ -3740,6 +3598,8 @@ static void DYYYShowProfileFollowGlassConfirm(id user, void (^confirmAction)(voi
     %orig;
 }
 %end
+
+// MARK: - 首页顶栏、弹幕与作品锚点
 
 %hook AWEFeedTopBarContainer
 - (void)didMoveToSuperview {
@@ -3966,7 +3826,7 @@ static void DYYYSyncHiddenFeedAnchorArrangedView(UIView *inner);
         self.hidden = originalHidden ? originalHidden.boolValue : NO;
     }
 
-    // 定位/特效锚点未必是左侧栏的直接子项，这里补一次跟随昵称的缩放与 Y 轴
+    // 定位和特效锚点未必是左侧栏的直接子项，在互动层内跟随昵称缩放与纵向偏移。
     UIViewController *anchorViewController = [DYYYUtils firstAvailableViewControllerFromView:self];
     if ([anchorViewController isKindOfClass:%c(AWEPlayInteractionViewController)]) {
         DYYYApplyPlayInteractionElementLayout(self, @"AWEPlayInteractionAnchorElement");
@@ -3993,6 +3853,8 @@ static void DYYYSyncHiddenFeedAnchorArrangedView(UIView *inner);
 }
 
 %end
+
+// MARK: - 双指长按设置入口
 
 %group DYYYSettingsGesture
 
@@ -4067,6 +3929,8 @@ static void DYYYSyncHiddenFeedAnchorArrangedView(UIView *inner);
 %end
 
 %end
+
+// MARK: - 收藏按钮、标签与复用恢复
 
 static BOOL DYYYFeedVideoCollectButtonHideEnabled(void) {
     return DYYYGetBoolCached(@"DYYYHideCollectButton");
@@ -4148,8 +4012,7 @@ static void DYYYMarkFeedVideoCollectButtonLayerHidden(CALayer *layer) {
     }
 }
 
-// CALayer 的各个 setter 属于渲染最热路径，而关联对象查询需要经过 runtime 全局表。
-// 先判定开关（命中缓存后近乎零开销），关闭时直接短路，避免无谓的关联对象查找。
+// 图层写入频繁，关闭状态先检查缓存开关，跳过运行时关联对象查询。
 static BOOL DYYYShouldForceHideFeedVideoCollectButtonLayer(CALayer *layer) {
     return layer && DYYYFeedVideoCollectButtonHideEnabled() && objc_getAssociatedObject(layer, &kDYYYFeedVideoCollectButtonHiddenLayerKey);
 }
@@ -4353,7 +4216,7 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
                 nameString = func(self, @selector(imageNameString));
             }
         }
-	}
+    }
 
     BOOL isCollectButton = DYYYIsFeedVideoCollectButton(self) || DYYYFeedVideoCollectKeywordMatches(nameString);
     if (isCollectButton && DYYYFeedVideoCollectButtonHideEnabled() &&
@@ -4370,7 +4233,7 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
         if (customImage) {
             imageToApply = customImage;
         }
-	}
+    }
 
     %orig(imageToApply);
     if (isCollectButton) {
@@ -4487,6 +4350,8 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
 
 %end
 
+// MARK: - 左侧信息区的缩放与防重叠
+
 static CGFloat DYYYGetUserVerticalOffsetY(NSString *key) {
     NSString *value = [[NSUserDefaults standardUserDefaults] objectForKey:key];
     if (value.length == 0) {
@@ -4561,8 +4426,7 @@ static UIView *DYYYRawElementViewFromElement(id element) {
     return elementView;
 }
 
-// transform 的写入必须脱离当前动画上下文，否则锚点展开等动画会把 1.0 -> scale 的变化插值出来，
-// 表现为特效临时由大变小、以及昵称/文案/属地跟着轻微膨胀一下
+// 缩放不参与锚点展开动画，避免昵称、文案和属地跟随父视图短暂放大。
 static void DYYYSetViewTransformWithoutAnimation(UIView *view, CGAffineTransform transform) {
     if (!view || CGAffineTransformEqualToTransform(view.transform, transform)) {
         return;
@@ -4610,7 +4474,7 @@ static BOOL DYYYIsDanmakuElementClassName(NSString *elementClassName) {
     return [elementClassName isEqualToString:@"AWEPlayInteractionDanmakuElement"];
 }
 
-// 仅识别明确的左侧昵称附属块；禁止过宽模糊匹配，避免误伤其它元素导致乱飞
+// 只匹配已知的昵称附属元素，避免移动其他区域的控件。
 static BOOL DYYYIsAnchorElementClassName(NSString *elementClassName) {
     if (elementClassName.length == 0) {
         return NO;
@@ -4795,8 +4659,7 @@ static UIView *DYYYFindParentElementStackView(UIView *view) {
 static NSString *DYYYReportedElementClassName(UIView *view);
 static NSString *DYYYLeftStackElementClassNameForSubview(UIView *sub);
 
-// 截断相邻两项的相对偏移，使缩放后的可视区域不重叠（不额外外推，只削弱相向侵占）
-// minGap：基础 1pt 间隙，随属地缩放变为 1*属地缩放（如 0.8 → 0.8pt）
+// 只减小相向偏移，防止相邻元素重叠。最小间距随属地缩放比例变化。
 static void DYYYClampAdjacentVerticalPair(CGFloat upperMinY, CGFloat upperMaxY, CGFloat upperScale, CGFloat *upperOffset,
                                           CGFloat lowerMinY, CGFloat lowerMaxY, CGFloat lowerScale, CGFloat *lowerOffset,
                                           CGFloat minGap) {
@@ -5037,8 +4900,7 @@ static UIView *DYYYFindNicknameArrangedViewInStack(UIView *stackView) {
     return nil;
 }
 
-// 以昵称左上角为组缩放原点：相对位移 * scale → 间距变为默认间距*scale。
-// 宽条（拍同款等）也必须做纵向组缩放；仅横向补偿对小块收紧并加硬帽。
+// 以昵称左上角为缩放原点。宽条也跟随纵向缩放，横向补偿则按元素宽度限幅。
 static void DYYYNicknameFollowGroupTransform(UIView *followView, UIView *nicknameView, CGFloat scale, CGFloat nicknameVerticalOffset,
                                              CGFloat *outExtraTx, CGFloat *outVerticalOffset) {
     if (outExtraTx) {
@@ -5596,7 +5458,6 @@ static double DYYYFullscreenProgressSliderYOffset(double nativeOffset, int fullS
 
 %end
 
-
 %hook AWEDProgressCoreContainer
 
 - (void)updateProgressSliderWithTime:(CGFloat)arg1 totalDuration:(CGFloat)arg2 {
@@ -5614,15 +5475,9 @@ static double DYYYFullscreenProgressSliderYOffset(double nativeOffset, int fullS
 
 %end
 
-%hook AWEPlayInteractionDescriptionScrollView
+// MARK: - 文案交互与信息区元素
 
-- (void)layoutSubviews {
-    %orig;
-}
-
-%end
-
-// 对新版文案的偏移（33.0以上）
+// 文案标签与长按复制
 %hook AWEPlayInteractionDescriptionLabel
 
 static char kLongPressGestureKey;
@@ -5652,7 +5507,7 @@ static NSString *const kDYYYLongPressCopyEnabledKey = @"DYYYLongPressCopyTextEna
         [self addGestureRecognizer:highPriorityLongPress];
 
         UIView *currentView = self;
-        // v492: 限制父视图遍历深度
+        // 限制祖先查找范围，避免手势依赖扩展到无关容器。
         int guard = 0;
         while (currentView.superview && guard++ < 50) {
             currentView = currentView.superview;
@@ -5694,10 +5549,6 @@ static NSString *const kDYYYLongPressCopyEnabledKey = @"DYYYLongPressCopyTextEna
             [DYYYToast showSuccessToastWithMessage:@"视频文案已复制"];
         }
     }
-}
-
-- (void)layoutSubviews {
-    %orig;
 }
 
 %end
@@ -5795,7 +5646,6 @@ static NSString *const kDYYYLongPressCopyEnabledKey = @"DYYYLongPressCopyTextEna
 }
 
 %end
-
 
 %end
 
@@ -5937,7 +5787,6 @@ static void DYYYStartHideFeedAnchorHookInstaller(void) {
 
 %end
 
-
 %hook AWENormalModeTabBarGeneralPlusButton
 - (void)setImage:(UIImage *)image forState:(UIControlState)state {
     UIImage *imageToApply = image;
@@ -5994,6 +5843,8 @@ static void DYYYStartHideFeedAnchorHookInstaller(void) {
 %end
 
 %end
+
+// MARK: - 应用内通知与操作面板
 
 // 应用内推送毛玻璃效果
 %hook AWEInnerNotificationWindow
@@ -6123,7 +5974,7 @@ static void DYYYStartHideFeedAnchorHookInstaller(void) {
 
         [DYYYUtils applyBlurEffectToView:self.containerView transparency:userTransparency blurViewTag:9999];
         [DYYYUtils clearBackgroundRecursivelyInView:self.containerView];
-        // 调用新的通用方法设置文本颜色，这里没有排除需求，所以传入 nil Block
+        // 弹窗内的文字共用同一颜色，不排除子视图。
         [DYYYUtils applyTextColorRecursively:[UIColor whiteColor] inView:self.containerView shouldExcludeViewBlock:nil];
     }
 }
@@ -6294,6 +6145,8 @@ static void DYYYStartHideFeedAnchorHookInstaller(void) {
 
 %end
 
+// MARK: - 直播清晰度
+
 // 调整直播默认清晰度功能
 static NSArray<NSString *> *dyyy_qualityRank = nil;
 
@@ -6404,46 +6257,38 @@ static NSArray<NSString *> *dyyy_qualityRank = nil;
 
 %end
 
-// 强制启用新版抖音长按 UI（现代风）
+// MARK: - 新版长按面板样式
+
 %hook AWELongPressPanelDataManager
 + (BOOL)enableModernLongPressPanelConfigWithSceneIdentifier:(id)arg1 {
     return DYYYGetBool(@"DYYYEnableModernPanel");
 }
 %end
 
+// 两个入口使用同一套样式规则。主设置页会同步玻璃和深色开关；
+// 旧配置或单独改动只打开一项时，交给该入口的原生实现，不猜测样式编号。
+static BOOL DYYYResolveModernPanelStyle(NSUInteger *style) {
+    if (!DYYYGetBool(@"DYYYEnableModernPanel")) return NO;
+    BOOL blur = DYYYGetBool(@"DYYYLongPressPanelBlur");
+    BOOL dark = DYYYGetBool(@"DYYYLongPressPanelDark");
+    if (blur != dark) return NO;
+    *style = (dark || [DYYYUtils isDarkMode]) ? 1 : 2;
+    return YES;
+}
+
 %hook AWELongPressPanelABSettings
 + (NSUInteger)modernLongPressPanelStyleMode {
-    if (!DYYYGetBool(@"DYYYEnableModernPanel")) {
-        return %orig;
-    }
-
-    BOOL forceBlur = DYYYGetBool(@"DYYYLongPressPanelBlur");
-    BOOL forceDark = DYYYGetBool(@"DYYYLongPressPanelDark");
-
-    if (forceBlur && forceDark) {
-        return 1;
-    } else if (!forceBlur && !forceDark) {
-        BOOL isDarkMode = [DYYYUtils isDarkMode];
-        return isDarkMode ? 1 : 2;
-    }
+    NSUInteger style;
+    if (DYYYResolveModernPanelStyle(&style)) return style;
+    return %orig;
 }
 %end
 
 %hook AWEModernLongPressPanelUIConfig
 + (NSUInteger)modernLongPressPanelStyleMode {
-    if (!DYYYGetBool(@"DYYYEnableModernPanel")) {
-        return %orig;
-    }
-
-    BOOL forceBlur = DYYYGetBool(@"DYYYLongPressPanelBlur");
-    BOOL forceDark = DYYYGetBool(@"DYYYLongPressPanelDark");
-
-    if (forceBlur && forceDark) {
-        return 1;
-    } else if (!forceBlur && !forceDark) {
-        BOOL isDarkMode = [DYYYUtils isDarkMode];
-        return isDarkMode ? 1 : 2;
-    }
+    NSUInteger style;
+    if (DYYYResolveModernPanelStyle(&style)) return style;
+    return %orig;
 }
 %end
 
@@ -6471,21 +6316,6 @@ static void DYYYScanTabBarHeightViews(UIView *v, int d) {
     }
 }
 
-// v529: 类转储 AWEAwemeDetailTableViewController.h 里有这两个成员，
-// 但项目内的 AwemeHeaders.h 来自较早的转储，没有收录，这里补声明。
-@interface AWEAwemeDetailTableViewController (DYYYModernFullScreen)
-@property (nonatomic, assign) BOOL isModernFullScreen;
-- (void)changeModernFullScreen:(BOOL)fullScreen;
-@end
-
-// 类转储里有、项目头文件未收录的入口字段
-@interface AWEAwemeDetailTableViewController (DYYYEntryInfo)
-@property (nonatomic, copy) NSString *referString;
-@property (nonatomic, copy) NSString *enterFrom;
-@property (nonatomic, copy) NSString * previousPage;
-@end
-
-
 %hook AWEFeedModuleService
 
 // 分页底部预留只跟随全屏设置，不再取决于自动播放是否开启。
@@ -6504,6 +6334,8 @@ static void DYYYScanTabBarHeightViews(UIView *v, int d) {
     return %orig;
 }
 %end
+
+// MARK: - 长按调速与锁速
 
 static char kDYYYLongPressVerticalActiveKey;
 static char kDYYYLongPressVerticalInitialYKey;
@@ -7153,7 +6985,7 @@ static void DYYYAttachAvatarPreviewSaveLongPress(id controller) {
         alert.popoverPresentationController.sourceRect = CGRectMake(location.x, location.y, 1.0, 1.0);
     }
 
-    // v492: 防止 presentedViewController 死循环导致主线程卡死
+    // 限制弹窗查找深度，防止异常展示链形成循环。
     UIViewController *presentingController = (UIViewController *)self;
     int guard = 0;
     while (presentingController.presentedViewController && guard++ < 20) {
@@ -7162,6 +6994,8 @@ static void DYYYAttachAvatarPreviewSaveLongPress(id controller) {
     [presentingController presentViewController:alert animated:YES completion:nil];
 }
 %end
+
+// MARK: - 评论图片和表情菜单
 
 %hook AWECommentMediaDownloadConfigLivePhoto
 
@@ -7618,6 +7452,8 @@ static NSArray *DYYYIMMenuItemsByAddingDownloadAction(NSArray *menuItems, id cel
     %orig(hidden);
 }
 %end
+
+// MARK: - 头像及关注提示
 
 static id DYYYAvatarObjectForSelector(id object, SEL selector) {
     if (!object || !selector || ![object respondsToSelector:selector]) {
@@ -8089,18 +7925,18 @@ static void DYYYApplyAvatarFollowPromptSettingsWithRetry(id owner) {
     dispatch_async(dispatch_get_main_queue(), ^{
         id target = weakTarget;
         if (!target) return;
-        // v487: 页面销毁时立即停止后续操作，避免死锁和野指针
+        // 异步执行时目标可能已离窗。
         if ([target isKindOfClass:[UIView class]] && !((UIView *)target).window) return;
         if ([target isKindOfClass:[UIViewController class]] && !((UIViewController *)target).view.window) return;
-        
+
         DYYYApplyAvatarFollowPromptSettingsSafely(target);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             id target2 = weakTarget;
             if (!target2) return;
-            // v487: 延迟后再次校验状态
+            // 第二次执行前重新检查窗口。
             if ([target2 isKindOfClass:[UIView class]] && !((UIView *)target2).window) return;
             if ([target2 isKindOfClass:[UIViewController class]] && !((UIViewController *)target2).view.window) return;
-            
+
             DYYYApplyAvatarFollowPromptSettingsSafely(target2);
             objc_setAssociatedObject(target2, &kDYYYAvatarFollowDeferredApplyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         });
@@ -8192,6 +8028,8 @@ static void DYYYApplyAvatarFollowPromptSettingsWithRetry(id owner) {
 }
 
 %end
+
+// MARK: - 评论搜索与标题栏占位
 
 static char kDYYYCommentSearchAnchorManagedHiddenKey;
 static char kDYYYCommentSearchAnchorPreviousHiddenKey;
@@ -8710,7 +8548,6 @@ static BOOL DYYYShouldCollapseCommentHeaderModel(id model) {
 
 %end
 
-
 %hook UIButton
 
 - (void)layoutSubviews {
@@ -8762,6 +8599,8 @@ static BOOL DYYYShouldCollapseCommentHeaderModel(id model) {
 }
 
 %end
+
+// MARK: - 直播发现与信息流提示
 
 static BOOL DYYYLiveDiscoveryHideEnabled(void) {
     return DYYYGetBool(@"DYYYHideLiveDiscovery");
@@ -9110,6 +8949,8 @@ static void DYYYHideDouYinSelectAppGuideViews(id owner) {
     return NO;
 }
 %end
+
+// MARK: - 直播时长浮层
 
 static const void *kDYYYLiveDurationViewKey = &kDYYYLiveDurationViewKey;
 static const void *kDYYYLiveDurationTimerKey = &kDYYYLiveDurationTimerKey;
@@ -9723,6 +9564,8 @@ static void DYYYLiveDurationInstallFromInnerFeedCell(id cell) {
     }
 }
 
+// MARK: - 直播间生命周期与清屏
+
 %hook AWELiveAudienceContainerController
 
 - (id)initWithRoomModel:(id)roomModel {
@@ -9819,12 +9662,6 @@ static void DYYYLiveDurationInstallFromInnerFeedCell(id cell) {
     %orig;
 }
 
-- (void)dealloc {
-    // v486: 移除 dealloc 里的 DYYYLiveDurationRemoveFromView(viewController.view)，
-    // 避免页面销毁时访问已释放的 view 导致野指针崩溃。
-    %orig;
-}
-
 %end
 
 %hook AWELiveAudienceViewController
@@ -9858,11 +9695,6 @@ static void DYYYLiveDurationInstallFromInnerFeedCell(id cell) {
     if ([viewController isKindOfClass:[UIViewController class]]) {
         DYYYLiveDurationRemoveFromView(viewController.view);
     }
-    %orig;
-}
-
-- (void)dealloc {
-    // v486: 同上，移除 dealloc 里的视图操作。
     %orig;
 }
 
@@ -9995,11 +9827,9 @@ static void DYYYLiveDurationInstallFromInnerFeedCell(id cell) {
     %orig;
 }
 
-- (void)dealloc {
-    // v486: 移除 dealloc 里的 self.view 访问，避免崩溃。
-    %orig;
-}
 %end
+
+// MARK: - 热点、搜索与直播入口
 
 // 热点状态栏
 %hook AWEAwemeHotSpotTableViewController
@@ -10116,7 +9946,7 @@ static void DYYYLiveDurationInstallFromInnerFeedCell(id cell) {
 
 - (void)layoutSubviews {
     %orig;
-    // v426: 安全重写，直接隐藏自己，不再遍历子视图存野指针
+    // 只处理滑条本身，不保留子视图引用。
     if (DYYYGetBool(@"DYYYHideStoryProgressSlide")) {
         self.hidden = YES;
     } else {
@@ -10409,7 +10239,7 @@ static NSHashTable *processedParentViews = nil;
             [processedParentViews addObject:parentView];
         }
 
-        UIView *grandparentView = parentView.superview; // 爷爷视图
+        UIView *grandparentView = parentView.superview;
 
         if (grandparentView) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -10420,7 +10250,7 @@ static NSHashTable *processedParentViews = nil;
 
               [parentView removeFromSuperview];
 
-              // 强制刷新爷爷视图布局
+              // 移除父视图后立即收回外层容器的排列空间。
               [grandparentView setNeedsLayout];
               [grandparentView layoutIfNeeded];
             });
@@ -10454,7 +10284,8 @@ static NSHashTable *processedParentViews = nil;
 
 %end
 
-// 隐藏自己无公开作品的视图
+// MARK: - 个人主页空态与发布引导
+
 static void DYYYHideProfilePostGuideView(UIView *view) {
     if (!view) {
         return;
@@ -10638,6 +10469,8 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 }
 %end
 
+// MARK: - 直播入口与直播间装饰
+
 // 隐藏关注直播顶端的直播视图
 %hook AWENewLiveSkylightViewController
 
@@ -10662,20 +10495,20 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 %hook AWELiveSkylightViewModel
 
 - (id)dataSource {
-	BOOL DYYYHideConcernCapsuleView = DYYYGetBool(@"DYYYHideConcernCapsuleView");
-	if (DYYYHideConcernCapsuleView) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideConcernCapsuleView = DYYYGetBool(@"DYYYHideConcernCapsuleView");
+    if (DYYYHideConcernCapsuleView) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setDataSource:(id)dataSource {
-	BOOL DYYYHideConcernCapsuleView = DYYYGetBool(@"DYYYHideConcernCapsuleView");
-	if (DYYYHideConcernCapsuleView) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideConcernCapsuleView = DYYYGetBool(@"DYYYHideConcernCapsuleView");
+    if (DYYYHideConcernCapsuleView) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -10715,19 +10548,19 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 // 屏蔽模板按钮组件（底部互动）- hook button 方法返回 nil
 %hook AWEPlayInteractionTemplateButton
 - (id)button {
-	BOOL DYYYHideBottomInteraction = DYYYGetBool(@"DYYYHideBottomInteraction");
-	if (DYYYHideBottomInteraction) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideBottomInteraction = DYYYGetBool(@"DYYYHideBottomInteraction");
+    if (DYYYHideBottomInteraction) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setButton:(id)button {
-	BOOL DYYYHideBottomInteraction = DYYYGetBool(@"DYYYHideBottomInteraction");
-	if (DYYYHideBottomInteraction) {
-		return;  // 不设置按钮
-	}
-	%orig;
+    BOOL DYYYHideBottomInteraction = DYYYGetBool(@"DYYYHideBottomInteraction");
+    if (DYYYHideBottomInteraction) {
+        return;  // 不设置按钮
+    }
+    %orig;
 }
 %end
 
@@ -11168,7 +11001,7 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 }
 %end
 
-// 会员进场特效: 高版本启用swift类名
+// 新版直播间使用 Swift 实现的会员进场特效。
 %hook _TtC18IESLiveRevenueImpl32IESLiveSwiftDynamicUserEnterView
 - (void)layoutSubviews {
     if (DYYYGetBool(@"DYYYHideLivePopup")) {
@@ -11199,7 +11032,7 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 }
 %end
 
-// 特殊视频进场特效:高版本启用swift类名
+// 新版直播间使用 Swift 实现的视频进场特效。
 %hook _TtC18IESLiveRevenueImpl35IESLiveSwiftVideoLayerUserEnterView
 - (void)layoutSubviews {
     if (DYYYGetBool(@"DYYYHideLivePopup")) {
@@ -11241,25 +11074,21 @@ static void DYYYHideProfilePostGuideView(UIView *view) {
 }
 %end
 
-// 数据源 getter 会在详情/合集滚动枚举期间被频繁读取；过滤只能发生在写入边界，
-// 不能在 getter 内原地修改宿主持有的 NSMutableArray，否则会触发快速枚举突变异常。
+// MARK: - 列表写入与同城时间过滤
 
-// 数值类设置统一读法：兼容 NSNumber 与文本输入存进去的 NSString。
+// 只在写入边界过滤，避免在宿主枚举数据源时修改原数组。
+// 兼容数值设置和文本框保存的数字字符串。
 static NSInteger DYYYIntegerSetting(NSString *key) {
     id value = [[NSUserDefaults standardUserDefaults] objectForKey:key];
     return [value respondsToSelector:@selector(integerValue)] ? [value integerValue] : 0;
 }
 
 static NSArray *DYYYNearbyFilterByTime(NSArray *arr, id host) {
-    // v768: 文本输入框保存的是 NSString，而 integerForKey: 只认 NSNumber（存字符串时恒返回 0），
-    // 所以「填 1」一直等于没填。统一改成取对象再转整数。
     NSInteger nearbyDays = DYYYIntegerSetting(@"DYYYNearbyFilterTimeLimit");
-    NSString *hostNameForLog = host ? NSStringFromClass([host class]) : @"nil";
     if (nearbyDays <= 0 || arr.count == 0) return arr;
     NSString *hostName = host ? NSStringFromClass([host class]) : @"";
     if (![hostName isEqualToString:@"AWENewNearbyListDataController"]) return arr;
-    // 自然日口径：从今天 00:00 往前推 (nearbyDays-1) 天的 00:00 起算
-    // nearbyDays=1 → 今天 00:00 后；=2 → 昨天 00:00 后（今天+昨天）
+    // 以本地自然日为界：1 代表今天，2 代表从昨天零点至今。
     NSCalendar *cal = [NSCalendar currentCalendar];
     NSDate *startOfToday = [cal startOfDayForDate:[NSDate date]];
     NSDate *cutoffDate = [cal dateByAddingUnit:NSCalendarUnitDay value:-(nearbyDays - 1) toDate:startOfToday options:0];
@@ -11290,7 +11119,7 @@ static NSArray *DYYYNearbyFilterByTime(NSArray *arr, id host) {
         %orig(dataSource);
         return;
     }
-    // 同城：保持原长，避免宿主 currentIndex 越界回退第一个；过滤交给 setFilteredDataSource:
+    // 同城主数据源保持原长度，避免已有索引失效；只在过滤阶段筛选作品。
     NSString *dsClass = NSStringFromClass([self class]);
     if ([dsClass isEqualToString:@"AWENewNearbyListDataController"]) {
         %orig(dataSource);
@@ -11314,25 +11143,7 @@ static NSArray *DYYYNearbyFilterByTime(NSArray *arr, id host) {
 
 %end
 
-// v769: 展示层探针——记录每个 cell 绑定的作品时间，判断"屏幕上看到的"是否就是要过滤的那批。
-// v772: 同城表读的是 dataSource，直接缩短它会触发 currentIndex 越界（v770 已验证回退第一条）。
-// 正确入口是数据控制器自己的模型过滤步骤 __filterAwemeModels:（41.1 头文件有声明）：
-// 它返回的数组就是后续 p_generateFeedListWithAwemes: 的输入，长度从头就是对的。
-// v773: 图文/动图适配层在「首次显示」时用的是旧状态，内部媒体容器保持原始比例
-// （实测 393×294.75、y=278.6 → 上下黑边、文案被压到底部）；滑走再滑回来就正常，
-// 说明原生只需再跑一次 layout。所以这里不碰任何 frame，只在“内容没铺满”时补一次布局。
-static BOOL DYYYViewUnderfills(UIView *view, int depth) {
-    if (depth > 4) return NO;
-    for (UIView *child in view.subviews) {
-        if (fabs(child.bounds.size.width - view.bounds.size.width) <= 1.0 &&
-            child.bounds.size.height > 1.0 &&
-            child.bounds.size.height < view.bounds.size.height * 0.8) {
-            return YES;
-        }
-        if (DYYYViewUnderfills(child, depth + 1)) return YES;
-    }
-    return NO;
-}
+// 在生成同城列表前处理模型，避免事后缩短主数据源。
 
 %hook AWENewNearbyListDataController
 
@@ -11353,7 +11164,6 @@ static BOOL DYYYViewUnderfills(UIView *view, int depth) {
 }
 
 %end
-
 
 %hook AWEMixVideoListDataController
 
@@ -11409,6 +11219,8 @@ static BOOL DYYYAwemeModelIsFamiliarItem(AWEAwemeModel *aweme) {
 static BOOL DYYYAwemeModelIsAIInteraction(AWEAwemeModel *aweme) {
     return [aweme respondsToSelector:@selector(awemeType)] && aweme.awemeType == 162;
 }
+
+// MARK: - 推荐流过滤配置与模型转换
 
 @interface DYYYRecommendationFilterConfig : NSObject
 @property(nonatomic) NSUInteger generation;
@@ -11699,12 +11511,12 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
         BOOL isRecommendFeed = DYYYAwemeModelIsRecommendFeed(m);
         BOOL isLiveAweme = DYYYAwemeModelHasLiveSignal(m);
 
-        // 1. 广告过滤：合集、搜索内流、分页追加等旁路也会进入此共享转换。
+        // 广告过滤也覆盖合集、搜索和追加分页。
         if (config.noAds && [DYYYUtils isAdvertisementAwemeModel:m]) {
             continue;
         }
 
-        // 2. 直播过滤：当前路径是推荐流转换，全部过滤同样覆盖这里。
+        // 未被过滤的直播直接保留，不参与后面的普通作品规则。
         if ((config.skipAllLive || config.skipLive) && isLiveAweme) {
             continue;
         }
@@ -11714,7 +11526,7 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
             continue;
         }
 
-        // 2.1 图文模式过滤逻辑（推荐页）
+        // 以下图文、图集、朋友、音乐、AI 互动及作者规则只适用于推荐页。
         if (config.skipPhotoText &&
             [m respondsToSelector:@selector(isNewTextMode)] &&
             m.isNewTextMode &&
@@ -11722,7 +11534,6 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
             continue;
         }
 
-        // 2.2 图集过滤逻辑（推荐页）
         if (config.skipPhoto &&
             [m respondsToSelector:@selector(awemeType)] &&
             m.awemeType == 68 &&
@@ -11730,14 +11541,13 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
             continue;
         }
 
-        // 2.3 朋友作品过滤逻辑（推荐页）：仅使用宿主原生 isFamiliarItem 标记。
+        // 朋友作品以宿主的 isFamiliarItem 标记为准。
         if (config.skipFriendsVideo &&
             isRecommendFeed &&
             DYYYAwemeModelIsFamiliarItem(m)) {
             continue;
         }
 
-        // 2.4 音乐过滤逻辑（推荐页）
         if (config.skipMusic &&
             isRecommendFeed &&
             [m respondsToSelector:@selector(musicCard)] &&
@@ -11745,21 +11555,19 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
             continue;
         }
 
-        // 2.5 AI 互动过滤逻辑（推荐页）：仅接受宿主 awemeType == 162 的明确类型。
+        // AI 互动只认明确的作品类型，不按文案猜测。
         if (config.skipAIInteraction &&
             isRecommendFeed &&
             DYYYAwemeModelIsAIInteraction(m)) {
             continue;
         }
 
-        // 2.6 用户过滤：只在推荐页生效。数组转换阶段模型已完整初始化，
-        // referString 可靠，可准确判断是否为推荐流（homepage_hot）。
-        // 优先匹配稳定 userID，并保留旧版 shortID 配置兼容。
+        // 作者优先匹配稳定的 userID，同时兼容旧版 shortID。
         if (isRecommendFeed && DYYYRecommendationFilterMatchesAuthor(config, m.author)) {
             continue;
         }
 
-        // 3. 时间限制过滤
+        // 兼容秒和毫秒时间戳；缺少有效时间时放行。
         if (config.daysThreshold > 0 && [m respondsToSelector:@selector(createTime)]) {
             NSTimeInterval vTs = [m.createTime doubleValue];
             if (vTs > 1e12) {
@@ -11771,7 +11579,7 @@ static BOOL DYYYStringContainsAnyFilterToken(NSString *value, NSArray<NSString *
             }
         }
 
-        // 5. 低赞过滤：字段缺失时放行；可解析到数值时严格按阈值过滤。
+        // 缺少点赞数时放行，不将未知数值当作零。
         if (config.minLikesThreshold > 0) {
             NSNumber *diggCountValue = [self dyyy_resolvedDiggCountForAweme:m];
             if (diggCountValue && diggCountValue.integerValue < config.minLikesThreshold) {
@@ -11861,128 +11669,129 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
            shouldFilterUser;
 }
 
+// MARK: - 作品模型与关联入口
+
 %hook AWEAwemeModel
 
 - (id)anchorInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setAnchorInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)anchorList {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setAnchorList:(id)list {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)anchorNormalInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setAnchorNormalInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)doubleColumnAnchorNormalInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setDoubleColumnAnchorNormalInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)localLifeAnchorInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setLocalLifeAnchorInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)nearbyFeedDualAnchorInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setNearbyFeedDualAnchorInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)minorAnchorInfo {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setMinorAnchorInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)commonAnchor {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setCommonAnchor:(id)anchor {
-	if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFeedAnchorContainer")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
-
 
 - (id)initWithDictionary:(id)arg1 error:(id *)arg2 {
     id orig = %orig;
@@ -12002,22 +11811,6 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
         }
     }
     return orig;
-}
-
-- (void)setVideo:(AWEVideoModel *)video {
-    %orig(video);
-}
-
-- (AWEVideoModel *)video {
-    return %orig;
-}
-
-- (void)setAlbumImages:(NSArray<AWEImageAlbumImageModel *> *)albumImages {
-    %orig;
-}
-
-- (NSArray<AWEImageAlbumImageModel *> *)albumImages {
-    return %orig;
 }
 
 - (BOOL)dyyy_shouldExcludeFromGlobalHDRFilter {
@@ -12049,17 +11842,15 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 }
 
 - (void)setEcommerceBelowLabel:(id)label {
-	if (DYYYGetBool(@"DYYYHideHisShop")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideHisShop")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (void)setDescriptionString:(NSString *)desc {
-    // 注意：这里必须守住 nil / 非字符串。
-    // 以前直接把 desc 丢给 NSRegularExpression，作品没有文案时 desc 为 nil，
-    // 正则内部抛 NSInvalidArgumentException，主线程未捕获直接 abort（真机崩溃日志已确认）。
+    // 作品可能没有文案。仅对非空字符串做正则替换，避免传入 nil。
     NSString *labelStyle = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYLabelStyle"];
     BOOL hideLabel = [labelStyle isEqualToString:@"文案标签隐藏"];
     if (hideLabel && [desc isKindOfClass:[NSString class]] && desc.length > 0) {
@@ -12118,277 +11909,267 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 
 //屏蔽章节要点数据
 - (NSArray *)chapterList {
-	BOOL hideChapterList = DYYYGetBool(@"DYYYHideChapterProgress");
-	if (hideChapterList) {
-		return @[]; // 返回空数组
-	}
-	return %orig;
+    BOOL hideChapterList = DYYYGetBool(@"DYYYHideChapterProgress");
+    if (hideChapterList) {
+        return @[]; // 返回空数组
+    }
+    return %orig;
 }
 
 // 屏蔽共创数据
 - (id)acceptedCoCreators {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return @[]; // 永远为空
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return @[]; // 永远为空
+    }
+    return %orig;
 }
 
 - (id)unAcceptedCoCreators {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return @[];
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return @[];
+    }
+    return %orig;
 }
 
 - (NSInteger)acceptedCoCreatorsNums {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return 0;
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return 0;
+    }
+    return %orig;
 }
 
 - (id)awe_coCreatorPoster {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (id)awe_coCreatorFromAuthor {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (id)awe_userModelWithCoCreator:(id)creator {
-	BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
-	if (DYYYHideGongChuang) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideGongChuang = DYYYGetBool(@"DYYYHideGongChuang");
+    if (DYYYHideGongChuang) {
+        return nil;
+    }
+    return %orig;
 }
 
 // 屏蔽相关视频推荐
 - (id)relatedVideoExtra {
-	BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
-	if (DYYYHideBottomRelated) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
+    if (DYYYHideBottomRelated) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (id)relatedVideo {
-	BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
-	if (DYYYHideBottomRelated) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
+    if (DYYYHideBottomRelated) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (id)playletRelatedVideoInfoModel {
-	BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
-	if (DYYYHideBottomRelated) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideBottomRelated = DYYYGetBool(@"DYYYHideBottomRelated");
+    if (DYYYHideBottomRelated) {
+        return nil;
+    }
+    return %orig;
 }
 
 // 屏蔽评论搜索锚点
 - (id)commonSearchAnchor {
-	BOOL DYYYHideCommentLongPressSearch = DYYYGetBool(@"DYYYHideCommentLongPressSearch");
-	if (DYYYHideCommentLongPressSearch) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideCommentLongPressSearch = DYYYGetBool(@"DYYYHideCommentLongPressSearch");
+    if (DYYYHideCommentLongPressSearch) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setCommonSearchAnchor:(id)arg {
-	BOOL DYYYHideCommentLongPressSearch = DYYYGetBool(@"DYYYHideCommentLongPressSearch");
-	if (DYYYHideCommentLongPressSearch) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideCommentLongPressSearch = DYYYGetBool(@"DYYYHideCommentLongPressSearch");
+    if (DYYYHideCommentLongPressSearch) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 // 屏蔽汽水音乐锚点
 - (id)relatedMusicAnchor {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setRelatedMusicAnchor:(id)anchor {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 // 屏蔽底栏热点
 - (id)hotSpotRawData {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setHotSpotRawData:(id)data {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)hotSpotListModel {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setHotSpotListModel:(id)model {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (NSString *)templateBarsString {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (void)setTemplateBarsString:(NSString *)string {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		%orig(@"");
-		return;
-	}
-	%orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        %orig(@"");
+        return;
+    }
+    %orig;
 }
 
 // 屏蔽底部合集
 - (id)mixInfo {
-	if (DYYYShouldHideTemplateVideoForAweme(self)) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYShouldHideTemplateVideoForAweme(self)) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setMixInfo:(id)info {
-	if (DYYYShouldHideTemplateVideoForAweme(self)) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYShouldHideTemplateVideoForAweme(self)) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 // 屏蔽短剧信息（只对推荐页生效）
 - (id)playletInfoModel {
-	BOOL DYYYHideTemplatePlaylet = DYYYGetBool(@"DYYYHideTemplatePlaylet");
-	if (DYYYHideTemplatePlaylet && [self.referString isEqualToString:@"homepage_hot"]) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideTemplatePlaylet = DYYYGetBool(@"DYYYHideTemplatePlaylet");
+    if (DYYYHideTemplatePlaylet && [self.referString isEqualToString:@"homepage_hot"]) {
+        return nil;
+    }
+    return %orig;
 }
 
 // 屏蔽作者声明及风险提示
 - (id)riskInfoModel {
-	BOOL DYYYHideAntiAddictedNotice = DYYYGetBool(@"DYYYHideAntiAddictedNotice");
-	if (DYYYHideAntiAddictedNotice) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideAntiAddictedNotice = DYYYGetBool(@"DYYYHideAntiAddictedNotice");
+    if (DYYYHideAntiAddictedNotice) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setRiskInfoModel:(id)model {
-	BOOL DYYYHideAntiAddictedNotice = DYYYGetBool(@"DYYYHideAntiAddictedNotice");
-	if (DYYYHideAntiAddictedNotice) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideAntiAddictedNotice = DYYYGetBool(@"DYYYHideAntiAddictedNotice");
+    if (DYYYHideAntiAddictedNotice) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 %end
 
-//以下部分为新增
 // 屏蔽头像直播
 %hook AWEUserModel
 
 - (NSNumber *)roomID {
-	BOOL DYYYHideAvatarLive = DYYYGetBool(@"DYYYHideAvatarLive") || DYYYGetBool(@"DYYYHideAvatarButton");
-	if (DYYYHideAvatarLive) {
-		return @(0);
-	}
-	return %orig;
-}
-
-- (id)storyRing {
-	return %orig;
-}
-
-- (void)setStoryRing:(id)ring {
-	%orig(ring);
+    BOOL DYYYHideAvatarLive = DYYYGetBool(@"DYYYHideAvatarLive") || DYYYGetBool(@"DYYYHideAvatarButton");
+    if (DYYYHideAvatarLive) {
+        return @(0);
+    }
+    return %orig;
 }
 
 %end
 
-// 屏蔽头像光圈
 // 屏蔽挑战贴纸
 %hook AWEInteractionHashtagStickerModel
 
 - (id)hashtagInfo {
-	BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
-	if (DYYYHideChallengeStickers) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
+    if (DYYYHideChallengeStickers) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setHashtagInfo:(id)info {
-	BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
-	if (DYYYHideChallengeStickers) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
+    if (DYYYHideChallengeStickers) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 - (id)hashtagId {
-	BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
-	if (DYYYHideChallengeStickers) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
+    if (DYYYHideChallengeStickers) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (id)hashtagName {
-	BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
-	if (DYYYHideChallengeStickers) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideChallengeStickers = DYYYGetBool(@"DYYYHideChallengeStickers");
+    if (DYYYHideChallengeStickers) {
+        return nil;
+    }
+    return %orig;
 }
 
 %end
@@ -12397,103 +12178,103 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AWEInteractionEditTagStickerModel
 
 - (id)editTagInfo {
-	if (DYYYGetBool(@"DYYYHideEditTag")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideEditTag")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setEditTagInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideEditTag")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideEditTag")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 %end
 
-// 隐藏下面底部热点框
+// 隐藏底部热点提示框
 %hook AWEHotSpotListModel
 
 - (BOOL)disableDisplay {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return YES;
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return YES;
+    }
+    return %orig;
 }
 
 - (BOOL)disableDisplayInner {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return YES;
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return YES;
+    }
+    return %orig;
 }
 
 - (NSString *)hotSpotTipTitleHeader {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (NSString *)hotSpotTipTitle {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (NSString *)hotSpotTipTitleFooter {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (NSString *)hotInfoWord {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (NSString *)i18NTipTitle {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @"";
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @"";
+    }
+    return %orig;
 }
 
 - (NSString *)tipSchema {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (NSDictionary *)extraDictionary {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @{};
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @{};
+    }
+    return %orig;
 }
 
 - (NSDictionary *)relativityExtra {
-	BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
-	if (DYYYHideHotspot) {
-		return @{};
-	}
-	return %orig;
+    BOOL DYYYHideHotspot = DYYYGetBool(@"DYYYHideHotspot");
+    if (DYYYHideHotspot) {
+        return @{};
+    }
+    return %orig;
 }
 
 %end
@@ -12501,18 +12282,18 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AWESearchMixVideoModel
 
 - (id)mixInfo {
-	if (DYYYGetBool(@"DYYYHideTemplateVideo")) {
-		return nil;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideTemplateVideo")) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setMixInfo:(id)info {
-	if (DYYYGetBool(@"DYYYHideTemplateVideo")) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideTemplateVideo")) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -12521,18 +12302,18 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AWETemplateStaticLabelInfoModel
 
 - (NSArray *)containers {
-	if (DYYYGetBool(@"DYYYHideTemplateLabel")) {
-		return @[];
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideTemplateLabel")) {
+        return @[];
+    }
+    return %orig;
 }
 
 - (void)setContainers:(NSArray *)containers {
-	if (DYYYGetBool(@"DYYYHideTemplateLabel")) {
-		%orig(@[]);
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideTemplateLabel")) {
+        %orig(@[]);
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -12541,11 +12322,11 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AFDFriendRecommendTagView
 
 - (void)layoutSubviews {
-	if (DYYYGetBool(@"DYYYHideFriendRecommend")) {
-		self.hidden = YES;
-		return;
-	}
-	%orig;
+    if (DYYYGetBool(@"DYYYHideFriendRecommend")) {
+        self.hidden = YES;
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -12554,19 +12335,19 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AWERelatedMusicAnchorModel
 
 - (instancetype)init {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (instancetype)initWithDictionary:(id)dict error:(NSError **)error {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        return nil;
+    }
+    return %orig;
 }
 
 %end
@@ -12575,20 +12356,20 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook AWEMusicExtraModel
 
 - (id)commentTopBarInfo {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		return nil;
-	}
-	return %orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        return nil;
+    }
+    return %orig;
 }
 
 - (void)setCommentTopBarInfo:(id)info {
-	BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
-	if (DYYYHideQuqishuiting) {
-		%orig(nil);
-		return;
-	}
-	%orig;
+    BOOL DYYYHideQuqishuiting = DYYYGetBool(@"DYYYHideQuqishuiting");
+    if (DYYYHideQuqishuiting) {
+        %orig(nil);
+        return;
+    }
+    %orig;
 }
 
 %end
@@ -12597,61 +12378,59 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 %hook TTAdSplashModel
 
 + (id)alloc {
-	if (DYYYGetBool(@"DYYYNoAds")) {
-		return nil;  // 直接返回 nil，阻止对象创建
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYNoAds")) {
+        return nil;  // 直接返回 nil，阻止对象创建
+    }
+    return %orig;
 }
 
 %end
 
 %hook AWEOriginalAdModel
 - (instancetype)init {
-	BOOL noAds = DYYYGetBool(@"DYYYNoAds");
-	if (noAds) {
-		return nil;  // 阻止创建，直接返回 nil
-	}
-	return %orig;
+    BOOL noAds = DYYYGetBool(@"DYYYNoAds");
+    if (noAds) {
+        return nil;  // 阻止创建，直接返回 nil
+    }
+    return %orig;
 }
 
 - (instancetype)initWithDictionary:(id)dict error:(NSError **)error {
-	BOOL noAds = DYYYGetBool(@"DYYYNoAds");
-	if (noAds) {
-		return nil;  // 阻止创建，直接返回 nil
-	}
-	return %orig;
+    BOOL noAds = DYYYGetBool(@"DYYYNoAds");
+    if (noAds) {
+        return nil;  // 阻止创建，直接返回 nil
+    }
+    return %orig;
 }
 %end
 
 // 屏蔽 AWEGeneralSearchModel 中的广告卡（搜索卡片、动态卡及其作品模型统一判定）
 %hook AWEGeneralSearchModel
 - (instancetype)initWithDictionary:(id)dict error:(NSError **)error {
-	id orig = %orig;
+    id orig = %orig;
 
-	BOOL noAds = DYYYGetBool(@"DYYYNoAds");
-	if (!noAds || !orig) {
-		return orig;
-	}
+    BOOL noAds = DYYYGetBool(@"DYYYNoAds");
+    if (!noAds || !orig) {
+        return orig;
+    }
 
-	if ([DYYYUtils isAdvertisementContainerModel:orig] || [DYYYUtils isAdvertisementRawData:dict]) {
-		return nil;
-	}
+    if ([DYYYUtils isAdvertisementContainerModel:orig] || [DYYYUtils isAdvertisementRawData:dict]) {
+        return nil;
+    }
 
-	return orig;
+    return orig;
 }
 %end
 
 // 去除启动视频广告
 %hook AWEAwesomeSplashFeedCellOldAccessoryView
 
-// 在方法入口处添加控制逻辑
 - (id)ddExtraView {
-	if (DYYYGetBool(@"DYYYNoAds")) {
-		return NULL; // 返回空视图
-	}
+    if (DYYYGetBool(@"DYYYNoAds")) {
+        return NULL; // 返回空视图
+    }
 
-	// 正常模式调用原始方法
-	return %orig;
+    return %orig;
 }
 
 %end
@@ -12659,20 +12438,20 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 // 屏蔽青少年模式弹窗
 %hook AWETeenModeAlertView
 - (BOOL)show {
-	if (DYYYGetBool(@"DYYYHideTeenMode")) {
-		return NO;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideTeenMode")) {
+        return NO;
+    }
+    return %orig;
 }
 %end
 
 // 屏蔽青少年模式弹窗
 %hook AWETeenModeSimpleAlertView
 - (BOOL)show {
-	if (DYYYGetBool(@"DYYYHideTeenMode")) {
-		return NO;
-	}
-	return %orig;
+    if (DYYYGetBool(@"DYYYHideTeenMode")) {
+        return NO;
+    }
+    return %orig;
 }
 %end
 
@@ -12713,6 +12492,8 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
 }
 
 %end
+
+// MARK: - 头像提示与附属按钮
 
 %hook AWEPlayInteractionUserAvatarView
 - (void)layoutSubviews {
@@ -12766,56 +12547,17 @@ static BOOL DYYYAwemeModelMatchesConfiguredContentFilters(AWEAwemeModel *aweme,
         return;
     }
 
-    if (DYYYGetBool(@"DYYYFollowTips")) {
-        AWEPlayInteractionUserAvatarContext *context = nil;
-        if ([self respondsToSelector:@selector(userAvatarContext)]) {
-            context = [self valueForKey:@"userAvatarContext"];
-        }
-
-        AWEUserModel *author = context.model.author;
-        NSString *nickname = @"";
-        NSString *signature = @"";
-        NSString *avatarURL = @"";
-
-        if (author) {
-            if ([author respondsToSelector:@selector(nickname)]) {
-                nickname = [author valueForKey:@"nickname"] ?: @"";
-            }
-
-            if ([author respondsToSelector:@selector(signature)]) {
-                signature = [author valueForKey:@"signature"] ?: @"";
-            }
-
-            if ([author respondsToSelector:@selector(avatarThumb)]) {
-                AWEURLModel *avatarThumb = [author valueForKey:@"avatarThumb"];
-                if (avatarThumb && avatarThumb.originURLList.count > 0) {
-                    avatarURL = avatarThumb.originURLList.firstObject;
-                }
-            }
-        }
-
-        NSMutableString *messageContent = [NSMutableString string];
-        if (signature.length > 0) {
-            [messageContent appendFormat:@"%@", signature];
-        }
-
-        NSString *title = nickname.length > 0 ? nickname : @"关注确认";
-
-        [DYYYBottomAlertView showAlertWithTitle:title
-                                        message:messageContent
-                                      avatarURL:avatarURL
-                               cancelButtonText:@"取消"
-                              confirmButtonText:@"关注"
-                                   cancelAction:nil
-                                    closeAction:nil
-                                  confirmAction:^{
-                                    DYYYRunDeferredFollowConfirm(^{
-                                        %orig(nil);
-                                    });
-                                  }];
-    } else {
+    if (!DYYYGetBool(@"DYYYFollowTips")) {
         %orig;
+        return;
     }
+    AWEPlayInteractionUserAvatarContext *context = nil;
+    if ([self respondsToSelector:@selector(userAvatarContext)]) {
+        context = [self valueForKey:@"userAvatarContext"];
+    }
+    DYYYShowFeedFollowConfirm(context.model.author, ^{
+        %orig(nil);
+    });
 }
 
 - (void)onUnFollowViewClicked:(id)arg1 {
@@ -13252,6 +12994,8 @@ static void DYYYUpdateManagedPrivacyHalfScreenAppearance(AFDPrivacyHalfScreenVie
     }
 }
 
+// MARK: - 半屏弹窗与键盘外观
+
 %hook AFDPrivacyHalfScreenViewController
 
 - (void)viewDidLoad {
@@ -13322,6 +13066,8 @@ static void DYYYUpdateManagedPrivacyHalfScreenAppearance(AFDPrivacyHalfScreenVie
 }
 
 %end
+
+// MARK: - 底栏按钮、标签与尺寸
 
 static void DYYYHidePlusButtonOverlayView(id overlay) {
     if (![overlay isKindOfClass:[UIView class]]) {
@@ -13509,7 +13255,6 @@ static void DYYYLogHidePlusOverlayOnce(NSString *target) {
 %end
 
 %end
-
 
 %hook AWENormalModeTabBar
 
@@ -13912,8 +13657,7 @@ static Class tabBarButtonClass = nil;
     %orig;
 
     if (DYYYGetBool(@"DYYYEnableFullScreen") && gCurrentTabBarHeight > 0) {
-        // v230a: 只在 gCurrentTabBarHeight 变化时重新应用，
-        // 避免 layoutSubviews 反复触发导致 origin.y -= 累积偏移。
+        // 同一底栏高度只补偿一次，避免重复布局累加纵向偏移。
         static char kDYYYConcernAppliedTabBarHKey;
         NSNumber *applied = objc_getAssociatedObject(self, &kDYYYConcernAppliedTabBarHKey);
         if (applied && fabs(applied.doubleValue - gCurrentTabBarHeight) < 0.1) {
@@ -13929,6 +13673,8 @@ static Class tabBarButtonClass = nil;
     }
 }
 %end
+
+// MARK: - 评论输入栏与底部占位
 
 static char kDYYYCommentInputHiddenSubviewsKey;
 static char kDYYYCommentInputDarkReserveBarsKey;
@@ -14165,6 +13911,8 @@ static void DYYYCollectCommentBlurContainers(
     }
 }
 
+// MARK: - 评论生命周期与弹幕背景
+
 %hook AWECommentContainerViewController
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -14311,6 +14059,8 @@ static void DYYYCollectCommentBlurContainers(
 }
 
 %end
+
+// MARK: - 互动层遮罩与通用视图回调
 
 // 只对交互根的直接子视图取得显隐权。弱表不延长 cell 或子视图的生命周期。
 static NSHashTable<UIView *> *DYYYHiddenInteractionCovers;
@@ -14526,9 +14276,7 @@ static BOOL DYYYViewHideGate(void) {
     DYYYScanTabBarHeightViews(self.view, 0);
 }
 
-
 %end
-
 
 %hook AWEIMSkylightListView
 - (void)setFrame:(CGRect)frame {
@@ -14552,8 +14300,9 @@ static BOOL DYYYViewHideGate(void) {
 
 %end
 
-// 隐藏视频页 AI 解析条：按 "AI 解析" 文本定位，透明化内容保留占位
-// 直接移除 AI 解析容器，用同尺寸透明占位视图顶上，布局零变化
+// MARK: - 视频页 AI 解析条
+
+// 识别到解析条后，以同尺寸的透明视图保留布局位置。
 static void DYYYHideVideoAIParseBar(UIView *view) {
     if (!view) {
         return;
@@ -14609,24 +14358,12 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
         }
     });
 }
-// v532: 类转储 AWEPlayInteractionViewController.h 里有 bottomContainerView，
-// 项目内 AwemeHeaders.h 未收录，这里补声明。
-@interface AWEPlayInteractionViewController (DYYYBottomContainer)
-@property (nonatomic, readonly, strong) UIView *bottomContainerView;
-@end
 
-// v617: 搜索完视频页的贴纸容器 top 约束是 -28，导致内部 852 高的
-// ACCStickerContainerView 被整体上移。
-// v746: v628 清 hack 时这条被一起删掉，-28 又回来了（快照实测 y=-28，贴纸盖住搜索栏）。
-// 只恢复「把负的 top 约束改回 0」这一条，不做关祖先裁剪，避免影响别的层。
-// v747: 只在挂上父视图时改一次，绝不在 -layoutSubviews 里改。
-// 原生每轮布局都会把 top 复位成 -28，若在布局内部再改回 0，两边就互相触发，变成布局死循环（卡死）。
-
-// v621: 搜索视频页判定（贴纸/内层容器共用）
+// MARK: - 播放互动层的显隐、布局与手势
 
 %hook AWEPlayInteractionViewController
 
-// 普通评论或未确认面板时走宿主收缩入口。磨砂只在当前播放窗口的真实评论打开时冻结。
+// 仅当全屏和毛玻璃同时开启，且评论面板属于当前互动层时，才跳过视频收缩。
 - (void)fitShrinkingVideoAfterContainerSizeChange {
     if (DYYYGetBoolCached(@"DYYYEnableFullScreen") && DYYYGetBoolCached(@"DYYYEnableCommentBlur") &&
         [DYYYFullscreenCoordinator hasCommentForInteractionController:self] &&
@@ -14664,16 +14401,11 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
     double offset = %orig;
     if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return offset;
     if (![DYYYFullscreenCoordinator usesDetailLayoutForController:self]) return offset;
-    // v644: 详情页里只归位异常负值（视频帖 -59.5 → 首页/图文同款 0.5），
-    // 正常值（0.5 等）原样放行。
+    // 只修正详情页异常负偏移，保留宿主的正常值。
     return offset < -1.0 ? 0.5 : offset;
 }
 
-// v782: 同城页的互动层高度必须在布局开始之前就是原生页高（屏高 − 底栏占位），
-// 不能等到 viewDidLayoutSubviews 再纠正。探针实测每页都先经过 h=852 的一趟，
-// 折叠元素在这一趟按 852 排好；下一趟层高改成 792 时原生只改尺寸、不重排折叠元素，
-// 头像/点赞/翻页器/时间就停在离底 0（stack 底边 851.67，应为 791.67）。
-// 只用真实底栏占位；同城不再进入布局后另一套改高分支。
+// 同城页必须在子视图排版前扣除实际底栏高度；事后调整不会重排已折叠的控件。
 - (void)viewWillLayoutSubviews {
     %orig;
     if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return;
@@ -14695,8 +14427,7 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 - (void)viewDidLayoutSubviews {
     %orig;
 
-    // v593: 离屏 cell 不跑 DYYY 的重活（黑条扫描 / 按钮重建 / 高度归位）。
-    // 详情页里同时存在首页、附近、关注、搜索多个 cell，全跑一遍是明显的滚动卡顿来源。
+    // 完全离屏时跳过遮罩、按钮和几何更新。翻页中部分可见的页面仍需布局。
     UIView *earlyView = self.viewIfLoaded;
     if (earlyView && earlyView.window) {
         CGRect earlyRect = [earlyView convertRect:earlyView.bounds toView:earlyView.window];
@@ -14743,7 +14474,6 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 }
 
-
 - (void)viewDidDisappear:(BOOL)animated {
     %orig;
     objc_setAssociatedObject(self, &kDYYYTrackingTicket, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -14752,10 +14482,10 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
         dispatch_async(dispatch_get_main_queue(), ^{
           AWEPlayInteractionViewController *strongSelf = weakSelf;
           if (!strongSelf || dyyyActivePlaybackInteractionController != strongSelf) return;
-          
-          // v487: 如果视图已经销毁或在后台，不要再去遍历全局 Window 树，避免 UIKit 死锁
+
+          // 页面已离窗时，不再遍历窗口查找替代控制器。
           if (!strongSelf.viewIfLoaded || !strongSelf.viewIfLoaded.window) return;
-          
+
           AWEPlayInteractionViewController *replacementController =
               DYYYResolvePlaybackInteractionController(nil, dyyyCurrentSpeedAweme, YES);
           if (replacementController == strongSelf) {
@@ -15011,16 +14741,10 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 %end
 
-%hook AWEAwemePlayVideoViewController
+// MARK: - 播放器显示与倍速恢复
 
-
-- (void)setIsAutoPlay:(BOOL)arg0 {
-    %orig(arg0);
-    DYYYApplyNormalPlaybackSpeedToPlayerFallback(self);
-}
-
-- (void)prepareForDisplay {
-    %orig;
+// 先由各播放器完成原生准备，再按当前开关恢复倍速与按钮。
+static void DYYYPreparePlaybackSpeedForDisplay(id player) {
     if (!DYYYShouldHandleSpeedFeatures()) {
         return;
     }
@@ -15029,14 +14753,24 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
     if (isFloatSpeedButtonEnabled && autoRestoreSpeed) {
         setCurrentSpeedIndex(0);
     }
-    DYYYApplyNormalPlaybackSpeedToPlayerFallback(self);
+    DYYYApplyNormalPlaybackSpeedToPlayerFallback(player);
     updateSpeedButtonUI();
+}
+
+%hook AWEAwemePlayVideoViewController
+- (void)setIsAutoPlay:(BOOL)arg0 {
+    %orig(arg0);
+    DYYYApplyNormalPlaybackSpeedToPlayerFallback(self);
+}
+
+- (void)prepareForDisplay {
+    %orig;
+    DYYYPreparePlaybackSpeedForDisplay(self);
 }
 
 %end
 
 %hook AWEDPlayerFeedPlayerViewController
-
 - (void)viewDidLayoutSubviews {
     %orig;
     [DYYYFullscreenCoordinator layoutPlayerContainer:self];
@@ -15049,23 +14783,12 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 - (void)prepareForDisplay {
     %orig;
-    if (!DYYYShouldHandleSpeedFeatures()) {
-        return;
-    }
-    BOOL autoRestoreSpeed = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYAutoRestoreSpeed"];
-    if (isFloatSpeedButtonEnabled && autoRestoreSpeed) {
-        setCurrentSpeedIndex(0);
-    }
-    DYYYApplyNormalPlaybackSpeedToPlayerFallback(self);
-    updateSpeedButtonUI();
+    DYYYPreparePlaybackSpeedForDisplay(self);
 }
 
 %end
-
 
 %hook AWEDPlayerViewController_Merge
-
-
 - (void)viewDidLayoutSubviews {
     %orig;
     [DYYYFullscreenCoordinator layoutPlayerContainer:self];
@@ -15078,18 +14801,11 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 - (void)prepareForDisplay {
     %orig;
-    if (!DYYYShouldHandleSpeedFeatures()) {
-        return;
-    }
-    BOOL autoRestoreSpeed = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYAutoRestoreSpeed"];
-    if (isFloatSpeedButtonEnabled && autoRestoreSpeed) {
-        setCurrentSpeedIndex(0);
-    }
-    DYYYApplyNormalPlaybackSpeedToPlayerFallback(self);
-    updateSpeedButtonUI();
+    DYYYPreparePlaybackSpeedForDisplay(self);
 }
 
 %end
+
 %hook AWEAwemeDetailTableViewCell
 
 - (BOOL)enableFullScreenPlay:(unsigned long long)type {
@@ -15099,12 +14815,9 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 %end
 
-// v250: 只对单个 cell 里的 player VC 拉高。
+// MARK: - 详情行高与信息流复用
 
-
-// v687: 探针里 delegate 是 BSTTableViewDelegateOptProxy，它转发给 AWEDetailFeedListContainer——
-// 真正提供行高的是这个容器（UITableViewDataSource + UITableViewDelegate），不是 VC。
-// 之前一直在 VC 上加钩子，等于打错了人；这里直接钩它。
+// 列表代理把行高查询转交给 AWEDetailFeedListContainer，不能只处理详情控制器。
 %hook AWEDetailFeedListContainer
 
 - (double)tableView:(id)a0 heightForRowAtIndexPath:(id)a1 {
@@ -15131,7 +14844,6 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 }
 
 %end
-
 
 %hook AWEFeedTableViewCell
 - (void)prepareForReuse {
@@ -15307,6 +15019,8 @@ static void DYYYRemoveAppLifecycleObservers(void) {
     }
 }
 
+// MARK: - 应用生命周期与窗口切换
+
 %hook AppDelegate
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
@@ -15398,23 +15112,7 @@ static void DYYYRemoveAppLifecycleObservers(void) {
 
 %end
 
-// v234: 判定 view 是否在首页播放交互层（用来只挪首页，不动详情页/搜索页）
-static BOOL DYYYIsHomePlayInteraction(UIView *view) {
-    if (!view) return NO;
-    static Class sPlayInteractionVCClass = nil;
-    static Class sFeedCellVCClass = nil;
-    static dispatch_once_t sOnce;
-    dispatch_once(&sOnce, ^{
-        sPlayInteractionVCClass = NSClassFromString(@"AWEPlayInteractionViewController");
-        sFeedCellVCClass = NSClassFromString(@"AWEFeedCellViewController");
-    });
-    if (!sPlayInteractionVCClass || !sFeedCellVCClass) return NO;
-    UIViewController *vc = [DYYYUtils firstAvailableViewControllerFromView:view];
-    if (!vc || ![vc isKindOfClass:sPlayInteractionVCClass]) return NO;
-    if (![vc respondsToSelector:NSSelectorFromString(@"awemeBaseViewController")]) return NO;
-    id base = [vc valueForKey:@"awemeBaseViewController"];
-    return base && [base isKindOfClass:sFeedCellVCClass];
-}
+// MARK: - 互动按钮堆栈与直播预览
 
 %hook AWEElementStackView
 
@@ -15526,13 +15224,6 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
     %orig;
 }
 
-
-// v364 结论：AWEElementStackView 走 autolayout，setFrame: 只收到 (0,0,0,0)，
-// x≈329 判定从未真正命中。此方法不再做位移，仅保留透传（如需可完全删除）。
-- (void)setFrame:(CGRect)frame {
-    %orig(frame);
-}
-
 - (void)layoutSubviews {
     // 先同步整项 hidden / 本行必要边界，再由 UIStackView 原实现计算位置与高度。
     DYYYUpdateRightInteractionReflow(self);
@@ -15543,7 +15234,6 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
     }
 
     %orig;
-    
 
     UIViewController *viewController = [DYYYUtils firstAvailableViewControllerFromView:self];
 
@@ -15769,9 +15459,14 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 }
 %end
 
+// MARK: - 播放器布局与图文进度
+
+// 只处理“详情页 / 全屏信息流”的大画面，避免误拉伸搜索列表小卡片。
+// 播放器尺寸由 DYYYFullscreenCoordinator 协调；评论面板的展开与恢复由 DYYYCommentGlass 处理。
+
 %hook TTPlayerView
 
-// v539: 全屏时播放器自身底色强制透明，避免缩小后露出黑底（顶部黑条来源之一）。
+// 全屏时使用透明底色，避免画面缩小时露出黑边。
 - (void)setBackgroundColor:(UIColor *)color {
     if (DYYYGetBool(@"DYYYEnableFullScreen")) {
         %orig([UIColor clearColor]);
@@ -15869,6 +15564,8 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 
 %end
 
+// MARK: - 详情表与评论输入区域
+
 %hook AWEAwemeDetailTableView
 
 - (void)setContentInset:(UIEdgeInsets)contentInset {
@@ -15880,8 +15577,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 }
 
 - (void)setFrame:(CGRect)frame {
-    // v707: 原生每次布局都把表写成「屏高 − 60」（792），而初始偏移就是按这个高度算的。
-    // 在写入这一刻直接夹成屏高，表从头到尾都是 852，偏移自然按 852 算。
+    // 只修正恰好预留 60 pt 的详情表，避免原生先按较小的表高计算初始偏移。
     if (DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
         CGFloat screenH = [UIScreen mainScreen].bounds.size.height;
         CGFloat h = CGRectGetHeight(frame);
@@ -15895,12 +15591,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 - (void)layoutSubviews {
     %orig;
 
-    // v447: 性能优化——isKindOfClass + 类缓存，替代 NSStringFromClass + containsString
-    // 逻辑等价：原来按类名字符串匹配，现在按类继承链匹配，命中范围一致
-
-    // v528: 全屏时行高已经是屏幕高（852），cell 与 table 等高，没有内容需要溢出。
-    // 之前长期保持 clipsToBounds=NO，会让每帧渲染远超屏幕的内容，配合 852 行高
-    // 造成主线程长时间满载（实测冻屏 3 分钟以上）。这里恢复裁剪以降低渲染负载。
+    // 全屏时表格与单元格同高，裁剪可视范围以外的内容。
     if (DYYYGetBool(@"DYYYEnableFullScreen")) {
         self.clipsToBounds = YES;
     }
@@ -15963,8 +15654,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
     if (parentVC && ([parentVC isKindOfClass:%c(AWEAwemeDetailTableViewController)] || [parentVC isKindOfClass:%c(AWEAwemeDetailCellViewController)])) {
         static char kDYCommentHideCacheKey;
         UIView *target = objc_getAssociatedObject(self, &kDYCommentHideCacheKey);
-        // v489: 不能用 ASSIGN 保存 UI 控件，防止页面销毁后变成野指针导致闪退。
-        // 如果 target 失效（被移出父视图），则重新查找。
+        // 关联对象持有缓存的控件。控件被移走时，重新匹配当前容器的直接子视图。
         if (!target || target.superview != self) {
             for (UIView *subview in [self subviews]) {
                 if ([subview class] == [UIView class]) {
@@ -15992,7 +15682,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 
     if (DYYYGetBool(@"DYYYEnableFullScreen")) {
         UIView *parentView = self.superview;
-        // v492: 限制遍历深度，且异步块里使用弱引用防野指针
+        // 限制父层查找深度，异步操作只弱引用目标。
         int guard = 0;
         while (parentView && guard++ < 50) {
             if ([NSStringFromClass([parentView class]) isEqualToString:@"UIView"]) {
@@ -16110,7 +15800,7 @@ static BOOL DYYYIsHomePlayInteraction(UIView *view) {
 }
 %end
 
-// 移除极速版我的片面红包横幅
+// 移除极速版个人主页的红包横幅
 %hook AWELuckyCatBannerView
 - (id)initWithFrame:(CGRect)frame {
     return nil;
@@ -16177,7 +15867,6 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
             if ([item respondsToSelector:@selector(businessType)]) {
                 NSString *businessType = [item businessType];
 
-                // 保留需要的组件
                 if ([businessType isEqualToString:@"weather_time_tip_component"] || [businessType isEqualToString:@"setting_page_component"] ||
                     [businessType isEqualToString:@"top_area_vertical_cell"]) {
                     [filteredItems addObject:item];
@@ -16185,7 +15874,7 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
             }
         }
 
-        // 创建新的模块对象，保持原有属性但更新items
+        // 复制模块后再更新列表，保留其他属性。
         if ([moduleModel respondsToSelector:@selector(copy)]) {
             id newModule = [moduleModel copy];
             if ([newModule respondsToSelector:@selector(setItems:)]) {
@@ -16206,8 +15895,8 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
     %orig;
     if (DYYYGetBoolCached(@"DYYYEnableFullScreen")) {
         self.backgroundColor = [UIColor clearColor];
-        
-        // 干掉所有内部毛玻璃（实测这就是返回主页时出现的玻璃框）
+
+        // 只清理当前底栏的直接毛玻璃子视图。
         for (UIView *sub in self.subviews) {
             if ([sub isKindOfClass:[UIVisualEffectView class]]) {
                 ((UIVisualEffectView *)sub).effect = nil;
@@ -16262,7 +15951,6 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
 %end
 %end
 
-
 %hook AWEDPlayerProgressContainerView
 
 - (void)layoutSubviews {
@@ -16299,8 +15987,9 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
 %end
 %end
 
-%ctor {
+// MARK: - 分阶段注册与版本兼容
 
+%ctor {
 
     [DYYYLoginBypassManager configureInitialStateIfNeeded];
 
@@ -16503,8 +16192,6 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
         if (imageContentClass) {
             %init(BDMultiContentImageViewGroup, BDMultiContentContainer_ImageContentView = imageContentClass);
         }
-        // v774: 图文/动图的适配层（Swift，运行时类名带点号）
-        // 动态获取 Swift 类并初始化对应的组
         Class commentSearchAnchorViewClass = objc_getClass("AWECommentSearchAnchorView");
         if (commentSearchAnchorViewClass) {
             %init(CommentSearchAnchorGroup, AWECommentSearchAnchorView = commentSearchAnchorViewClass);
@@ -16554,6 +16241,7 @@ static NSString *const kHideRecentUsersKey = @"DYYYHideSidebarRecentUsers";
 
 }
 
+// MARK: - 详情单元格和评论列表布局
 
 // 详情 Cell 只负责转交子容器；屏幕坐标兜底仅对旧图文布局生效。
 static IMP DYYYOriginalDetailCellLayout;
@@ -16565,12 +16253,12 @@ static void DYYYDetailCellLayout(id self, SEL _cmd) {
 
         if (!NSThread.isMainThread || !vc.viewIfLoaded.window) return;
         BOOL enabled = DYYYGetBoolCached(@"DYYYEnableFullScreen");
-        // v179fix: 评论面板打开时不动 RC.view（避免评论背景变透明）
+        // 评论显示时跳过容器调整，保留面板下的播放画面。
         id ic = nil;
         @try { ic = [vc valueForKey:@"interactionController"]; } @catch (NSException *e) {}
         if (ic) {
             @try {
-                // v339: performSelector 返回 BOOL 原始值（0x1），不能再调 boolValue（会 SIGSEGV）
+                // 两个查询均直接返回 BOOL，不能把结果当成对象读取。
                 if ([ic respondsToSelector:NSSelectorFromString(@"isCommentVCShowing")]) {
                     BOOL (*fnVC)(id, SEL) = (BOOL (*)(id, SEL))[ic methodForSelector:NSSelectorFromString(@"isCommentVCShowing")];
                     BOOL showing = fnVC(ic, NSSelectorFromString(@"isCommentVCShowing"));
@@ -16653,7 +16341,8 @@ static void DYYYCommentSectionBackground(UIView *view, SEL cmd, UIColor *color) 
     }
 }
 
-// ==================== 评论区图片清理底栏 ====================
+// MARK: - 评论大图页的视口与装饰
+
 // 只处理大图页的装饰与视口位置；原生控制器仍负责选图、分页和缩放。
 static Class gDYYYMediaFeedClass;
 static Class gDYYYMediaCommonControllerClass;
@@ -17150,13 +16839,9 @@ static void DYYYMediaApplyImageCellState(AWECommentMediaFeedImageCell *cell) {
     }
 }
 
+// MARK: - 详情页底部约束与分页高度
 
-// ==================== 详情页几何（v688 收口） ====================
-// 只做两件事，别的一概不碰：
-//   1) 底栏 60pt 的 bottom 约束归零（每轮布局重做，原生会改回去）；
-//   2) 行高归一化：原生给「屏幕高 − 60」（792）时返回屏幕高（852）。
-//      真正提供行高的是 AWEDetailFeedListContainer（代理背后的 target），不是 VC。
-// 不改偏移、不改 frame、不做任何事后补位——拉拽和掉帧都来自那些动作。
+// 表高、行高和分页偏移必须使用相同的基准；关闭全屏时保留原生返回值。
 
 static char kDYYYDetailConstraintKey;
 
@@ -17168,7 +16853,7 @@ static UITableView *DYYYDetailTable(UIViewController *vc) {
     return [tv isKindOfClass:[UITableView class]] ? (UITableView *)tv : nil;
 }
 
-// 规则 1a：底栏 60pt 约束归零。原生会改回 -60，所以每次布局都重做（约束只找一次，缓存）。
+// 缓存与详情表关联的底部约束；表高不足时再清除宿主写回的底部预留。
 static void DYYYDetailZeroBottomConstraint(UIViewController *vc) {
     if (![NSThread isMainThread] || !DYYYGetBoolCached(@"DYYYEnableFullScreen")) return;
     UITableView *table = DYYYDetailTable(vc);
@@ -17197,23 +16882,19 @@ static void DYYYDetailZeroBottomConstraint(UIViewController *vc) {
     }
 }
 
-// 规则 2：行高归一化。只把「表高 − 60」（典型 792）改成表高，其它值原样返回。
+// 全屏时以屏幕高度统一有效行高，保证分页与滚动偏移使用同一基准。
 static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
     if (!DYYYGetBoolCached(@"DYYYEnableFullScreen")) return nativeH;
-    // v692: 直接告诉原生「这一页的行高就是屏幕高」。原版是 769（底部留了评论输入栏），
-    // 之前只在 792 时归一，769 会漏过去 → 分页按 769 算，页面就往前翻一格。
     CGFloat target = [UIScreen mainScreen].bounds.size.height;
     if (target < 400.0 || !isfinite(nativeH) || nativeH <= 0.0) return nativeH;
     return target;
 }
 
-// ==================== 详情页 Hook ====================
 %group DYYYDetailHeightHook
 
 %hook AWEAwemeDetailTableViewController
 
-// v684: 关键的一处——行的实际高度是在表还 792 时量出来的（探针里 row0=792、row1=852），
-// 所以要在「建表 / 建行之前」就把表撑到满屏，而不是等 viewWillAppear。
+// 建表时就处理底部约束，避免首行沿用扣减底栏后的高度。
 - (void)viewDidLoad {
     %orig;
     DYYYDetailZeroBottomConstraint(self);
@@ -17231,7 +16912,7 @@ static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
 
 - (void)viewWillAppear:(BOOL)animated {
     %orig;
-    // 页面显示前再确认一次，并标记探针窗口。
+    // 页面显示前复核宿主重建的布局。
     DYYYDetailZeroBottomConstraint(self);
 }
 
@@ -17278,8 +16959,7 @@ static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
     return %orig;
 }
 
-// v703: 头文件里 tableViewBottomMargin 就是「表格比屏幕矮多少」的来源（原版 83、我们这 60）。
-// 直接答 0，让它内部所有按页高的计算（含初始偏移）都用整屏 852。
+// 全屏时清除详情表的底部预留，避免初始分页按较小的可用高度计算。
 - (double)tableViewBottomMargin {
     if (DYYYGetBoolCached(@"DYYYEnableFullScreen")) return 0.0;
     return %orig;
@@ -17298,8 +16978,6 @@ static double DYYYDetailRowHeight(UITableView *table, double nativeH) {
 %end
 
 %end
-
-
 
 %ctor {
 

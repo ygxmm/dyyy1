@@ -14,9 +14,11 @@
 
 @implementation DYYYSettingsHelper
 
-// 获取用户默认设置
+// MARK: - 偏好读写与通用弹窗
+
 + (BOOL)getUserDefaults:(NSString *)key {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    // 连播和头像周边选项有各自的取值规则，不能统一按布尔键读取。
     if ([key isEqualToString:DYYY_ENABLE_AUTO_PLAY_KEY]) return DYYYAutoPlayIsEnabled();
     if ([key isEqualToString:DYYYHideAvatarStoryRingKey] || [key isEqualToString:DYYYHideAvatarDecorationKey]) {
         return DYYYAvatarSurroundingSettingEnabled(defaults, key);
@@ -24,7 +26,6 @@
     return [defaults boolForKey:key];
 }
 
-// 设置用户默认设置
 + (void)setUserDefaults:(id)object forKey:(NSString *)key {
     if ([key isEqualToString:DYYY_ENABLE_AUTO_PLAY_KEY]) {
         if ([object respondsToSelector:@selector(boolValue)] && !DYYYAutoPlaySetEnabled([object boolValue])) {
@@ -35,14 +36,12 @@
     [[NSUserDefaults standardUserDefaults] setObject:object forKey:key];
 }
 
-// 显示自定义关于弹窗
 + (void)showAboutDialog:(NSString *)title message:(NSString *)message onConfirm:(void (^)(void))onConfirm {
     DYYYAboutDialogView *aboutDialog = [[DYYYAboutDialogView alloc] initWithTitle:title message:message];
     aboutDialog.onConfirm = onConfirm;
     [aboutDialog show];
 }
 
-// 显示文本输入弹窗（完整版本）
 + (void)showTextInputAlert:(NSString *)title defaultText:(NSString *)defaultText placeholder:(NSString *)placeholder onConfirm:(void (^)(NSString *text))onConfirm onCancel:(void (^)(void))onCancel {
     DYYYCustomInputView *inputView = [[DYYYCustomInputView alloc] initWithTitle:title defaultText:defaultText placeholder:placeholder];
     inputView.onConfirm = onConfirm;
@@ -50,15 +49,15 @@
     [inputView show];
 }
 
-// 显示文本输入弹窗（无placeholder版本）
 + (void)showTextInputAlert:(NSString *)title defaultText:(NSString *)defaultText onConfirm:(void (^)(NSString *text))onConfirm onCancel:(void (^)(void))onCancel {
     [self showTextInputAlert:title defaultText:defaultText placeholder:nil onConfirm:onConfirm onCancel:onCancel];
 }
 
-// 显示文本输入弹窗（简化版本）
 + (void)showTextInputAlert:(NSString *)title onConfirm:(void (^)(NSString *text))onConfirm onCancel:(void (^)(void))onCancel {
     [self showTextInputAlert:title defaultText:nil placeholder:nil onConfirm:onConfirm onCancel:onCancel];
 }
+
+// MARK: - 设置依赖与反向索引
 
 + (NSDictionary *)settingsDependencyConfig {
     static NSDictionary *config = nil;
@@ -66,9 +65,8 @@
 
     dispatch_once(&onceToken, ^{
       config = @{
-          // ===== 依赖关系配置 =====
+          // 普通依赖按来源列出受控项；来源未启用时，受控项不可用。
           @"dependencies" : @{
-              // 普通依赖：当源设置开启时，目标设置项可用
               @"DYYYEnableDanmuColor" : @[ @"DYYYDanmuColor" ],
               @"DYYYEnableArea" : @[ @"DYYYGeonamesUsername", @"DYYYLabelColor", @"DYYYEnableRandomGradient" ],
 	              @"DYYYShowScheduleDisplay" : @[ @"DYYYScheduleStyle", @"DYYYProgressLabelColor", @"DYYYTimelineVerticalPosition" ],
@@ -87,16 +85,14 @@
               @"DYYYEnableDoubleTapMenu" : @[ @"DYYYDoubleTapMenuSettings" ],
           },
 
-          // ===== 条件依赖配置 =====
-          // 一些设置项依赖于多个其他设置项的复杂条件
+          // 条件依赖以目标为键，按 OR 或 AND 合并来源，覆盖普通依赖的判断。
           @"conditionalDependencies" : @{
               @"DYYYCommentBlurTransparent" : @{@"condition" : @"OR", @"settings" : @[ @"DYYYEnableCommentBlur", @"DYYYEnableNotificationTransparency" ]},
               @"DYYYAutoHideSpeedButton" : @{@"condition" : @"AND", @"settings" : @[ @"DYYYEnableFloatSpeedButton", DYYY_SPEED_BUTTON_STICK_TO_EDGE_KEY ]},
               @"DYYYAutoHideSpeedButtonTime" : @{@"condition" : @"AND", @"settings" : @[ @"DYYYEnableFloatSpeedButton", DYYY_SPEED_BUTTON_STICK_TO_EDGE_KEY, @"DYYYAutoHideSpeedButton" ]},
           },
 
-          // ===== 冲突配置 =====
-          // 当源设置项开启时，会自动关闭目标设置项
+          // 冲突规则只在开启时关闭对方；双向冲突需要分别声明。
           @"conflicts" : @{
               @"DYYYEnableDoubleOpenComment" : @[ @"DYYYEnableDoubleTapMenu" ],
               @"DYYYEnableDoubleTapMenu" : @[ @"DYYYEnableDoubleOpenComment" ],
@@ -110,17 +106,14 @@
               @"DYYYRemoveEntry" : @[ @"DYYYHideEntry" ],
           },
 
-          // ===== 互斥激活配置 =====
-          // 当源设置项关闭时，目标设置项才能激活
+          // 互斥只禁用目标行，保留其已保存的值。
           @"mutualExclusions" : @{@"DYYYDanmuRainbowRotating" : @[ @"DYYYDanmuColor" ], @"DYYYEnableRandomGradient" : @[ @"DYYYLabelColor" ], @"DYYYSkipPhoto": @[@"DYYYSkipPhotoText"]},
 
-          // ===== 值依赖配置 =====
-          // 基于字符串值的依赖关系
+          // 接口地址非空时才允许编辑相关下载选项。
           @"valueDependencies" :
               @{@"DYYYInterfaceDownload" : @{@"valueType" : @"string", @"condition" : @"isNotEmpty", @"dependents" : @[ @"DYYYShowAllVideoQuality", @"DYYYDoubleInterfaceDownload" ]}},
 
-          // ===== 同步配置 =====
-          // 当源设置项打开时目标设置项也同步打开，当源设置项关闭时目标设置项也同步关闭
+          // 同步规则在开启和关闭时都写回目标开关。
           @"synchronizations" : @{
               @"DYYYLongPressPanelBlur" : @[ @"DYYYLongPressPanelDark" ],
               @"DYYYLongPressPanelDark" : @[ @"DYYYLongPressPanelBlur" ],
@@ -285,6 +278,8 @@ static NSArray *allSettingsViewControllers(void) {
     return result;
 }
 
+// MARK: - 可用状态与跨页联动
+
 + (void)applyDependencyRulesForItem:(AWESettingItemModel *)item {
     NSString *itemIdentifier = item.identifier;
     if (itemIdentifier.length == 0) {
@@ -297,6 +292,7 @@ static NSArray *allSettingsViewControllers(void) {
 
     NSArray<NSString *> *directSources = DYYYDependencyTargetSourcesLookup()[itemIdentifier];
     if (directSources.count > 0) {
+        // 普通依赖只取首个来源；多开关组合由下方的条件规则决定。
         NSString *primarySource = directSources.firstObject;
         enableState = settingActive(primarySource);
     }
@@ -340,6 +336,7 @@ static NSArray *allSettingsViewControllers(void) {
         }
     }
 
+    // 互斥检查放在最后，避免前面的条件或值规则重新启用互斥项。
     NSArray<NSString *> *exclusiveSources = DYYYMutualExclusionTargetsLookup()[itemIdentifier];
     for (NSString *sourceKey in exclusiveSources) {
         if (settingActive(sourceKey)) {
@@ -365,7 +362,7 @@ static NSArray *allSettingsViewControllers(void) {
         }
     }
 
-    // Handle synchronizations rules
+    // 直接写回同步项并刷新其依赖，避免双向同步递归触发。
     NSArray *synchronizedItems = synchronizations[identifier];
     if (synchronizedItems) {
         for (NSString *syncItem in synchronizedItems) {
@@ -421,6 +418,7 @@ static NSArray *allSettingsViewControllers(void) {
 
         NSArray *sectionDataArray = [viewModel sectionDataArray];
 
+        // 多个规则可能指向同一行，先合并目标，再按当前偏好重算可用状态。
         NSMutableSet *itemsToUpdate = [NSMutableSet set];
 
         NSArray *directDependents = dependencies[identifier];
@@ -438,7 +436,6 @@ static NSArray *allSettingsViewControllers(void) {
             [itemsToUpdate addObjectsFromArray:conflictItems];
         }
 
-        // Add synchronized items to the update list
         NSArray *itemsSynchronizedByMe = synchronizations[identifier];
         if (itemsSynchronizedByMe) {
             [itemsToUpdate addObjectsFromArray:itemsSynchronizedByMe];
@@ -476,6 +473,8 @@ static NSArray *allSettingsViewControllers(void) {
     }
 }
 
+// MARK: - 设置项与交互回调
+
 + (AWESettingItemModel *)createSettingItem:(NSDictionary *)dict {
     return [self createSettingItem:dict cellTapHandlers:nil];
 }
@@ -486,6 +485,7 @@ static NSArray *allSettingsViewControllers(void) {
     item.title = dict[@"title"];
     item.subTitle = dict[@"subTitle"];
 
+    // 配置中的 detail 是输入提示，不作为用户已保存的内容回填。
     NSString *savedDetail = [[NSUserDefaults standardUserDefaults] objectForKey:item.identifier];
     NSString *placeholder = dict[@"detail"];
     item.detail = savedDetail ?: @"";
@@ -531,6 +531,7 @@ static NSArray *allSettingsViewControllers(void) {
               strongItem.isSwitchOn = isSwitchOn;
               [self setUserDefaults:@(isSwitchOn) forKey:strongItem.identifier];
               if ([strongItem.identifier isEqualToString:DYYY_ENABLE_AUTO_PLAY_KEY]) {
+                  // 连播设置可能尚未应用，刷新开关和联动项前先回读。
                   strongItem.isSwitchOn = [self getUserDefaults:strongItem.identifier];
                   [strongItem refreshCell];
               }
@@ -547,6 +548,8 @@ static NSArray *allSettingsViewControllers(void) {
 extern void *kViewModelKey;
 
 static char kDYYYIconPickerDelegateKey;
+
+// MARK: - 图标选择与预览
 
 static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename, AWESettingItemModel *item) {
     UIImagePickerController *picker = [[UIImagePickerController alloc] init];
@@ -580,6 +583,7 @@ static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename
             return;
         }
 
+        // 保留 GIF 原始数据以免丢失动画，其他图片转为 PNG 后再统一校验保存。
         const char *bytes = (const char *)imageData.bytes;
         BOOL isGIF = (imageData.length >= 6 && (memcmp(bytes, "GIF87a", 6) == 0 || memcmp(bytes, "GIF89a", 6) == 0));
         if (!isGIF) {
@@ -601,6 +605,7 @@ static UIImagePickerController *DYYYCreateIconImagePicker(NSString *saveFilename
       });
     };
 
+    // 选择器不会强持有代理，需将代理的生命周期绑定到选择器。
     picker.delegate = pickerDelegate;
     objc_setAssociatedObject(picker, &kDYYYIconPickerDelegateKey, pickerDelegate, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return picker;
@@ -676,6 +681,8 @@ static void showIconOptionsDialog(NSString *title, UIImage *previewImage, void (
     return item;
 }
 
+// MARK: - 分组、子页与设置入口
+
 + (AWESettingSectionModel *)createSectionWithTitle:(NSString *)title items:(NSArray *)items {
     return [self createSectionWithTitle:title footerTitle:nil items:items];
 }
@@ -713,6 +720,7 @@ static void showIconOptionsDialog(NSString *title, UIImage *previewImage, void (
     AWESettingsViewModel *viewModel = [[NSClassFromString(@"AWESettingsViewModel") alloc] init];
     viewModel.colorStyle = 2;
     viewModel.sectionDataArray = sectionsArray;
+    // 子页通过关联对象提供自己的分组，主设置页也使用同一个关联键。
     objc_setAssociatedObject(settingsVC, &kViewModelKey, viewModel, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     return settingsVC;

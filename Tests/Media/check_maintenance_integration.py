@@ -52,9 +52,45 @@ check('AWEFeedRefreshFooter' not in xm,'删除未安装的 footer 死构造器�
 check(all(symbol not in xm for symbol in ('kDYYYAsyncFramePendingKey','kDYYYAsyncFrameTimeKey',
                                           'kDYYYRotationRetryKey','kDYYYSearchHitKey','kDYYYOrigTransformKey'))
       and 'DYYY 卡死探针（v750）' not in xm
-      and 'v590: 全屏几何异步归位' in xm
-      and '只处理“详情页 / 全屏 feed”的大画面' in xm,
-      '删除无引用静态键与纯注释，保留 v590 与大图契约')
+      and 'DYYYIsHomePlayInteraction(' not in xm and 'DYYYViewUnderfills(' not in xm,
+      '删除未使用的静态键、旧尺寸探测和失效的布局辅助函数')
+# 检查实际页面与几何守卫，不以历史注释代替实现。
+geometry = (r/'Sources/Features/DYYYFullscreenCoordinator.m').read_text()
+def layout_body(signature):
+    return geometry.split(signature, 1)[1].split('\n}', 1)[0]
+scope = layout_body('+ (BOOL)usesFullscreenLayoutForController:')
+prepare = layout_body('+ (void)preparePlayer:')
+check(all(token in scope for token in ('usesHomeFeedLayoutForController:', 'usesDetailLayoutForController:',
+                                       '![self view:cell spansWidthOf:pager]', 'pager.pagingEnabled'))
+      and 'if (!CGRectEqualToRect(current, target))' in prepare
+      and prepare.index('if (!CGRectEqualToRect(current, target))') < prepare.index('player.frame = target;')
+      and 'dispatch_after(' not in prepare, '全屏仅应用于目标页面或全宽分页容器；几何改变才更新播放器')
+
+# 两种样式入口和三类播放器均须保留本类的原生调用，不可跨类复用原实现。
+def hook_method(owner, prefix):
+    block = re.search(r'(?ms)^%hook ' + re.escape(owner) + r'\s*$(.*?)^%end\b', xm)
+    if not block or prefix not in block[1]:
+        return ''
+    return block[1].split(prefix, 1)[1].split('\n}', 1)[0]
+
+style = xm.split('static BOOL DYYYResolveModernPanelStyle(', 1)[1].split('\n}', 1)[0]
+check('if (blur != dark) return NO;' in style and 'dark || [DYYYUtils isDarkMode]' in style,
+      '面板样式：不同步的旧开关回退，双关跟随系统明暗')
+for owner in ('AWELongPressPanelABSettings', 'AWEModernLongPressPanelUIConfig'):
+    method = hook_method(owner, '+ (NSUInteger)modernLongPressPanelStyleMode {')
+    check(re.fullmatch(r'\s*NSUInteger style;\s*if \(DYYYResolveModernPanelStyle\(&style\)\) return style;\s*return %orig;\s*', method),
+          owner + ' 的面板样式始终有返回值')
+for owner in ('AWEAwemePlayVideoViewController', 'AWEDPlayerFeedPlayerViewController', 'AWEDPlayerViewController_Merge'):
+    method = hook_method(owner, '- (void)prepareForDisplay {')
+    check(re.fullmatch(r'\s*%orig;\s*DYYYPreparePlaybackSpeedForDisplay\(self\);\s*', method),
+          owner + ' 在原生准备后仅恢复一次倍速')
+for kind in ('Element', 'FollowController', 'FollowPromptController'):
+    method = hook_method('AWEPlayInteractionUserAvatar' + kind, '- (void)onFollowViewClicked:')
+    check(method.count('%orig') == 2 and method.count('DYYYShowFeedFollowConfirm(') == 1
+          and re.search(r'if \(!DYYYGetBool\(@"DYYYFollowTips"\)\)\s*\{\s*%orig;\s*return;\s*\}', method)
+          and re.search(r'DYYYShowFeedFollowConfirm\([^;]*\^\{\s*%orig\(nil\);\s*\}\);', method)
+          and (kind != 'FollowPromptController' or method.index('DYYYHideFollowPromptView') < method.index('DYYYFollowTips')),
+          kind + ' 保留关闭时的原始手势，仅在确认后传空手势')
 
 # 只控制视频右侧头像各自的原生显隐；不靠全局 UIView 或拦截播放/点击。
 avatar_checks = (

@@ -1,4 +1,3 @@
-// 一键清屏悬浮按钮
 #import "DYYYFloatClearButton.h"
 #import "DYYYConstants.h"
 #import "DYYYFloatSpeedButton.h"
@@ -10,12 +9,15 @@
 #import <objc/runtime.h>
 #import <signal.h>
 
+// MARK: - 清屏状态与嵌套操作
+
 void updateClearButtonVisibility(void);
 void initTargetClassNames(void);
 BOOL isPureViewVisible = NO;
 BOOL isAppActive = YES;
 BOOL dyyyIsPerformingFloatClearOperation = NO;
 
+// 清屏操作可能嵌套，最外层结束后才能取消操作标记。
 static NSInteger dyyyClearButtonMutationDepth = 0;
 
 static inline void DYYYBeginClearButtonMutation(void) {
@@ -42,6 +44,8 @@ static void DYYYPerformClearButtonMutation(dispatch_block_t block) {
     }
 }
 
+// MARK: - 清屏目标类型与状态栏刷新
+
 HideUIButton *hideButton = nil;
 NSArray *targetClassNames;
 static NSArray<Class> *dyyyTargetClasses;
@@ -65,7 +69,7 @@ typedef NS_ENUM(NSInteger, DYYYClearProgressMode) {
     DYYYClearProgressModeHide,
 };
 
-// 在进入视图树前解析一次。未加载的类不永久缓存为 nil，后续入口可继续发现。
+// 遍历视图前统一解析类名，尚未加载的类留到下次重试。
 static NSArray<Class> *DYYYResolveClearClasses(NSArray<NSString *> *classNames, BOOL *hasUnresolvedNames) {
     NSMutableArray<Class> *classes = [NSMutableArray arrayWithCapacity:classNames.count];
     BOOL unresolved = NO;
@@ -99,7 +103,7 @@ static BOOL DYYYClearViewMatchesClasses(UIView *view, NSArray<Class> *classes) {
 - (void)dyyyRestoreTrackedClearViews;
 @end
 
-// 清屏隐藏状态栏：遍历所有 window 的 VC 层级，触发系统重新评估状态栏显隐
+// 仅当状态栏随清屏切换显隐时，才通知各窗口的根控制器及其直接子控制器刷新。
 static void DYYYRefreshStatusBarVisibility(void) {
     if (![[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideStatusBarOnClear"] ||
         [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideStatusbar"]) {
@@ -114,6 +118,8 @@ static void DYYYRefreshStatusBarVisibility(void) {
         }
     }
 }
+
+// MARK: - 目标视图登记、隐藏与恢复
 
 static char dyyyProgressModeKey;
 static char dyyyProgressOriginalHiddenKey;
@@ -134,8 +140,7 @@ static void DYYYTrackClearView(UIView *view, BOOL pending) {
     }
 }
 
-// AWEAwemePlayVideoPauseIcon 的 alpha 由抖音业务层动态控制（播放=0、暂停=1），
-// 对这类视图使用 hidden 属性隐藏而非修改 alpha，避免与业务层 alpha 控制冲突。
+// AWEAwemePlayVideoPauseIcon 的 alpha 随播放状态变化。清屏时只设 hidden，避免覆盖原生透明度。
 BOOL DYYYIsDynamicAlphaView(UIView *view) {
     static Class pauseIconClass = nil;
     static dispatch_once_t onceToken;
@@ -237,7 +242,7 @@ void DYYYRestoreClearTargetViewStateIfNeeded(UIView *view) {
 
     NSNumber *originalHidden = objc_getAssociatedObject(view, &dyyyClearOriginalHiddenKey);
     NSNumber *originalAlpha = objc_getAssociatedObject(view, &dyyyClearOriginalAlphaKey);
-    // 恢复 hidden 也可能同步触发 alpha 写入，先释放本视图的强制零值标记。
+    // 恢复 hidden 可能同步触发 alpha 写入，因此先解除本视图的强制归零。
     objc_setAssociatedObject(view, &dyyyClearForcesZeroAlphaKey, nil, OBJC_ASSOCIATION_ASSIGN);
     if (originalHidden) {
         view.hidden = originalHidden.boolValue;
@@ -251,6 +256,8 @@ void DYYYRestoreClearTargetViewStateIfNeeded(UIView *view) {
     objc_setAssociatedObject(view, &dyyyClearStateCapturedKey, nil, OBJC_ASSOCIATION_ASSIGN);
     if (!objc_getAssociatedObject(view, &dyyyProgressModeKey)) DYYYTrackClearView(view, NO);
 }
+
+// MARK: - 进度条的隐藏、移除与恢复
 
 static DYYYClearProgressMode DYYYCurrentClearProgressMode(void) {
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
@@ -318,6 +325,7 @@ static void DYYYRestoreClearProgressViewState(UIView *view) {
 }
 
 static void DYYYApplyClearProgressViewState(UIView *view, DYYYClearProgressMode mode) {
+    // 隐藏只改图层透明度，移除还会禁用交互。切换模式前先按旧模式恢复，避免记录到已修改的值。
     NSNumber *appliedMode = objc_getAssociatedObject(view, &dyyyProgressModeKey);
     if (appliedMode && appliedMode.integerValue != mode) {
         DYYYRestoreClearProgressViewState(view);
@@ -360,6 +368,8 @@ void DYYYApplyFloatClearProgressStateToView(UIView *view) {
     DYYYApplyClearProgressViewState(view, mode);
 }
 
+// MARK: - 按视图层级应用清屏设置
+
 static void DYYYApplyClearViewsInHierarchy(UIView *view,
                                            NSArray<Class> *targetClasses,
                                            NSArray<Class> *progressClasses,
@@ -392,6 +402,8 @@ static void DYYYApplyClearViewsInHierarchy(UIView *view,
                                        feedContainerClass);
     }
 }
+
+// MARK: - 按钮显隐与清屏配置更新
 
 static void DYYYApplyClearButtonHiddenState(HideUIButton *button, BOOL hidden) {
     if (!button) {
@@ -476,7 +488,6 @@ void initTargetClassNames(void) {
         [list addObject:@"AWEDemaciaChapterProgressSlider"];
     }
     if (configuration & (1U << 4)) {
-        // 视频中央的播放/暂停图标
         [list addObject:@"AWEAwemePlayVideoPauseIcon"];
     }
 
@@ -541,6 +552,8 @@ void reloadClearButtonConfiguration(void) {
     }
     updateClearButtonVisibility();
 }
+
+// MARK: - 按钮初始化、窗口切换与计时器
 
 @implementation HideUIButton
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -654,6 +667,8 @@ void reloadClearButtonConfiguration(void) {
         self.fadeTimer = nil;
     }
 }
+
+// MARK: - 贴边范围与位置保存
 
 - (BOOL)dyyyEdgeMetricsWithLeftX:(CGFloat *)leftX
                           rightX:(CGFloat *)rightX
@@ -817,6 +832,8 @@ void reloadClearButtonConfiguration(void) {
     self.isLocked = [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideUIButtonLockState"];
 }
 
+// MARK: - 图标加载、按压与拖动
+
 - (void)loadIcons {
     NSString *documentsPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *iconPath = [documentsPath stringByAppendingPathComponent:@"DYYY/qingping.gif"];
@@ -913,6 +930,8 @@ void reloadClearButtonConfiguration(void) {
     }
 }
 
+// MARK: - 按钮自隐藏与边缘提示
+
 - (BOOL)dyyy_shouldSelfHideOnClear {
     return [[NSUserDefaults standardUserDefaults] boolForKey:@"DYYYHideClearButtonOnTap"];
 }
@@ -926,7 +945,7 @@ void reloadClearButtonConfiguration(void) {
         [self.fadeTimer invalidate];
         self.fadeTimer = nil;
     }
-    // alpha 必须 > 0.01 才能继续接收 hit-test，0.02 在动态背景下几乎不可见
+    // alpha 必须大于 0.01 才能参与触摸命中测试；取 0.02 让按钮几乎不可见但仍可点击。
     self.alpha = 0.02;
     [self dyyy_showEdgeIndicator];
 }
@@ -984,13 +1003,15 @@ void reloadClearButtonConfiguration(void) {
     }
 }
 
+// MARK: - 清屏切换与视图恢复
+
 - (void)handleTap {
     if (DYYYClearTransitionInProgress())
         return;
 
     BOOL selfHide = [self dyyy_shouldSelfHideOnClear];
     BOOL willEnterHidden = !self.isElementsHidden;
-    // 仅在不会进入“按钮自隐藏”状态时才重置淡出动画
+    // 即将自隐藏时不重启淡出，避免定时器把按钮重新点亮。
     if (!(selfHide && willEnterHidden)) {
         [self resetFadeTimer];
     }
@@ -1006,7 +1027,6 @@ void reloadClearButtonConfiguration(void) {
             [self dyyy_applySelfHiddenAlpha];
         }
 
-        // 清屏隐藏状态栏：触发系统重新评估状态栏显隐
         DYYYRefreshStatusBarVisibility();
     } else {
         self.isElementsHidden = NO;
@@ -1014,17 +1034,16 @@ void reloadClearButtonConfiguration(void) {
         self.selected = NO;
         updateSpeedButtonVisibility();
 
-        // 退出清屏，恢复正常透明度并重启淡出
         self.alpha = self.originalAlpha;
         [self resetFadeTimer];
         [self dyyy_hideEdgeIndicator];
 
-        // 清屏隐藏状态栏：触发系统重新评估状态栏显隐
         DYYYRefreshStatusBarVisibility();
     }
 }
 
 - (void)dyyyRestoreTrackedClearViews {
+    // 退出时只处理登记过的视图；同一视图可能同时保存了普通清屏和进度条的状态。
     DYYYPerformClearButtonMutation(^{
         NSArray<UIView *> *views;
         @synchronized (self.dyyyTrackedClearViews) {
@@ -1054,6 +1073,9 @@ void reloadClearButtonConfiguration(void) {
         }
     }
 }
+
+// MARK: - 清屏重入保护与场景重置
+
 - (void)hideUIElements {
     if (self.dyyyApplyingClearViews) {
         return;
@@ -1064,7 +1086,6 @@ void reloadClearButtonConfiguration(void) {
         DYYYPerformClearButtonMutation(^{
             [self findAndHideViews:targetClassNames];
             self.isElementsHidden = YES;
-            // 按钮显隐由可见性更新函数统一处理。
             updateClearButtonVisibility();
             if (self.superview) {
                 [self.superview bringSubviewToFront:self];
@@ -1102,14 +1123,13 @@ void reloadClearButtonConfiguration(void) {
         [self.superview bringSubviewToFront:self];
     }
 
-    // 切场景/重置状态时，确保按钮自隐藏 alpha 也被恢复，避免按钮一直处于近乎透明的状态
+    // 切换场景时也要恢复自隐藏按钮的透明度，避免下一页只剩透明的点击区域。
     if (self.alpha < 0.1) {
         self.alpha = self.originalAlpha;
         [self resetFadeTimer];
     }
     [self dyyy_hideEdgeIndicator];
 
-    // 清屏隐藏状态栏：触发系统重新评估状态栏显隐
     DYYYRefreshStatusBarVisibility();
 }
 - (void)dealloc {

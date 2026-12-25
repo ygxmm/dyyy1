@@ -8,6 +8,8 @@
 
 @class AWEFeedCellViewController;
 
+// MARK: - 倍速按钮状态与显隐条件
+
 FloatingSpeedButton *speedButton = nil;
 BOOL dyyyCommentViewVisible = NO;
 BOOL showSpeedX = NO;
@@ -89,6 +91,8 @@ static BOOL DYYYShouldHideSpeedButton(void) {
     return NO;
 }
 
+// MARK: - 倍速选项、索引与标题格式
+
 NSArray *getSpeedOptions() {
     NSString *speedConfig = [[NSUserDefaults standardUserDefaults] stringForKey:@"DYYYSpeedSettings"] ?: @"1.0,1.25,1.5,2.0";
     return [speedConfig componentsSeparatedByString:@","];
@@ -132,15 +136,13 @@ void updateSpeedButtonUI() {
 
     float currentSpeed = getCurrentSpeed();
 
+    // 按倍速值选择小数位数，最多显示两位。
     NSString *formattedSpeed;
     if (fmodf(currentSpeed, 1.0) == 0) {
-        // 整数值 (1.0, 2.0) -> "1", "2"
         formattedSpeed = [NSString stringWithFormat:@"%.0f", currentSpeed];
     } else if (fmodf(currentSpeed * 10, 1.0) == 0) {
-        // 一位小数 (1.5) -> "1.5"
         formattedSpeed = [NSString stringWithFormat:@"%.1f", currentSpeed];
     } else {
-        // 两位小数 (1.25) -> "1.25"
         formattedSpeed = [NSString stringWithFormat:@"%.2f", currentSpeed];
     }
 
@@ -177,6 +179,8 @@ NSArray *findViewControllersInHierarchy(UIViewController *rootViewController) {
     return viewControllers;
 }
 
+// MARK: - 页面显隐与清屏联动
+
 void showSpeedButton(void) {
     speedButtonForceHidden = NO;
     updateSpeedButtonVisibility();
@@ -197,7 +201,7 @@ void updateSpeedButtonVisibility() {
         return;
     }
 
-    // 清屏刚退出时，立即恢复完整按钮，并由 resetFadeTimer 从头开始计时。
+    // 退出清屏收边时先恢复完整按钮，由 resetFadeTimer 重新计时。
     if (speedButton.dyyyEdgeHiddenByClearMode) {
         [speedButton dyyy_restoreFromClearMode];
     }
@@ -210,6 +214,8 @@ void updateSpeedButtonVisibility() {
     }
     DYYYApplySpeedButtonHiddenState(speedButton, hidden);
 }
+
+// MARK: - 按钮初始化与手势配置
 
 @interface FloatingSpeedButton ()
 @property (nonatomic, assign) DYYYSpeedButtonEdge dyyyActiveDragEdge;
@@ -284,6 +290,8 @@ void updateSpeedButtonVisibility() {
     return NO;
 }
 
+// MARK: - 点击反馈、长按锁定与状态重置
+
 - (void)dyyy_playTapFeedback {
     if (UIAccessibilityIsReduceMotionEnabled()) {
         [UIView performWithoutAnimation:^{
@@ -299,7 +307,7 @@ void updateSpeedButtonVisibility() {
                                    delay:0.0
                                  options:options
                               animations:^{
-                                // 每段各占一半：压缩到 0.75x 后直接复原，不再包含上弹阶段。
+                                // 按压与复原各占一半时长，不做回弹。
                                 [UIView addKeyframeWithRelativeStartTime:0.0
                                                         relativeDuration:0.5
                                                               animations:^{
@@ -331,7 +339,7 @@ void updateSpeedButtonVisibility() {
 
 - (void)handleTouchDown:(UIButton *)sender {
     self.isResponding = YES;
-    // 倍速切换不应继承上一次点击遗留的 transform；该按钮本身没有需要保留的缩放状态。
+    // 按钮无需保留缩放状态；先清除上次点击残留的变换，避免连续点击时叠加。
     [UIView performWithoutAnimation:^{
       self.transform = CGAffineTransformIdentity;
     }];
@@ -351,6 +359,7 @@ void updateSpeedButtonVisibility() {
 }
 
 - (void)handleTouchUpInside:(UIButton *)sender {
+    // 从边缘唤回按钮或切换锁定后，本次抬手不再切换倍速。
     if (self.dyyyJustRestoredFromEdgeHidden) {
         self.dyyyJustRestoredFromEdgeHidden = NO;
         return;
@@ -452,6 +461,8 @@ void updateSpeedButtonVisibility() {
     [self setupGestureRecognizers];
 }
 
+// MARK: - 自动收边与清屏收边的位置恢复
+
 - (void)dyyy_cancelAutoHideTimer {
     if (self.autoHideTimer) {
         [self.autoHideTimer invalidate];
@@ -460,6 +471,7 @@ void updateSpeedButtonVisibility() {
 }
 
 - (void)dyyy_rememberCenterBeforeEdgeHidden {
+    // 自动收边后可能紧接着进入清屏，只保留首次收边前的位置。
     if (self.dyyyHasCenterBeforeEdgeHidden) {
         return;
     }
@@ -481,7 +493,7 @@ void updateSpeedButtonVisibility() {
 }
 
 - (void)dyyy_applyEdgeHiddenState {
-    // 位置锁定只限制拖动，不能阻止自动隐藏计时器收边。
+    // 锁定只限制拖动，不阻止定时收边。
     if (self.isEdgeHidden || self.dyyyEdgeHiddenByClearMode || !DYYYAutoHideSpeedButtonEnabled()) {
         return;
     }
@@ -539,6 +551,8 @@ void updateSpeedButtonVisibility() {
     [self resetFadeTimer];
 }
 
+// MARK: - 边缘指示条与淡出计时
+
 - (void)dyyy_schedulePresentationTimersIfNeeded {
     if (self.isEdgeHidden || self.dyyyEdgeHiddenByClearMode) {
         self.alpha = 0.02;
@@ -558,7 +572,7 @@ void updateSpeedButtonVisibility() {
         return;
     }
 
-    // 自动隐藏产生的边缘条只能依附于当前播放页；清屏边缘态由清屏流程单独管理。
+    // 自动收边的指示条只在当前播放页显示；清屏收边由清屏流程单独控制。
     if (!self.dyyyEdgeHiddenByClearMode && DYYYShouldHideSpeedButton()) {
         [self dyyy_hideEdgeIndicator];
         return;
@@ -680,6 +694,8 @@ void updateSpeedButtonVisibility() {
     [[NSRunLoop mainRunLoop] addTimer:autoHideTimer forMode:NSRunLoopCommonModes];
 }
 
+// MARK: - 吸附边界与默认位置
+
 - (void)dyyyEdgeGeometryForSuperviewSize:(CGSize)size
                                halfWidth:(CGFloat)hw
                               halfHeight:(CGFloat)hh
@@ -702,6 +718,7 @@ void updateSpeedButtonVisibility() {
     *maxAlongEdgeY = size.height - hh - inset;
 }
 
+// 拖到角落时，只有另一条边明显更近才切换，避免来回跳动。
 static const CGFloat kDYYYSpeedButtonEdgeSwitchHysteresis = 12.0;
 
 - (BOOL)dyyyEdgeMetricsWithLeftX:(CGFloat *)leftX
@@ -840,6 +857,8 @@ static const CGFloat kDYYYSpeedButtonEdgeSwitchHysteresis = 12.0;
            [defaults objectForKey:@"DYYYSpeedButtonCenterYPercent"] != nil;
 }
 
+// MARK: - 拖动换边与位置保存
+
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
     if (self.isLocked)
         return;
@@ -936,6 +955,8 @@ static const CGFloat kDYYYSpeedButtonEdgeSwitchHysteresis = 12.0;
     self.center = [self dyyyDefaultCenter];
     [self resetFadeTimer];
 }
+
+// MARK: - 窗口切换与交互状态恢复
 
 - (void)didMoveToSuperview {
     [super didMoveToSuperview];

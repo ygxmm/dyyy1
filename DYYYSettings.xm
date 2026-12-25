@@ -43,8 +43,10 @@ void *kViewModelKey = &kViewModelKey;
 }
 #endif
 
-// 旧 HDR/尺寸的精确归一化由 Foundation 提交 helper 完成，派生键同事务回滚。
-// 图标与偏好提交全部成功后再调用原生服务，失败回滚不留下原生连播副作用。
+// MARK: - 备份提交与原生设置同步
+
+// 提交辅助方法负责归一化旧版 HDR 和尺寸设置，派生键也随原设置一起回滚。
+// 图标和偏好都提交成功后才通知原生服务，避免恢复失败时已改变连播状态。
 static BOOL DYYYCommitValidatedBackup(NSDictionary *settings, NSDictionary<NSString *, NSData *> *icons, BOOL *nativeApplied, NSError **error) {
     if (nativeApplied) *nativeApplied = YES;
     @try {
@@ -122,6 +124,8 @@ extern char **environ;
 #ifdef __cplusplus
 }
 #endif
+
+// MARK: - 设置图标绘制与缓存
 
 static UIImage *DYYYRenderGeneratedSettingTemplateIcon(NSString *cacheName, CGSize requestedSize, void (^drawBlock)(CGContextRef context, CGSize targetSize)) {
     CGSize targetSize = requestedSize;
@@ -216,12 +220,11 @@ static UIImage *DYYYEnableHighFPSIcon(CGSize requestedSize) {
       CGContextSetLineCap(context, kCGLineCapRound);
       CGContextSetLineJoin(context, kCGLineJoinRound);
 
-      // 屏幕外框，呼应「帧率 / 刷新」
+      // 以屏幕轮廓和刷新箭头区分高帧率开关与实时帧率浮窗。
       UIBezierPath *screen = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(3.1, 2.4, 13.8, 15.2) cornerRadius:2.4];
       screen.lineWidth = 1.55;
       [screen stroke];
 
-      // 刷新圆环
       UIBezierPath *ring = [UIBezierPath bezierPathWithArcCenter:CGPointMake(10.0, 9.4)
                                                           radius:3.55
                                                       startAngle:(-55.0 * M_PI / 180.0)
@@ -230,7 +233,6 @@ static UIImage *DYYYEnableHighFPSIcon(CGSize requestedSize) {
       ring.lineWidth = 1.55;
       [ring stroke];
 
-      // 环末端箭头
       UIBezierPath *arrow = [UIBezierPath bezierPath];
       [arrow moveToPoint:CGPointMake(12.55, 5.55)];
       [arrow addLineToPoint:CGPointMake(14.35, 5.05)];
@@ -240,7 +242,6 @@ static UIImage *DYYYEnableHighFPSIcon(CGSize requestedSize) {
       arrow.lineJoinStyle = kCGLineJoinRound;
       [arrow stroke];
 
-      // 底部速度短条，暗示更高刷新
       UIBezierPath *bars = [UIBezierPath bezierPath];
       [bars moveToPoint:CGPointMake(6.4, 15.55)];
       [bars addLineToPoint:CGPointMake(8.0, 15.55)];
@@ -264,12 +265,11 @@ static UIImage *DYYYShowFPSOverlayIcon(CGSize requestedSize) {
       CGContextSetLineCap(context, kCGLineCapRound);
       CGContextSetLineJoin(context, kCGLineJoinRound);
 
-      // 浮窗胶囊外形
       UIBezierPath *pill = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(2.4, 6.4, 15.2, 7.2) cornerRadius:3.6];
       pill.lineWidth = 1.55;
       [pill stroke];
 
-      // 三条高度递进的柱，表示实时帧率
+      // 四条高低不同的竖线表示帧率变化。
       UIBezierPath *bars = [UIBezierPath bezierPath];
       [bars moveToPoint:CGPointMake(5.6, 11.4)];
       [bars addLineToPoint:CGPointMake(5.6, 9.6)];
@@ -434,6 +434,8 @@ static UIImage *DYYYExactInteractionCountsIcon(CGSize requestedSize) {
     });
 }
 
+// MARK: - 单元格图标适配与对齐
+
 @interface AWESettingsTableViewCell : UITableViewCell
 @property(nonatomic, strong) AWESettingItemModel *itemModel;
 @property(nonatomic, strong) UILabel *titleLabel;
@@ -498,6 +500,7 @@ static void DYYYScheduleGeneratedSettingIconReapply(AWESettingsTableViewCell *ce
         return;
     }
 
+    // 同一单元格只安排一组重试，延迟回调按当时绑定的设置项重新取图。
     if (objc_getAssociatedObject(cell, &kDYYYGeneratedSettingIconRetryScheduledKey)) {
         return;
     }
@@ -615,6 +618,8 @@ static void DYYYApplyGeneratedSettingIconToCell(AWESettingsTableViewCell *cell) 
     DYYYApplyGeneratedSettingIconToCellInternal(cell, YES);
 }
 
+// MARK: - 行内选项与文本输入
+
 static NSArray<NSString *> *DYYYInlineOptionsForIdentifier(NSString *identifier) {
     NSDictionary<NSString *, NSArray<NSString *> *> *options = @{
         @"DYYYDefaultSpeed" : @[ @"0.75x", @"1.0x", @"1.25x", @"1.5x", @"2.0x", @"2.5x", @"3.0x" ],
@@ -649,6 +654,7 @@ static BOOL DYYYShouldUseInlineOptions(AWESettingItemModel *itemModel, CGFloat c
         CGFloat titleWidth = ceil([itemModel.title sizeWithAttributes:@{NSFontAttributeName : [UIFont systemFontOfSize:16.0]}].width);
         titleMaxX = 64.0 + titleWidth;
     }
+    // 标题右侧需容纳全部选项和尾部间距，空间不足时不安装分段控件。
     CGFloat availableWidth = contentWidth - titleMaxX - 18.0;
     return DYYYInlineOptionsRequiredWidth(options) <= availableWidth;
 }
@@ -943,6 +949,7 @@ static void DYYYApplyInlineTextFieldToCell(AWESettingsTableViewCell *cell) {
     textField.keyboardType = DYYYInlineTextInputKeyboardType(identifier);
     textField.enabled = itemModel.isEnable;
     textField.alpha = itemModel.isEnable ? 1.0 : 0.35;
+    // 布局刷新可能发生在输入过程中，此时不能用已保存的值覆盖草稿。
     if (!textField.isFirstResponder) {
         textField.text = DYYYInlineTextInputCurrentValue(identifier);
     }
@@ -978,6 +985,8 @@ static void DYYYApplyInlineTextFieldToCell(AWESettingsTableViewCell *cell) {
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
 }
 
+// MARK: - 单元格复用与副标题布局
+
 static BOOL DYYYCellUsesInlineControl(AWESettingsTableViewCell *cell) {
     UIView *options = objc_getAssociatedObject(cell, &kDYYYInlineOptionsSegmentedControlKey);
     UIView *textField = objc_getAssociatedObject(cell, &kDYYYInlineTextFieldKey);
@@ -989,6 +998,7 @@ static void DYYYSetInlineCellChrome(AWESettingsTableViewCell *cell) {
     NSString *identifier = cell.itemModel.identifier ?: @"";
     UIImageView *arrow = cell.arrowImageView;
     NSString *hiddenArrowIdentifier = objc_getAssociatedObject(arrow, &kDYYYArrowHiddenIdentifierKey);
+    // 单元格改绑后丢弃旧行的显示状态，避免把旧箭头的可见性套到新行。
     if (arrow && hiddenArrowIdentifier.length > 0 && ![hiddenArrowIdentifier isEqualToString:identifier]) {
         objc_setAssociatedObject(arrow, &kDYYYArrowHiddenIdentifierKey, nil, OBJC_ASSOCIATION_ASSIGN);
         objc_setAssociatedObject(arrow, &kDYYYArrowOriginalHiddenKey, nil, OBJC_ASSOCIATION_ASSIGN);
@@ -1145,6 +1155,7 @@ static void DYYYApplySubtitleSafeSpacing(AWESettingsTableViewCell *cell) {
         BOOL needsMeasuredWrapping = inlineTextField && inlineTextField.superview;
         if (needsMeasuredWrapping && cell.itemModel.subTitle.length > 0) {
             AWESettingItemModel *itemModel = cell.itemModel;
+            // 宽度变化时从原文重新换行，避免上次插入的换行符参与测量。
             NSString *originalSubtitle = objc_getAssociatedObject(itemModel, &kDYYYOriginalInlineSubtitleKey);
             if (originalSubtitle.length == 0) {
                 originalSubtitle = itemModel.subTitle;
@@ -1315,6 +1326,8 @@ static void DYYYRestartApplicationAfterDelay(NSTimeInterval delay) {
     });
 }
 
+// MARK: - 设置搜索索引
+
 static NSMutableDictionary<NSString *, NSMutableDictionary *> *DYYYSettingsSearchIndexMap(void) {
     static NSMutableDictionary<NSString *, NSMutableDictionary *> *map = nil;
     static dispatch_once_t onceToken;
@@ -1358,6 +1371,7 @@ static NSArray<NSDictionary *> *DYYYSettingsSearchEntriesForSections(NSString *c
                 continue;
             }
 
+            // 路径参与去重，但检索只匹配标题和副标题。
             NSString *identifier = item.identifier.length > 0 ? item.identifier : item.title;
             NSString *entryKey = [NSString stringWithFormat:@"%@|%@|%@", path, identifier, item.title];
             NSString *searchableText = [NSString stringWithFormat:@"%@ %@", item.title ?: @"", item.subTitle ?: @""];
@@ -1374,6 +1388,7 @@ static void DYYYRegisterSearchSections(NSString *categoryTitle, NSArray *section
 
     for (NSDictionary *entry in DYYYSettingsSearchEntriesForSections(categoryTitle, sections)) {
         NSString *entryKey = entry[@"entryKey"];
+        // 同一条目再次注册时替换模型，保留首次注册的顺序。
         if (!indexMap[entryKey]) {
             [orderedKeys addObject:entryKey];
         }
@@ -1448,6 +1463,8 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
     return DYYYSettingsColorFromARGB(usesLightBackground ? 0xC0161823 : 0xC0FFFFFF);
 }
 
+// MARK: - 搜索栏布局与主题
+
 @interface DYYYSettingsSearchCoordinator : NSObject <UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic, weak) AWESettingBaseViewController *settingsVC;
 @property(nonatomic, weak) UINavigationController *navigationController;
@@ -1501,8 +1518,8 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
         return;
     }
 
-    // 直接进入子页时 tableView 可能尚未完成首次布局，宽度仍为 0。
-    // 禁止用 width - 32 创建负宽度视图，否则 UIKit 会留下非零 bounds.origin。
+    // 直接进入子页时，列表可能尚未完成首次布局，宽度仍为零。
+    // 扣除左右边距后将宽度限制为非负值，避免 UIKit 为负宽度视图设置非零的 bounds.origin。
     CGFloat initialWidth = MAX(CGRectGetWidth(tableView.bounds), CGRectGetWidth(self.settingsVC.view.bounds));
     initialWidth = MAX(0.0, initialWidth);
     CGFloat initialContainerWidth = MAX(0.0, initialWidth - 32.0);
@@ -1564,6 +1581,7 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
         return;
     }
 
+    // 固定搜索栏只增加顶部留白。保存原值，移除时不覆盖其他方向的边距。
     self.tableContentInsetBeforeSearchHeader = tableView.contentInset;
     self.tableScrollIndicatorInsetsBeforeSearchHeader = tableView.scrollIndicatorInsets;
     BOOL shouldKeepAtTop = !tableView.window || tableView.contentOffset.y <= -tableView.adjustedContentInset.top + 1.0;
@@ -1622,7 +1640,7 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
     CGFloat containerWidth = MAX(0.0, width - 32.0);
     self.headerView.frame = CGRectMake(CGRectGetMinX(tableFrame), CGRectGetMinY(tableFrame) + automaticTopInset, width, 44);
     self.containerView.frame = CGRectMake(16, 0, containerWidth, 44);
-    // containerView 是非滚动的自有承载视图，bounds 原点必须始终为零。
+    // 搜索框容器不随列表滚动，重置 bounds 原点以免输入框偏移。
     self.containerView.bounds = CGRectMake(0, 0, containerWidth, 44);
     self.containerView.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:self.containerView.bounds cornerRadius:self.containerView.layer.cornerRadius].CGPath;
     self.searchTextField.frame = self.containerView.bounds;
@@ -1724,6 +1742,8 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
     [self updateSearchPlaceholderVisibility];
 }
 
+// MARK: - 搜索结果与返回手势
+
 - (NSArray *)sectionsForSearchText:(NSString *)searchText {
     NSString *query = [searchText lowercaseString];
     if (query.length == 0) {
@@ -1778,7 +1798,7 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
 }
 
 - (void)searchTextDidChange:(UITextField *)textField {
-    // 输入过程中不要反复叠加占位视图和列表的过渡动画，避免阻塞文字即时显示。
+    // 逐字输入时不叠加占位视图和列表的过渡动画，以免延迟文字显示。
     [self updateSearchPlaceholderVisibilityAnimated:NO];
     self.viewModel.sectionDataArray = [self sectionsForSearchText:[self trimmedSearchText]];
     [self.settingsVC.tableView reloadData];
@@ -1798,6 +1818,7 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
         return NO;
     }
 
+    // 首次返回先退出搜索并恢复原分组，不弹出当前设置页。
     self.searchTextField.text = @"";
     [self.searchTextField resignFirstResponder];
     [self updateSearchPlaceholderVisibilityAnimated:YES];
@@ -1820,8 +1841,8 @@ static UIColor *DYYYSettingsSearchPlaceholderColor(BOOL usesLightBackground) {
     }
 
     self.navigationController = navigationController;
-    // 系统返回手势代理由宿主导航控制器管理；搜索态改用独立边缘手势，
-    // 避免多个设置页协调器互相保存为 previous delegate 并形成代理环。
+    // 系统返回手势的代理由宿主管理，搜索时另用边缘手势。
+    // 这样多个设置页的协调器不会互相保存对方为原代理，形成代理环。
     if (!self.searchBackGestureRecognizer) {
         self.searchBackGestureRecognizer = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self action:@selector(handleSearchBackGesture:)];
         self.searchBackGestureRecognizer.edges = UIRectEdgeLeft;
@@ -1937,6 +1958,7 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
         return;
     }
 
+    // 构建索引会调用分类的点击回调；注册分组后须提前返回，避免依次打开子页。
     DYYYSettingsSearchIndexBuilt = YES;
     DYYYBuildingSettingsSearchIndex = YES;
     for (AWESettingItemModel *item in categoryItems) {
@@ -1946,6 +1968,8 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
     }
     DYYYBuildingSettingsSearchIndex = NO;
 }
+
+// MARK: - 宿主设置页与单元格事件
 
 %hook AWESettingBaseViewController
 - (BOOL)useCardUIStyle {
@@ -2088,6 +2112,7 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
 - (void)dyyyInlineTextEditingDidEnd:(UITextField *)textField {
     AWESettingItemModel *itemModel = self.itemModel;
     NSString *configuredIdentifier = objc_getAssociatedObject(self, &kDYYYInlineTextFieldIdentifierKey);
+    // 编辑结束前单元格可能已复用，标识不符时不能把旧文本写入新设置项。
     if (!itemModel.isEnable || ![configuredIdentifier isEqualToString:itemModel.identifier]) {
         textField.text = DYYYInlineTextInputCurrentValue(itemModel.identifier);
         return;
@@ -2114,7 +2139,8 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
 
 %end
 
-// 隐藏掉天气Label
+// MARK: - 侧栏布局与设置入口
+
 %hook AWELeftSideBarWeatherLabel
 - (id)initWithFrame:(CGRect)frame {
     id orig = %orig;
@@ -2123,7 +2149,7 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
 }
 
 - (void)drawTextInRect:(CGRect)rect {
-    // 不做任何绘制，彻底隐藏
+    // 即使宿主重新显示标签，也不绘制天气文字。
 }
 %end
 
@@ -2146,6 +2172,7 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
         if (![accessibilityLabel isEqualToString:@"设置"]) {
             return;
         }
+        // 两种侧栏布局共用按钮标记，重新挂载时先移除同一容器内的旧入口。
         UIView *targetSuperView = self.superview.superview.superview ?: self;
         UIButton *oldBtn = (UIButton *)[targetSuperView viewWithTag:232323];
         if (oldBtn) {
@@ -2270,6 +2297,8 @@ static void DYYYBuildSettingsSearchIndexIfNeeded(NSArray<AWESettingItemModel *> 
 }
 %end
 
+// MARK: - 主设置页与分类子页
+
 #ifdef __cplusplus
 extern "C"
 #endif
@@ -2285,7 +2314,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                   }];
     }
 
-    // 等待视图加载并使用KVO安全访问属性
+    // 在主队列下一轮查找宿主导航栏，仅在支持标题标签时设置标题。
     dispatch_async(dispatch_get_main_queue(), ^{
       if ([settingsVC.view isKindOfClass:[UIView class]]) {
           for (UIView *subview in settingsVC.view.subviews) {
@@ -2303,14 +2332,14 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     AWESettingsViewModel *viewModel = [[%c(AWESettingsViewModel) alloc] init];
     viewModel.colorStyle = 2;
 
-    // 创建主分类列表
+    // 分类入口同时用于构建全局搜索索引，实际分组由各自的点击回调生成。
     AWESettingSectionModel *mainSection = [[%c(AWESettingSectionModel) alloc] init];
     mainSection.sectionHeaderTitle = @"功能";
     mainSection.sectionHeaderHeight = 40;
     mainSection.type = 0;
     NSMutableArray<AWESettingItemModel *> *mainItems = [NSMutableArray array];
 
-    // 创建基本设置分类项
+    // 基本设置
     AWESettingItemModel *basicSettingItem = [[%c(AWESettingItemModel) alloc] init];
     basicSettingItem.identifier = @"DYYYBasicSettings";
     basicSettingItem.title = @"基本设置";
@@ -2320,10 +2349,9 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     basicSettingItem.colorStyle = 2;
     basicSettingItem.isEnable = YES;
     basicSettingItem.cellTappedBlock = ^{
-      // 创建基本设置二级界面的设置项
       NSMutableDictionary *cellTapHandlers = [NSMutableDictionary dictionary];
 
-      // 【播放控制】
+      // 播放控制
       NSMutableArray<AWESettingItemModel *> *playbackItems = [NSMutableArray array];
       NSArray *playbackSettings = @[
           @{
@@ -2410,7 +2438,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [playbackItems addObject:item];
       }
 
-      // 【进度显示】
+      // 进度显示
       NSMutableArray<AWESettingItemModel *> *progressItems = [NSMutableArray array];
       NSArray *progressSettings = @[
           @{
@@ -2466,7 +2494,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [progressItems addObject:item];
       }
 
-      // 【弹幕】
+      // 弹幕
       NSMutableArray<AWESettingItemModel *> *danmuItems = [NSMutableArray array];
       NSArray *danmuSettings = @[
           @{@"identifier" : @"DYYYEnableDanmuColor",
@@ -2497,7 +2525,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [danmuItems addObject:item];
       }
 
-      // 【属地标签】
+      // 属地标签
       NSMutableArray<AWESettingItemModel *> *areaLabelItems = [NSMutableArray array];
       NSArray *areaLabelSettings = @[
           @{@"identifier" : @"DYYYEnableArea",
@@ -2555,7 +2583,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [areaLabelItems addObject:item];
       }
 
-      // 【画质帧率】
+      // 画质帧率
       NSMutableArray<AWESettingItemModel *> *qualityItems = [NSMutableArray array];
       NSArray *qualitySettings = @[
           @{@"identifier" : kDYYYEnableHighFPSSettingIdentifier,
@@ -2625,7 +2653,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                                selectionChanged:^(NSString *selectedValue) {
                                                  item.detail = selectedValue;
                                                  [item refreshCell];
-                                                 // 播放器在起播时已确定 HDR 状态，切换档位后需重新起播才生效
+                                                 // 播放器起播时确定 HDR 状态，切换设置不影响当前视频。
                                                  [DYYYUtils showToast:@"HDR 设置已更新，切换视频后生效"];
                                                }];
               };
@@ -2634,7 +2662,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [qualityItems addObject:item];
       }
 
-      // 【直播】
+      // 直播
       NSMutableArray<AWESettingItemModel *> *liveItems = [NSMutableArray array];
       NSArray *liveSettings = @[
           @{@"identifier" : @"DYYYLiveQuality",
@@ -2683,7 +2711,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [liveItems addObject:item];
       }
 
-      // 【推荐过滤】
+      // 推荐过滤
       NSMutableArray<AWESettingItemModel *> *filterItems = [NSMutableArray array];
       NSArray *filterSettings = @[
           @{@"identifier" : @"DYYYSkipLive",
@@ -2841,7 +2869,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [filterItems addObject:item];
       }
 
-      // 【广告与弹窗】
+      // 广告与弹窗
       NSMutableArray<AWESettingItemModel *> *adsItems = [NSMutableArray array];
       NSArray *adsSettings = @[
           @{@"identifier" : @"DYYYNoAds",
@@ -2872,7 +2900,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [adsItems addObject:item];
       }
 
-      // 【隐私】
+      // 隐私
       NSMutableArray<AWESettingItemModel *> *privacyItems = [NSMutableArray array];
       NSArray *privacySettings = @[
           @{@"identifier" : @"DYYYCommentExactTime",
@@ -2915,7 +2943,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [privacyItems addObject:item];
       }
 
-      // 【二次确认】
+      // 二次确认
       NSMutableArray<AWESettingItemModel *> *securityItems = [NSMutableArray array];
       NSArray *securitySettings = @[
           @{@"identifier" : @"DYYYFollowTips",
@@ -2935,7 +2963,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [securityItems addObject:item];
       }
 
-      // 创建并组织所有section
+      // 列表和搜索索引共用这里的分组顺序，与上方选项的声明顺序不同。
       NSMutableArray *sections = [NSMutableArray array];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"播放控制" items:playbackItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"进度显示" items:progressItems]];
@@ -2955,14 +2983,13 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           return;
       }
 
-      // 创建并推入二级设置页面
       AWESettingBaseViewController *subVC = [DYYYSettingsHelper createSubSettingsViewController:@"基本设置" sections:sections];
       DYYYAttachSubSettingsSearchHeader(subVC, @"基本设置", sections);
       [rootVC.navigationController pushViewController:(UIViewController *)subVC animated:YES];
     };
     [mainItems addObject:basicSettingItem];
 
-    // 创建界面设置分类项
+    // 界面设置
     AWESettingItemModel *uiSettingItem = [[%c(AWESettingItemModel) alloc] init];
     uiSettingItem.identifier = @"DYYYUISettings";
     uiSettingItem.title = @"界面设置";
@@ -2972,10 +2999,9 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     uiSettingItem.colorStyle = 2;
     uiSettingItem.isEnable = YES;
     uiSettingItem.cellTappedBlock = ^{
-      // 创建界面设置二级界面的设置项
       NSMutableDictionary *cellTapHandlers = [NSMutableDictionary dictionary];
 
-      // 【首页布局】
+      // 首页布局
       NSMutableArray<AWESettingItemModel *> *homeLayoutItems = [NSMutableArray array];
       NSArray *homeLayoutSettings = @[
           @{
@@ -3015,7 +3041,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [homeLayoutItems addObject:item];
       }
 
-      // 【透明度设置】分类
+      // 透明度设置
       NSMutableArray<AWESettingItemModel *> *transparencyItems = [NSMutableArray array];
       NSArray *transparencySettings = @[
           @{@"identifier" : @"DYYYTopBarTransparent",
@@ -3060,7 +3086,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [transparencyItems addObject:item];
       }
 
-      // 【缩放与大小】分类
+      // 缩放与大小
       NSMutableArray<AWESettingItemModel *> *scaleItems = [NSMutableArray array];
       NSArray *scaleSettings = @[
           @{@"identifier" : @"DYYYElementScale",
@@ -3110,7 +3136,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [scaleItems addObject:item];
       }
 
-      // 【标题自定义】分类
+      // 标题自定义
       NSMutableArray<AWESettingItemModel *> *titleItems = [NSMutableArray array];
       NSArray *titleSettings = @[
           @{@"identifier" : @"DYYYModifyTopTabText",
@@ -3169,7 +3195,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [titleItems addObject:item];
       }
 
-      // 【图标自定义】分类
+      // 图标自定义
       NSMutableArray<AWESettingItemModel *> *iconItems = [NSMutableArray array];
 
       [iconItems addObject:[DYYYSettingsHelper createIconCustomizationItemWithIdentifier:@"DYYYIconLikeBefore" title:@"未点赞图标" svgIcon:@"ic_heart_outlined_20" saveFile:@"like_before.png"]];
@@ -3186,13 +3212,11 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"缩放与大小" items:scaleItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"标题自定义" items:titleItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"图标自定义" items:iconItems]];
-      // 创建并组织所有section
       DYYYRegisterSearchSections(@"界面设置", sections);
       if (DYYYBuildingSettingsSearchIndex) {
           return;
       }
 
-      // 创建并推入二级设置页面
       AWESettingBaseViewController *subVC = [DYYYSettingsHelper createSubSettingsViewController:@"界面设置" sections:sections];
       DYYYAttachSubSettingsSearchHeader(subVC, @"界面设置", sections);
       [rootVC.navigationController pushViewController:(UIViewController *)subVC animated:YES];
@@ -3200,7 +3224,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
 
     [mainItems addObject:uiSettingItem];
 
-    // 创建隐藏设置分类项
+    // 隐藏设置
     AWESettingItemModel *hideSettingItem = [[%c(AWESettingItemModel) alloc] init];
     hideSettingItem.identifier = @"DYYYHideSettings";
     hideSettingItem.title = @"隐藏设置";
@@ -3210,9 +3234,8 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     hideSettingItem.colorStyle = 2;
     hideSettingItem.isEnable = YES;
     hideSettingItem.cellTappedBlock = ^{
-      // 创建隐藏设置二级界面的设置项
 
-      // 【主界面元素】分类
+      // 主界面元素
       NSMutableArray<AWESettingItemModel *> *mainUiItems = [NSMutableArray array];
       NSArray *mainUiSettings = @[
           @{
@@ -3288,7 +3311,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [mainUiItems addObject:item];
       }
 
-      // 【视频播放界面】分类
+      // 视频播放界面
       NSMutableArray<AWESettingItemModel *> *videoUiItems = [NSMutableArray array];
       NSArray *videoUiSettings = @[
           @{@"identifier" : @"DYYYHideEntry",
@@ -3414,7 +3437,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [videoUiItems addObject:item];
       }
 
-      // 【侧边栏】分类
+      // 侧边栏元素
       NSMutableArray<AWESettingItemModel *> *sidebarItems = [NSMutableArray array];
       NSArray *sidebarSettings = @[
           @{@"identifier" : @"DYYYHideSidebarRecentApps",
@@ -3444,7 +3467,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [sidebarItems addObject:item];
       }
 
-      // 【消息页与我的页】分类
+      // 消息页与我的页
       NSMutableArray<AWESettingItemModel *> *messageAndMineItems = [NSMutableArray array];
       NSArray *messageAndMineSettings = @[
           @{@"identifier" : @"DYYYHidePushBanner",
@@ -3523,7 +3546,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [messageAndMineItems addObject:item];
       }
 
-      // 【提示与位置信息】分类
+      // 提示与位置信息
       NSMutableArray<AWESettingItemModel *> *infoItems = [NSMutableArray array];
       NSArray *infoSettings = @[
           @{@"identifier" : @"DYYYHideLiveView",
@@ -3820,7 +3843,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [infoItems addObject:item];
       }
 
-      // 【直播界面净化】分类
+      // 直播间界面
       NSMutableArray<AWESettingItemModel *> *livestreamItems = [NSMutableArray array];
       NSArray *livestreamSettings = @[
           @{@"identifier" : @"DYYYHideLivePlayground",
@@ -3958,7 +3981,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [livestreamItems addObject:item];
       }
 
-      // 【长按面板】分类
+      // 隐藏面板功能
       NSMutableArray<AWESettingItemModel *> *modernpanels = [NSMutableArray array];
       NSArray *modernpanelSettings = @[
           @{
@@ -3982,7 +4005,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       for (NSDictionary *dict in modernpanelSettings) {
           AWESettingItemModel *item = [DYYYSettingsHelper createSettingItem:dict];
 
-          // 特殊处理隐藏面板项目选项（文本输入）
+          // 隐藏项目列表用文本编辑，示例只作占位提示，不参与保存。
           if ([item.identifier isEqualToString:@"DYYYHidePanelItems"]) {
               NSString *savedItems = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYHidePanelItems"];
               item.detail = savedItems.length > 0 ? savedItems : @"";
@@ -4006,7 +4029,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [modernpanels addObject:item];
       }
 
-      // 【长按评论分类】
+      // 隐藏长按评论功能
       NSMutableArray<AWESettingItemModel *> *commentpanel = [NSMutableArray array];
       NSArray *commentpanelSettings = @[
           @{@"identifier" : @"DYYYHideCommentShareToFriends",
@@ -4059,7 +4082,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           AWESettingItemModel *item = [DYYYSettingsHelper createSettingItem:dict];
           [commentpanel addObject:item];
       }
-      // 创建并组织所有section
       NSMutableArray *sections = [NSMutableArray array];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"主界面元素" items:mainUiItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"视频播放界面" items:videoUiItems]];
@@ -4074,14 +4096,13 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           return;
       }
 
-      // 创建并推入二级设置页面
       AWESettingBaseViewController *subVC = [DYYYSettingsHelper createSubSettingsViewController:@"隐藏设置" sections:sections];
       DYYYAttachSubSettingsSearchHeader(subVC, @"隐藏设置", sections);
       [rootVC.navigationController pushViewController:(UIViewController *)subVC animated:YES];
     };
     [mainItems addObject:hideSettingItem];
 
-    // 创建顶栏移除分类项
+    // 顶栏移除
     AWESettingItemModel *removeSettingItem = [[%c(AWESettingItemModel) alloc] init];
     removeSettingItem.identifier = @"DYYYRemoveSettings";
     removeSettingItem.title = @"顶栏移除";
@@ -4091,7 +4112,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     removeSettingItem.colorStyle = 2;
     removeSettingItem.isEnable = YES;
     removeSettingItem.cellTappedBlock = ^{
-      // 创建顶栏移除二级界面的设置项
       NSMutableArray<AWESettingItemModel *> *removeSettingsItems = [NSMutableArray array];
       NSArray *removeSettings = @[
           @{@"identifier" : @"DYYYHideHotContainer",
@@ -4209,7 +4229,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     };
     [mainItems addObject:removeSettingItem];
 
-    // 创建增强设置分类项
+    // 增强设置
     AWESettingItemModel *enhanceSettingItem = [[%c(AWESettingItemModel) alloc] init];
     enhanceSettingItem.identifier = @"DYYYEnhanceSettings";
     enhanceSettingItem.title = @"增强设置";
@@ -4219,10 +4239,9 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     enhanceSettingItem.colorStyle = 2;
     enhanceSettingItem.isEnable = YES;
     enhanceSettingItem.cellTappedBlock = ^{
-      // 创建增强设置二级界面的设置项
       NSMutableDictionary *cellTapHandlers = [NSMutableDictionary dictionary];
 
-      // 【账号与登录】
+      // 账号与登录
       NSMutableArray<AWESettingItemModel *> *accountItems = [NSMutableArray array];
       AWESettingItemModel *loginBypassItem = [DYYYSettingsHelper createSettingItem:@{
           @"identifier" : @"DYYYEnableLoginBypass",
@@ -4234,7 +4253,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       }];
       [accountItems addObject:loginBypassItem];
 
-      // 【长按面板设置】分类
+      // 长按面板设置
       NSMutableArray<AWESettingItemModel *> *longPressItems = [NSMutableArray array];
       NSArray *longPressSettings = @[
           @{@"identifier" : @"DYYYLongPressSaveVideo",
@@ -4304,7 +4323,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [longPressItems addObject:item];
       }
 
-      // 【媒体保存】分类
+      // 媒体保存
       NSMutableArray<AWESettingItemModel *> *downloadItems = [NSMutableArray array];
       NSArray *downloadSettings = @[
           @{
@@ -4391,17 +4410,16 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       for (NSDictionary *dict in downloadSettings) {
           AWESettingItemModel *item = [DYYYSettingsHelper createSettingItem:dict cellTapHandlers:cellTapHandlers];
 
-          // 相册作品信息默认关闭；首次展示设置页时同步默认值，
-          // 避免 UI 和保存链路对缺少 key 的默认判断不一致。
+          // 首次构建此行时，仅在偏好缺失时补写关闭状态。
+          // 这样设置页与保存流程对相册作品信息使用相同的默认值。
           if ([item.identifier isEqualToString:kDYYYAlbumMediaDescriptionSettingIdentifier] &&
               ![[NSUserDefaults standardUserDefaults] objectForKey:kDYYYAlbumMediaDescriptionSettingIdentifier]) {
               [DYYYSettingsHelper setUserDefaults:@NO forKey:kDYYYAlbumMediaDescriptionSettingIdentifier];
               item.isSwitchOn = NO;
           }
 
-          // 特殊处理接口解析保存媒体选项
+          // 接口地址由行内输入框编辑，取消整行点击以免同时弹出输入框。
           if ([item.identifier isEqualToString:@"DYYYInterfaceDownload"]) {
-              // 获取已保存的接口URL
               NSString *savedURL = [[NSUserDefaults standardUserDefaults] objectForKey:@"DYYYInterfaceDownload"];
               item.detail = savedURL.length > 0 ? savedURL : @"不填关闭";
               item.cellTappedBlock = nil;
@@ -4409,7 +4427,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [downloadItems addObject:item];
       }
 
-      // 【ABTest】分类
+      // ABTest 配置管理
       NSMutableArray<AWESettingItemModel *> *hotUpdateItems = [NSMutableArray array];
       NSArray *hotUpdateSettings = @[
           @{@"identifier" : @"DYYYABTestBlockEnabled",
@@ -4454,18 +4472,17 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
             @"imageName" : @"ic_trash_outlined_20"}
       ];
 
-      // --- 声明一个__block变量来持有SaveABTestConfigFileitem ---
+      // 刷新回调先于各行创建，通过共享引用访问随后绑定的设置项。
       __block AWESettingItemModel *saveABTestConfigFileItemRef = nil;
       __block AWESettingItemModel *remoteURLItemRef = nil;
       __block AWESettingItemModel *checkUpdateItemRef = nil;
       __block AWESettingItemModel *loadConfigItemRef = nil;
       __block AWESettingItemModel *deleteConfigItemRef = nil;
-      // --- 定义一个用于刷新SaveABTestConfigFileitem的局部block ---
       void (^refreshSaveABTestConfigFileItem)(void) = ^{
         if (!saveABTestConfigFileItemRef)
             return;
 
-        // 在后台队列执行文件状态检查和大小获取
+        // 在后台读取文件属性，文件不存在或属性读取失败时禁用导出。
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
           __weak AWESettingItemModel *weakSaveItem = saveABTestConfigFileItemRef;
           __strong AWESettingItemModel *strongSaveItem = weakSaveItem;
@@ -4501,9 +4518,8 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               }
           }
 
-          // 回到主线程更新 UI
+          // 回到主队列后重新检查设置项是否存在，再更新说明与可用状态。
           dispatch_async(dispatch_get_main_queue(), ^{
-            // 在主线程更新 UI 前检查 item 是否仍然存在
             __strong AWESettingItemModel *strongSaveItemAgain = weakSaveItem;
             if (strongSaveItemAgain) {
                 strongSaveItemAgain.detail = detailText;
@@ -4514,6 +4530,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
         });
       };
 
+      // 远程模式禁用本地载入与删除；本地配置已加载时禁用远程操作。
       void (^refreshConfigConflictState)(void) = ^{
         BOOL remoteMode = [DYYYABTestHook isRemoteMode];
         BOOL localLoaded = [DYYYABTestHook isLocalConfigLoaded];
@@ -4670,7 +4687,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               item.detail = @"(获取中...)";
               item.isEnable = NO;
 
-              // 在后台队列获取数据并更新 UI
+              // 在后台序列化当前配置以估算大小，成功后才在主队列启用该行。
               dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 __weak AWESettingItemModel *weakItem = item;
                 __strong AWESettingItemModel *strongItem = weakItem;
@@ -4699,7 +4716,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                     }
                 }
 
-                // 回到主线程更新 UI
                 dispatch_async(dispatch_get_main_queue(), ^{
                   __strong AWESettingItemModel *strongItemAgain = weakItem;
                   if (strongItemAgain) {
@@ -4789,7 +4805,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                     return;
                 }
 
-                // 创建临时文件
+                // 文档选择器导出带时间戳的临时副本，不直接使用本地配置文件。
                 NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
                 [formatter setDateFormat:@"yyyyMMdd_HHmmss"];
                 NSString *timestamp = [formatter stringFromDate:[NSDate date]];
@@ -4878,7 +4894,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       }
       refreshConfigConflictState();
 
-      // 【交互增强】分类
+      // 交互增强
       NSMutableArray<AWESettingItemModel *> *interactionItems = [NSMutableArray array];
       NSArray *interactionSettings = @[
           @{
@@ -5152,7 +5168,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           [interactionItems addObject:item];
       }
 
-      // 创建并组织所有section
       NSMutableArray *sections = [NSMutableArray array];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"长按面板设置" items:longPressItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"媒体保存" items:downloadItems]];
@@ -5166,7 +5181,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           return;
       }
 
-      // 创建并推入二级设置页面
       AWESettingBaseViewController *subVC = [DYYYSettingsHelper createSubSettingsViewController:@"增强设置" sections:sections];
       DYYYAttachSubSettingsSearchHeader(subVC, @"增强设置", sections);
       [rootVC.navigationController pushViewController:(UIViewController *)subVC animated:YES];
@@ -5174,7 +5188,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
 
     [mainItems addObject:enhanceSettingItem];
 
-    // 创建悬浮按钮设置分类项
+    // 悬浮按钮
     AWESettingItemModel *floatButtonSettingItem = [[%c(AWESettingItemModel) alloc] init];
     floatButtonSettingItem.identifier = @"DYYYFloatButtonSettings";
     floatButtonSettingItem.title = @"悬浮按钮";
@@ -5184,9 +5198,8 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     floatButtonSettingItem.colorStyle = 2;
     floatButtonSettingItem.isEnable = YES;
     floatButtonSettingItem.cellTappedBlock = ^{
-      // 创建悬浮按钮设置二级界面的设置项
 
-      // 快捷倍速section
+      // 快捷倍速
       NSMutableArray<AWESettingItemModel *> *speedButtonItems = [NSMutableArray array];
 
       AWESettingItemModel *enableSpeedButton = [DYYYSettingsHelper
@@ -5329,6 +5342,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               [speedDependentItems addObject:item];
           }
       }
+      // 自动隐藏和等待时间还受贴边状态控制，不能直接沿用倍速总开关的值。
       void (^refreshSpeedDependentItems)(void) = ^{
         for (AWESettingItemModel *item in speedDependentItems) {
             [DYYYSettingsHelper applyDependencyRulesForItem:item];
@@ -5390,10 +5404,9 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
         refreshSpeedDependentItems();
       };
 
-      // 一键清屏section
+      // 一键清屏
       NSMutableArray<AWESettingItemModel *> *clearButtonItems = [NSMutableArray array];
 
-      // 清屏按钮
       AWESettingItemModel *enableClearButton = [DYYYSettingsHelper
           createSettingItem:
               @{@"identifier" : @"DYYYEnableFloatClearButton",
@@ -5437,13 +5450,10 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       };
       [clearButtonItems addObject:clearResetPositionItem];
 
-      // 添加清屏按钮大小配置项
-
-      // 添加清屏按钮大小配置项
       AWESettingItemModel *clearButtonSizeItem = [[%c(AWESettingItemModel) alloc] init];
       clearButtonSizeItem.identifier = @"DYYYEnableFloatClearButtonSize";
       clearButtonSizeItem.title = @"清屏按钮大小";
-      // 获取当前的按钮大小，如果没有设置则默认为40
+      // 未设置尺寸或保存值为零时，按默认大小 40 显示。
       CGFloat currentClearButtonSize = [[NSUserDefaults standardUserDefaults] floatForKey:@"DYYYEnableFloatClearButtonSize"] ?: 40;
       clearButtonSizeItem.detail = [NSString stringWithFormat:@"%.0f", currentClearButtonSize];
       clearButtonSizeItem.type = 0;
@@ -5454,14 +5464,12 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       clearButtonSizeItem.cellTappedBlock = nil;
       [clearButtonItems addObject:clearButtonSizeItem];
 
-      // 添加清屏按钮自定义图标选项
       AWESettingItemModel *clearButtonIcon = [DYYYSettingsHelper createIconCustomizationItemWithIdentifier:@"DYYYClearButtonIcon"
                                                                                                      title:@"清屏按钮图标"
                                                                                                    svgIcon:@"ic_roaming_outlined"
                                                                                                   saveFile:@"qingping.gif"];
 
       [clearButtonItems addObject:clearButtonIcon];
-      // 清屏隐藏弹幕
       AWESettingItemModel *hideDanmakuButton = [DYYYSettingsHelper
           createSettingItem:
               @{@"identifier" : @"DYYYHideDanmaku",
@@ -5480,7 +5488,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           @"imageName" : @"ic_eyeslash_outlined_16"
       }];
       [clearButtonItems addObject:enableqingButton];
-      // 清屏隐藏时间进度
+      // 隐藏进度仍允许在原位置拖动，与移除进度互斥。
       AWESettingItemModel *enableqingButton1 = [DYYYSettingsHelper createSettingItem:@{
           @"identifier" : @"DYYYHideTimeProgress",
           @"title" : @"清屏隐藏进度",
@@ -5525,7 +5533,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           @"imageName" : @"ic_eyeslash_outlined_16"
       }];
       [clearButtonItems addObject:hideSpeedButtonItem];
-      // 清屏后隐藏清屏按钮自身（仍可点击恢复）
+      // 清屏后仅隐藏按钮外观，保留点击恢复的入口。
       AWESettingItemModel *hideClearButtonOnTap = [DYYYSettingsHelper createSettingItem:@{
           @"identifier" : @"DYYYHideClearButtonOnTap",
           @"title" : @"清屏隐藏清屏按钮",
@@ -5574,6 +5582,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               continue;
           }
           item.switchChangedBlock = ^{
+            // 原回调先保存开关值，再让清屏按钮读取新配置。
             originalClearSwitchChangedBlock();
             reloadClearButtonConfiguration();
             if (item == enableClearButton) {
@@ -5582,7 +5591,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           };
       }
 
-      // 创建并组织所有section
       NSMutableArray *sections = [NSMutableArray array];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"快捷倍速" items:speedButtonItems]];
       [sections addObject:[DYYYSettingsHelper createSectionWithTitle:@"一键清屏" items:clearButtonItems]];
@@ -5592,14 +5600,13 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           return;
       }
 
-      // 创建并推入二级设置页面
       AWESettingBaseViewController *subVC = [DYYYSettingsHelper createSubSettingsViewController:@"悬浮按钮" sections:sections];
       DYYYAttachSubSettingsSearchHeader(subVC, @"悬浮按钮", sections);
       [rootVC.navigationController pushViewController:(UIViewController *)subVC animated:YES];
     };
     [mainItems addObject:floatButtonSettingItem];
 
-    // 创建备份设置分类
+    // 设置备份与恢复
     AWESettingSectionModel *backupSection = [[%c(AWESettingSectionModel) alloc] init];
     backupSection.sectionHeaderTitle = @"备份";
     backupSection.sectionHeaderHeight = 40;
@@ -5618,7 +5625,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     backupItem.cellTappedBlock = ^{
       @autoreleasepool {
       @try {
-      // 获取所有以DYYY开头的NSUserDefaults键值
+      // 只导出插件偏好，图标数据从文件重建，不复用偏好里的旧副本。
       NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
       NSDictionary *allDefaults = [defaults dictionaryRepresentation];
       NSMutableDictionary *dyyySettings = [NSMutableDictionary dictionary];
@@ -5629,7 +5636,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           }
       }
 
-      // 查找并添加图标文件
+      // 图标读取失败时，由用户决定是否仅备份设置。
       NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
       NSError *iconError = nil;
       NSDictionary *rawIcons = DYYYReadSettingsBackupIcons([NSURL fileURLWithPath:documentsPath isDirectory:YES], &iconError);
@@ -5638,16 +5645,14 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           NSMutableDictionary *iconBase64Dict = [NSMutableDictionary dictionary];
           for (NSString *name in icons) iconBase64Dict[name] = [icons[name] base64EncodedStringWithOptions:0];
 
-          // 将图标Base64数据添加到备份设置中
           if (iconBase64Dict.count > 0) {
               dyyySettings[@"DYYYIconsBase64"] = iconBase64Dict;
           }
 
-          // 转换为JSON数据
           NSError *error = nil;
           id jsonObject = DYYYJSONSafeObject(dyyySettings);
           NSData *sortedJsonData = [NSJSONSerialization dataWithJSONObject:jsonObject options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:&error];
-          // 导出沿用旧 JSON 结构，但不能生成恢复入口将拒绝的半有效备份。
+          // 沿用旧版 JSON 结构，导出前按恢复入口的规则校验，避免生成无法恢复的备份。
           if (!sortedJsonData || !DYYYValidateSettingsBackupData(sortedJsonData, &error)) {
               [DYYYUtils showToast:error.localizedDescription ?: @"备份失败：无法序列化设置数据"];
               return;
@@ -5664,13 +5669,11 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               return;
           }
 
-          // 创建文档选择器让用户选择保存位置
           NSURL *tempFileURL = [NSURL fileURLWithPath:tempFilePath];
           UIDocumentPickerViewController *documentPicker = [[UIDocumentPickerViewController alloc] initWithURLs:@[ tempFileURL ] inMode:UIDocumentPickerModeExportToService];
           DYYYBackupPickerDelegate *pickerDelegate = [[DYYYBackupPickerDelegate alloc] init];
-          pickerDelegate.tempFilePath = tempFilePath; // 设置临时文件路径
+          pickerDelegate.tempFilePath = tempFilePath;
           pickerDelegate.completionBlock = ^(NSURL *url) {
-            // 备份成功
             [DYYYUtils showToast:(icons ? @"备份成功" : @"设置已备份（不含图标）")];
           };
           static char kDYYYBackupPickerDelegateKey;
@@ -5700,7 +5703,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     };
     [backupItems addObject:backupItem];
 
-    // 添加恢复设置
+    // 恢复设置
     AWESettingItemModel *restoreItem = [[%c(AWESettingItemModel) alloc] init];
     restoreItem.identifier = @"DYYYRestoreSettings";
     restoreItem.title = @"恢复设置";
@@ -5714,7 +5717,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       UIDocumentPickerViewController *documentPicker = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:@[ @"public.json", @"public.text" ] inMode:UIDocumentPickerModeImport];
       documentPicker.allowsMultipleSelection = NO;
 
-      // 设置委托
       DYYYBackupPickerDelegate *pickerDelegate = [[DYYYBackupPickerDelegate alloc] init];
       pickerDelegate.completionBlock = ^(NSURL *url) {
         if (!url) {
@@ -5727,7 +5729,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
           @autoreleasepool {
           @try {
-          // 完整先验期间不创建图标目录、不写入偏好，坏项目不能被跳过后部分导入。
+          // 先校验整份备份；校验通过前不创建图标目录、不写偏好，避免只恢复部分内容。
           NSError *validationError = nil;
           NSData *jsonData = DYYYReadSettingsBackupData(url, &validationError);
           DYYYValidatedSettingsBackup *backup = jsonData ? DYYYValidateSettingsBackupData(jsonData, &validationError) : nil;
@@ -5737,7 +5739,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
               return;
           }
           NSDictionary *settings = DYYYAutoPlayNormalizeBackup(backup.settings);
-          // 统一在主队列提交，避免两个恢复操作交错，也保留原生连播的主线程应用。
+          // 在主队列串行提交，避免多次恢复交错，并确保在主线程应用原生连播设置。
           dispatch_async(dispatch_get_main_queue(), ^{
             BOOL applied = YES;
             NSError *writeError = nil;
@@ -5765,7 +5767,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     [backupItems addObject:restoreItem];
     backupSection.itemArray = backupItems;
 
-    // 创建清理section
+    // 设置与缓存清理
     AWESettingSectionModel *cleanupSection = [[%c(AWESettingSectionModel) alloc] init];
     cleanupSection.sectionHeaderTitle = @"清理";
     cleanupSection.sectionHeaderHeight = 40;
@@ -5787,7 +5789,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           cancelButtonText:@"清除抖音设置"
           confirmButtonText:@"清除插件设置"
           cancelAction:^{
-            // 清除抖音设置的确认对话框
+            // 清除宿主设置会删除偏好文件，需单独确认。
             [DYYYBottomAlertView showAlertWithTitle:@"清除抖音设置"
                                             message:@"确定要清除抖音所有设置吗？\n这将无法恢复，应用会自动退出！"
                                           avatarURL:nil
@@ -5820,7 +5822,6 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
           closeAction:^{
           }
           confirmAction:^{
-            // 清除插件设置的确认对话框
             [DYYYBottomAlertView showAlertWithTitle:@"清除插件设置"
                                             message:@"确定要清除所有插件设置吗？\n这将无法恢复！"
                                           avatarURL:nil
@@ -5829,7 +5830,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                        cancelAction:nil
                                         closeAction:nil
                                       confirmAction:^{
-                                        // 获取所有以DYYY开头的NSUserDefaults键值并清除
+                                        // 只移除带 DYYY 前缀的偏好，保留宿主的其他设置。
                                         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
                                         NSDictionary *allDefaults = [defaults dictionaryRepresentation];
 
@@ -5894,7 +5895,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
       if (!strongCleanCacheItem || !strongCleanCacheItem.isEnable) {
           return;
       }
-      // Disable the button to prevent multiple triggers
+      // 后台清理完成前禁用该行，避免重复执行。
       strongCleanCacheItem.isEnable = NO;
       strongCleanCacheItem.detail = @"清理中...";
       [strongCleanCacheItem refreshCell];
@@ -5904,7 +5905,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
             [DYYYUtils removeAllContentsAtPath:basePath];
         }
 
-        // 修复搜索界面的猜你想搜和猜你想看
+        // 一并清理搜索推荐的元数据，避免“猜你想搜”和“猜你想看”沿用旧缓存。
         NSFileManager *fileManager = [NSFileManager defaultManager];
         NSString *activeMetadataFilePath = libraryDir.length > 0 ? [libraryDir stringByAppendingPathComponent:@"Application Support/gurd_cache/.active_metadata"] : nil;
         if (activeMetadataFilePath.length > 0 && [fileManager fileExistsAtPath:activeMetadataFilePath]) {
@@ -5932,14 +5933,13 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
 
     cleanupSection.itemArray = cleanupItems;
 
-    // 创建关于分类
+    // 关于插件与开源协议
     AWESettingSectionModel *aboutSection = [[%c(AWESettingSectionModel) alloc] init];
     aboutSection.sectionHeaderTitle = @"关于";
     aboutSection.sectionHeaderHeight = 40;
     aboutSection.type = 0;
     NSMutableArray<AWESettingItemModel *> *aboutItems = [NSMutableArray array];
 
-    // 添加关于
     AWESettingItemModel *aboutItem = [[%c(AWESettingItemModel) alloc] init];
     aboutItem.identifier = @"DYYYAbout";
     aboutItem.title = @"关于插件";
@@ -6003,6 +6003,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     mainSection.itemArray = mainItems;
     aboutSection.itemArray = aboutItems;
 
+    // 先收集各分类的子项，再补充直接显示在主页面上的操作。
     DYYYResetSettingsSearchIndex();
     DYYYBuildSettingsSearchIndexIfNeeded(mainItems);
     DYYYRegisterSearchSections(@"DYYY", @[ cleanupSection, backupSection, aboutSection ]);
@@ -6014,13 +6015,15 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
     [rootVC.navigationController pushViewController:(UIViewController *)settingsVC animated:YES];
 }
 
+// MARK: - 宿主设置列表入口
+
 %hook AWESettingsViewModel
 - (NSArray *)sectionDataArray {
     NSArray *originalSections = %orig;
     BOOL sectionExists = NO;
     BOOL isMainSettingsPage = NO;
 
-    // 遍历检查是否已存在DYYY部分
+    // 用“账号”分组识别宿主设置首页，并检查已有入口，避免重复插入。
     for (AWESettingSectionModel *section in originalSections) {
         if ([section.sectionHeaderTitle isEqualToString:DYYY_NAME]) {
             sectionExists = YES;

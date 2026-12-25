@@ -5,7 +5,40 @@ Usage: python3 check_r2_order.py --baseline /path/to/fix --candidate /path/to/or
 The model checks ordering rules; source assertions separately check their wiring.
 """
 import argparse
+import re
 from pathlib import Path
+
+
+def panel_failures(panel, entry):
+    # 分别核对两个入口，避免一边漏调、另一边重复调用却凑够总数。
+    code = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"', ' ', panel, flags=re.S)
+    builder = 'DYYYLongPressAppendMenuItems'
+    call = builder + '<decltype(self)>(self, viewModels, options);'
+    failures = []
+    for owner in ('AWEModernLongPressPanelTableViewController', 'AWELongPressPanelTableViewController'):
+        methods = re.findall(r'^%hook\s+' + owner + r'\s+- \(NSArray \*\)dataArray \{(.*?)^\}', code, re.M | re.S)
+        if len(methods) != 1 or methods[0].count(call) != 1:
+            failures.append(owner + '.dataArray 必须且只应组装一次共用菜单')
+            continue
+        flag = 'YES' if owner.startswith('AWEModern') else 'NO'
+        select = 'DYYYLongPressFilterOriginalGroups(originalArray, simplifyPanel, ' + flag + ');'
+        block = methods[0]
+        if (block.count(select) != 1 or block.count('%orig') != 1 or
+                not block.index('%orig') < block.index(select) < block.index(call)):
+            failures.append(owner + ' 应在原生数据源返回后按本面板类型筛选，再组装菜单')
+    if code.count('if (modern) filteredGroup.isModern = groupModel.isModern;') != 1:
+        failures.append('只有新版面板应复制原生分组的样式标记')
+    # 顶格右花括号界定函数；收集器只能由共用菜单里的“制作视频”动作调用。
+    bodies = re.findall(r'^static void ' + builder + r'\([^)]*\) \{(.*?)^\}', code, re.M | re.S)
+    if len(bodies) != 1 or code.count(builder) != 3:
+        failures.append('expected one shared menu builder and exactly two calls')
+    else:
+        actions = re.findall(r'createVideoViewModel\.action = \^\{(.*?)\};', bodies[0], re.S)
+        collector = '[DYYYManager ' + entry + 'awemeModel.albumImages music:awemeModel.music];'
+        calls = re.findall(r'\b' + entry.rstrip(':') + r'\s*:', code)
+        if len(actions) != 1 or collector not in actions[0] or len(calls) != 1:
+            failures.append('only the shared create-video action must call the ordered album collector once')
+    return failures
 
 
 def source_failures(root):
@@ -51,8 +84,9 @@ def source_failures(root):
     panel = (root / "DYYYLongPressPanel.xm").read_text()
     main = (root / "DYYY.xm").read_text()
     entry = 'createVideoFromAlbumImages:'
-    if panel.count('[DYYYManager ' + entry) != 2 or main.count('[DYYYManager ' + entry) != 1:
-        failures.append('three UI actions must share the ordered album collector')
+    failures.extend(panel_failures(panel, entry))
+    if main.count('[DYYYManager ' + entry) != 1:
+        failures.append('main UI action must call the ordered album collector once')
     if entry not in header or manager.count('+ (void)' + entry) != 1:
         failures.append('missing unique collector or declaration')
     if '[DYYYManager createVideoFromMedia:' in panel + main:

@@ -14,7 +14,9 @@
 #import <stdlib.h>
 #import <string.h>
 
-// Bind only objects passed by the exact inner/section/list callbacks. No UIKit
+// MARK: - 评论面板状态与回调绑定
+
+// 只绑定由内部面板、分区和列表的指定回调传入的对象。
 // tree walk, responder walk, child-controller search, or visible-cell scan.
 static Class innerClass, outerClass, listClass, cellClass, emptyCellClass, magicClass;
 static Class nativeFullClass, buttonsClass, bodyClass, sectionClass, holderClass, listHolderClass;
@@ -29,8 +31,7 @@ static IMP origSectionItemController, origSectionHeight;
 static IMP origListSetup, origListCustomLayout, origCellLayout, origCellReuse, origEmptyCellLayout, origEmptyCellReuse, origButtonLayout;
 static IMP origClose, origTapAction;
 static BOOL metadataReady, emptyReady, expansionReady;
-// Synchronous native section callback scope: lets a list setup nested inside
-// the native item-controller callback be confirmed against its actual return.
+// 列表可能在原生分区回调中同步初始化。先暂存列表，等回调返回后再核对所属控制器。
 static id pendingSectionState, pendingSection, pendingTab, pendingListController, pendingListCollection;
 static long long pendingTabIndex;
 
@@ -81,8 +82,8 @@ static long long pendingTabIndex;
 @implementation DYYYPanelGlass
 @end
 
-// A page can reuse both controllers without asking its tab delegate again.
-// The page retains only this rendezvous; closing a panel revokes its authority.
+// 页面复用两个控制器时可能不再查询标签页代理，因此保留弱关联。
+// 面板关闭后不能再凭该关联修改界面。
 @interface DYYYCommentPageLink : NSObject
 @property(nonatomic, weak) DYYYPanelGlass *panel;
 @property(nonatomic, weak) UIViewController *controller;
@@ -90,6 +91,8 @@ static long long pendingTabIndex;
 @end
 @implementation DYYYCommentPageLink
 @end
+
+// MARK: - 面板挂载与作品身份校验
 
 static DYYYPanelGlass *State(UIViewController *outer) {
     return outer ? objc_getAssociatedObject(outer, &stateKey) : nil;
@@ -133,6 +136,9 @@ static BOOL SameMedia(DYYYPanelGlass *s) {
            ReadObject(s.player, @selector(model)) == s.model &&
            [s.item isEqual:ReadObject(s.model, @selector(itemID))];
 }
+
+// MARK: - 背景记录与单元格恢复
+
 static void ReleaseOwnedCell(DYYYPanelGlass *s, UICollectionViewCell *cell);
 static void ReleaseCells(DYYYPanelGlass *s) {
     if (!s || !s.cells) return;
@@ -179,7 +185,7 @@ static void ReturnCellPlate(DYYYPanelGlass *s, UIView *view) {
     [s.layerOpaqueValues removeObjectForKey:view];
     if (nativeLayerOpaque && !view.layer.opaque) view.layer.opaque = nativeLayerOpaque.boolValue;
 }
-// 空状态文字直接挂在 EmptyCell 上，不属于普通评论的 contentView。
+// 空态标签直接挂在 EmptyCell 上，不在普通评论的 contentView 内。
 static UILabel *EmptyLabelForCell(UICollectionViewCell *cell) {
     if (!cell || !emptyCellClass || object_getClass(cell) != emptyCellClass || !emptyLabelIvar) return nil;
     id candidate = object_getIvar(cell, emptyLabelIvar);
@@ -193,7 +199,7 @@ static void ReleaseEmptyCellLabel(DYYYPanelGlass *s, UICollectionViewCell *cell)
         ReturnCellPlate(s, label);
         [label setNeedsDisplay];
     } else {
-        // 字段已换绑，不给离开的标签回放旧颜色或不透明状态。
+        // 字段已换绑，不能把旧底色或不透明状态写回原标签。
         [s.colors removeObjectForKey:label];
         [s.opaqueValues removeObjectForKey:label];
         [s.layerOpaqueValues removeObjectForKey:label];
@@ -220,6 +226,9 @@ static void TrackCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     objc_setAssociatedObject(cell, &cellOwnerStateKey, s, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [s.cells addObject:cell];
 }
+
+// MARK: - 分区、页面与列表归属
+
 static BOOL SameSectionBinding(DYYYPanelGlass *s) {
     if (!s || !s.sectionController || !s.tabController || !s.hasTabIndex ||
         objc_getAssociatedObject(s.sectionController, &sectionStateKey) != s) return NO;
@@ -271,6 +280,10 @@ static NSHashTable *RegisteredCells(UICollectionView *list, BOOL create) {
     }
     return cells;
 }
+
+// MARK: - 暂停、重新激活与解除绑定
+
+// 同页重开可能不再触发文本回调。暂停时恢复界面，但保留可复用的标签登记。
 static void SuspendCells(DYYYPanelGlass *s) {
     if (!s || !s.cells) return;
     for (UICollectionViewCell *cell in s.cells.allObjects) {
@@ -327,6 +340,9 @@ static void DetachList(DYYYPanelGlass *s) {
     s.activeList = nil; s.list = nil; s.listController = nil;
     s.hasTabIndex = NO; s.tabController = nil;
 }
+
+// MARK: - 面板与选中列表的同步登记
+
 static void CaptureSection(DYYYPanelGlass *s, id section) {
     if (!s || !sectionClass || ![section isKindOfClass:sectionClass]) return;
     if (s.sectionController != section) {
@@ -378,7 +394,7 @@ static void CaptureListCollection(UIViewController *controller, id candidate) {
     DYYYPanelGlass *s = objc_getAssociatedObject(controller, &listControllerStateKey);
     id page = CommentPage(controller);
     DYYYCommentPageLink *link = PageLink(page, YES);
-    // 预加载的兄弟页不能借用选中项，更不能先覆盖当前页面的登记表。
+    // 预加载的相邻页不能借用当前选中项，也不能覆盖当前页的登记。
     DYYYPanelGlass *owner = link.panel ?: s;
     if (owner.hasTabIndex && owner.listController && owner.listController != controller &&
         SameSectionBinding(owner)) return;
@@ -442,6 +458,9 @@ static void BindPanelPage(DYYYPanelGlass *s) {
         ReconcileList(s, s.list);
     } else if (s.activeList) ClearPlate(s, s.list);
 }
+
+// MARK: - 空态、评论正文与毛玻璃效果
+
 static void ApplyEmptyCell(DYYYPanelGlass *s, UICollectionViewCell *cell) {
     DYYYPanelGlass *owner = objc_getAssociatedObject(cell, &cellOwnerStateKey);
     if (owner && owner != s) ReleaseOwnedCell(owner, cell);
@@ -513,6 +532,9 @@ static void EnsurePanelEffect(DYYYPanelGlass *s, float alpha, BOOL dark) {
     s.alpha = alpha; s.dark = dark;
     if (!SameRect(s.effect.frame, s.root.bounds)) s.effect.frame = s.root.bounds;
 }
+
+// MARK: - 原位展开前的选中页核验
+
 static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s);
 BOOL DYYYCommentGlassOwnsExpansion(UIViewController *inner, UIViewController *outer) {
     if (!NSThread.isMainThread) return NO;
@@ -522,9 +544,8 @@ BOOL DYYYCommentGlassOwnsExpansion(UIViewController *inner, UIViewController *ou
            s.player.viewIfLoaded.window == s.window && SameRect(s.root.frame, s.target) &&
            DYYYGetBoolCached(@"DYYYEnableFullScreen") && DYYYGetBoolCached(@"DYYYEnableCommentBlur");
 }
-// 原位展开只能作用于同一个面板、正文分区、选中标签页和物理列表。
-// 仅在点击时从已绑定的列表反证当前选中项。不能把页面配色权限升级成长期的改尺寸权限。
-// 复用时 tab 代理可能不再调用；也不能为了取 controller 触发懒加载。
+// 页面绑定只允许配色。点击展开时，还须从已绑定的列表核对面板、正文分区和选中页。
+// 复用时标签页代理可能不再回调，只读已加载的控制器，不触发懒加载。
 static id SectionForBody(UICollectionView *shell, UICollectionViewCell *body) {
     if (body.superview != shell || !shell) return nil;
     NSIndexPath *path = [shell indexPathForCell:body];
@@ -550,7 +571,7 @@ static BOOL SelectedListIsCurrent(DYYYPanelGlass *s) {
         ReadObject(section, @selector(tabContentViewController)) != tab ||
         !ReadLongLong(section, @selector(selectedIndex), &selected) || selected != s.expansionTabIndex ||
         !ReadLongLong(tab, @selector(currentIndex), &current) || current != selected) return NO;
-    // 即使旧分区及其对象都尚存，也必须由当前数据源和当前索引反证。
+    // 旧分区仍在并不代表它还被选中，须再核对当前数据源和索引。
     NSIndexPath *path = [tabs indexPathForCell:cell];
     if (!path || path.item != selected || SectionForBody(s.expansionShell, body) != section) return NO;
     NSDictionary *items = ReadObject(tab, @selector(itemViewControllerDictionary));
@@ -613,8 +634,11 @@ static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {
         currentListPage == s.expansionPageContext && currentOuterPage == s.expansionPageContext &&
         SelectedListIsCurrent(s);
 }
-// 416027 的这两个 Swift 存储字段没有 ObjC 编码。用声明类的反射元数据
-// 独立核实可变性、字段名、CGFloat 和位置；不把旧机偏移当作 ABI。
+
+// MARK: - 正文高度字段的版本与类型校验
+
+// 这两个 Swift 高度字段缺少 Objective-C 类型编码，只在已验证的抖音 416027 中读写。
+// 通过反射核对声明类中的字段名、可变性、CGFloat 类型和偏移，不能照搬实测偏移。
 typedef struct {
     const char *name;
     void (*freeName)(const char *);
@@ -678,6 +702,8 @@ static BOOL HeightInputsAvailable(void) {
     return rootHeightOffset && rowsHeightOffset;
 }
 
+// MARK: - 列表根视图与正文高度的同步写入
+
 static BOOL ReflowListIsCurrent(DYYYPanelGlass *s, UIViewController *controller,
                                 UICollectionView *list, UIView *root, id holder) {
     return NSThread.isMainThread && controller && list && root && s.window && !s.endPending &&
@@ -702,7 +728,7 @@ static DYYYListHeights ReadListHeights(id holder, id controller) {
     return h;
 }
 
-// 两次提交间不调用 UIKit。强持有两个对象，地址只用于本次同步写入。
+// 同步写入期间强持有两个对象，两次写入之间不调用 UIKit，也不缓存字段地址。
 static BOOL ChangeListHeights(id holder, id controller, DYYYListHeights from, DYYYListHeights to) {
     char *root = (char *)(__bridge void *)holder + rootHeightOffset;
     char *rows = (char *)(__bridge void *)controller + rowsHeightOffset;
@@ -742,8 +768,10 @@ static BOOL BeginListHeights(DYYYPanelGlass *s) {
     return YES;
 }
 
-// 关闭/切后台时可能已经离窗。只认原页、原模型、原控制器和原列表；
-// 不能用当前选中页代替旧引用，也不能把展开前的值写回别的页面。
+// MARK: - 高度恢复与分层重排
+
+// 关闭面板或切到后台时，视图可能已离窗。恢复高度仍须核对原页面、模型、控制器和列表，
+// 不能把旧高度写给新选中的页面。
 static BOOL SameHeightPanel(DYYYPanelGlass *s) {
     id page = s.expansionPageContext;
     return page && s.pageContext == page && State(s.outer) == s && s.root &&
@@ -753,7 +781,7 @@ static BOOL SameHeightPanel(DYYYPanelGlass *s) {
         (!s.root.window || s.root.window == s.expansionWindow);
 }
 
-// 只有双高度都已交还，才将原 holder 传给本次同步收起；不从回调后的控制器重新选取。
+// 两个高度都由插件写入且已恢复，才用原 holder 同步收起；不在回调后重新取值。
 static id ReleaseListHeights(DYYYPanelGlass *s) {
     id holder = s.heightHolder;
     UIViewController *controller = s.expansionListController;
@@ -770,12 +798,13 @@ static id ReleaseListHeights(DYYYPanelGlass *s) {
         ReadObject(controller, @selector(viewHolder)) != holder || ReadObject(holder, @selector(view)) != root ||
         ReadObject(holder, @selector(pageContext)) != s.expansionPageContext) return nil;
     DYYYListHeights current = ReadListHeights(holder, controller);
-    // 仍逐项交还自己写入的值。任一高度已被原生接管时，不再按旧快照重排。
+    // 逐项恢复仍由插件控制的高度；原生改过任一项就不按旧快照重排。
     BOOL owned = current.root == change.applied.root && current.rows == change.applied.rows;
     if (!ChangeListHeights(holder, controller, current, DYYYCommentGlassReturnHeights(change, current))) return nil;
     return owned ? holder : nil;
 }
 
+// 每层布局都可能同步触发换页或解绑，继续重排前须再核对原列表。
 static BOOL Reflow(DYYYPanelGlass *s, CGRect frame, id holder) {
     UIViewController *controller = s.listController;
     UICollectionView *list = s.list;
@@ -799,7 +828,7 @@ static BOOL Reflow(DYYYPanelGlass *s, CGRect frame, id holder) {
         fabs(s.expansionListHost.bounds.size.height - target) > 1) return NO;
     [listRoot setNeedsLayout]; [listRoot layoutIfNeeded];
     if (!ReflowListIsCurrent(s, controller, list, listRoot, holder)) return NO;
-    // 原生通常已经消耗两个输入，只对还停在原尺寸的对应布局请求一次刷新。
+    // 原生通常已按新高度布局，只对仍停在原尺寸的部分补一次刷新。
     if (fabs(listRoot.frame.size.height - prior) <= 1) {
         Method update = [holder isKindOfClass:listHolderClass] && ReadObject(holder, @selector(view)) == listRoot
             ? class_getInstanceMethod(object_getClass(holder), @selector(updateLayout)) : NULL;
@@ -829,9 +858,12 @@ static BOOL SamePanel(DYYYPanelGlass *s) {
         CommentPage(s.inner) == s.expansionPageContext &&
         ReadObject(s.outer, @selector(currentPageContext)) == s.expansionPageContext && SameMedia(s);
 }
+
+// MARK: - 搜索入口副本的识别与恢复
+
 static char searchLeaseKey;
 
-// The feed bar is hidden; its entrance is a reference, never the write target.
+// 信息流顶栏已隐藏。原搜索入口只作参照，显隐操作只针对核实过的副本。
 static UIView *SearchReference(UIViewController *page, UIViewController **feedOut, UIView **topOut) {
     if (![page isKindOfClass:NSClassFromString(@"AWEFeedRootViewController")]) return nil;
     UIViewController *feed = ReadObject(page, sel_registerName("contentViewController"));
@@ -862,7 +894,7 @@ static BOOL SearchIdentity(DYYYPanelGlass *s, UIView *copy, BOOL returning) {
         ![home.accessibilityLabel isEqualToString:copy.accessibilityLabel] ||
         !w || w != s.expansionWindow || (base.window && base.window != w) ||
         (home.window && home.window != w) || (copy.window && copy.window != w)) return NO;
-    // Detachment or a lost list may trigger release. Never retarget the hit after reflow.
+    // 离窗或列表解绑时仍需恢复原副本；重排后不能重新做命中测试并改写另一视图。
     if (returning) return YES;
     return w == s.window && base.window == w && top.window == w && home.window == w && copy.window == w &&
         top.hidden && !home.hidden && !copy.hidden && copy.userInteractionEnabled && tap.enabled && !tap.delegate &&
@@ -924,6 +956,8 @@ static void HideSearchCopy(DYYYPanelGlass *s) {
     } @catch (NSException *exception) { ReleaseSearchCopy(s); }
 }
 
+// MARK: - 展开状态校验与顶边回弹修正
+
 static DYYYCommentGlassPanelFrameAction PanelPosition(DYYYPanelGlass *s) {
     CGRect frame = s.root.frame, folded = s.folded, target = s.target;
     return DYYYCommentGlassPanelFrame(frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
@@ -956,7 +990,7 @@ static BOOL InlineRowsMatch(DYYYPanelGlass *s) {
                                  s.target.size.height - CGRectGetMaxY(rows));
 }
 
-// 只处理正文仍按展开尺寸显示、原生仅改写了根顶边的情况。正文可以在滚动，标签页不可以。
+// 仅当正文保持展开尺寸、原生只移回根视图顶边时才修正。允许正文滚动，不允许标签页切换。
 static BOOL CanRestoreTop(DYYYPanelGlass *s) {
     if (!s.expanded || !CanMoveInlinePanel(s) || !OwnsExpandedButtons(s) ||
         !DYYYGetBoolCached(@"DYYYEnableFullScreen") || !DYYYGetBoolCached(@"DYYYEnableCommentBlur") ||
@@ -982,7 +1016,7 @@ static BOOL MaintainExpansion(DYYYPanelGlass *s) {
     if (position == DYYYGlassPanelFrameTarget)
         return SameRect(s.host.bounds, s.hostBounds) && DYYYCommentGlassOwnsExpansion(s.inner, s.outer);
     if (position != DYYYGlassPanelFrameFoldedTop) return NO;
-    // 不重跑展开事务，也不使拖动中的列表布局失效。写入会同步回调，返回后必须重新验收。
+    // 只改顶边，不重新展开或打断列表拖动。写入可能同步触发布局，返回后再核对绑定和位置。
     s.busy = YES;
     BOOL restored = NO;
     if (CanRestoreTop(s) && PanelPosition(s) == DYYYGlassPanelFrameFoldedTop) {
@@ -993,6 +1027,8 @@ static BOOL MaintainExpansion(DYYYPanelGlass *s) {
     s.busy = NO;
     return restored;
 }
+
+// MARK: - 原位收起、展开与失败回退
 
 static BOOL Collapse(DYYYPanelGlass *s) {
     if (!s || !s.expanded) return NO;
@@ -1007,7 +1043,7 @@ static BOOL Collapse(DYYYPanelGlass *s) {
             restored = Reflow(s, s.folded, returnedHolder) && SamePanel(s) &&
                 SameRect([s.list convertRect:s.list.bounds toView:s.root], s.foldedRows);
         }
-        // 列表失权时仅回收仍属于本次展开的精确目标外框。回弹框、原生转场或换页不补写。
+        // 列表解绑后只恢复与本次展开目标完全一致的外框。回弹、原生转场或换页时不补写。
         if (!restored && position == DYYYGlassPanelFrameTarget && (returnedHolder || OwnsExpandedButtons(s)) &&
             CanMoveInlinePanel(s) && PanelPosition(s) == DYYYGlassPanelFrameTarget) {
             s.root.frame = s.folded; [s.root setNeedsLayout];
@@ -1081,6 +1117,9 @@ static BOOL Expand(DYYYPanelGlass *s) {
     if (s.endPending) { DYYYCommentGlassEnd(s.outer); return NO; }
     return YES;
 }
+
+// MARK: - 面板关闭、布局刷新与列表配色
+
 void DYYYCommentGlassEnd(UIViewController *outer) {
     if (!NSThread.isMainThread) return;
     DYYYPanelGlass *s = State(outer);
@@ -1123,7 +1162,7 @@ void DYYYCommentGlassLayout(UIViewController *inner) {
     EnsurePanelEffect(s, alpha, [DYYYUtils isDarkMode]);
     ClearPlate(s, s.shell);
     BindPanelPage(s);
-    // 列表可能在毛玻璃挂载前就已激活；只补交该面板登记的空态单元。
+    // 若列表先于毛玻璃激活，这里只补处理本面板登记的空态单元格。
     UICollectionViewCell *pending = s.pendingEmptyCell;
     s.pendingEmptyCell = nil;
     if (pending && pending.superview == s.list && pending.window == s.window) ApplyCell(s, pending);
@@ -1146,8 +1185,8 @@ BOOL DYYYCommentGlassListLayout(UICollectionView *list) {
         return NO;
     }
     if (!s.busy) ReconcileList(s, list);
-    // The caller may resize the collection. Page identity grants color only.
-    // 收放时由正文控制器消费高度，不能再走旧的铺满和 166pt inset 路径。
+    // 页面绑定只允许配色。调用方调整列表尺寸前还须核对分区。
+    // 原位收放时由正文控制器处理高度，不能再铺满父视图或设置固定的 166 点底部留白。
     if (s.expansionActive) return NO;
     return SameSectionBinding(s);
 }
@@ -1161,6 +1200,8 @@ UIColor *DYYYCommentGlassPanelColorForCell(UICollectionViewCell *cell) {
     TrackCell(s, cell);
     return PanelColor(s);
 }
+
+// MARK: - 原生布局回调与单元格复用
 
 static void InnerLoaded(UIViewController *inner, SEL cmd) {
     ((void (*)(id, SEL))origInnerLoaded)(inner, cmd);
@@ -1278,6 +1319,9 @@ static void PanelButtonLayout(UIView *button, SEL cmd) {
     if (!NSThread.isMainThread || !buttonsClass || ![button isKindOfClass:buttonsClass]) return;
     DYYYCommentReplyGlassObserveButton((UIButton *)button);
 }
+
+// MARK: - 原生按钮点击与面板关闭
+
 static DYYYPanelGlass *ForHolder(id holder) {
     if (!NSThread.isMainThread || !expansionReady || !holderClass || ![holder isKindOfClass:holderClass]) return nil;
     UIView *root = ReadObject(holder, @selector(view));
@@ -1285,7 +1329,7 @@ static DYYYPanelGlass *ForHolder(id holder) {
     return s && s.root == root && s.inner.viewIfLoaded == root ? s : nil;
 }
 static BOOL HandlePanelTap(id action, UITapGestureRecognizer *gesture) {
-    // 416027 的两个按钮经手势代理执行闭包，不经过 holder 的进出全屏方法。
+    // 抖音 416027 的展开和收起按钮由手势代理执行闭包，不经过 holder 的进出全屏方法。
     if (!expansionReady || !NSThread.isMainThread || object_getClass(action) != tapActionClass ||
         object_getClass(gesture) != tapGestureClass || gesture.delegate != action ||
         gesture.state != UIGestureRecognizerStateRecognized) return NO;
@@ -1319,13 +1363,16 @@ static void Close(id holder, SEL cmd) {
     if (s && s.expanded && !s.busy) Collapse(s);
     ((void (*)(id, SEL))origClose)(holder, cmd);
 }
+
+// MARK: - 字段校验与回调安装
+
 static BOOL Install(Class cls, const char *key, const char *selector, const char *abi,
                     IMP replacement, IMP *original) {
     DYYYRuntimeHookRequest request = {key, cls, sel_registerName(selector), NO,
                                       replacement, &abi, 1, original};
     return cls && DYYYInstallRuntimeHook(request).status == DYYYRuntimeHookInstallStatusInstalled && *original;
 }
-// 仅 416027 已实测该 Swift 字段的编码为空串。缺失字段或非对象类型一律拒绝。
+// 仅在抖音 416027 实测该 Swift 字段的编码为空串。字段缺失、编码缺失或类型非对象时均拒绝。
 static BOOL EmptyLabelEncodingAllowed(const char *encoding, BOOL verifiedBuild) {
     return encoding && (encoding[0] ? encoding[0] == '@' : verifiedBuild);
 }
@@ -1333,7 +1380,7 @@ static void InstallEmptyCell(const char *abi) {
     if (emptyReady) return;
     Class cls = NSClassFromString(@"AWECommentPanelListSwiftImpl.EmptyCell");
     if (!cls || ![cls isSubclassOfClass:UICollectionViewCell.class]) return;
-    // 只接受 EmptyCell 自己声明的实测懒加载字段，不沿父类猜测同名存储。
+    // 只读取 EmptyCell 自己声明的懒加载字段，不沿父类查找同名字段。
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
     Ivar label = NULL;
@@ -1354,13 +1401,13 @@ static void InstallEmptyCell(const char *abi) {
     if (!layoutType || !reuseType || strcmp(layoutType, abi) || strcmp(reuseType, abi) ||
         layout == class_getInstanceMethod(class_getSuperclass(cls), @selector(layoutSubviews))) return;
     emptyCellClass = cls; emptyLabelIvar = label;
-    // 先装回收回调；Install 会把继承的 prepareForReuse 隔离添加到 EmptyCell。
+    // 先安装复用回调；继承的 prepareForReuse 只在 EmptyCell 上单独替换。
     emptyReady = Install(cls, "comment.glass.empty.reuse", "prepareForReuse", abi,
                          (IMP)EmptyCellReuse, &origEmptyCellReuse) &&
                  Install(cls, "comment.glass.empty.layout", "layoutSubviews", abi,
                          (IMP)EmptyCellLayout, &origEmptyCellLayout);
 }
-// 只读已核实的两个按钮字段，不从文案、位置或布局顺序识别按钮。
+// 只从已核实的两个字段识别按钮，不按文案、位置或布局顺序猜测。
 static BOOL ResolvePanelControls(void) {
     if (!holderClass || ![buttonsClass isSubclassOfClass:UIButton.class] ||
         ![tapGestureClass isSubclassOfClass:UITapGestureRecognizer.class]) return NO;
@@ -1403,7 +1450,7 @@ void DYYYCommentGlassInstall(void) {
     tabControllerClass = NSClassFromString(@"AWETabContentViewController");
     adapterClass = NSClassFromString(@"IGListAdapter");
     const char *v32 = "v32@0:8@16@24";
-    // EmptyCell 钩子单独可选，不参与既有面板/普通评论功能的就绪判定。
+    // 空态处理可选，安装失败不影响面板和普通评论。
     InstallEmptyCell(v16);
     BOOL innerReady =
         Install(innerClass, "comment.glass.inner.loaded", "viewDidLoad", v16, (IMP)InnerLoaded, &origInnerLoaded) &&

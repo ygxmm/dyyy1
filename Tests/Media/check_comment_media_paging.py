@@ -4,8 +4,9 @@ from pathlib import Path
 import re
 
 xm = (Path(__file__).resolve().parents[2] / 'DYYY.xm').read_text()
-media = xm.split('// ==================== 评论区图片清理底栏', 1)[1]
-media = media.split('// ==================== 详情页几何', 1)[0]
+# 用相邻模块的真实声明圈定大图页，不依赖分区注释。
+start = xm.index('static Class gDYYYMediaFeedClass;')
+media = xm[start:xm.index('static char kDYYYDetailConstraintKey;', start)]
 
 
 def check(ok, message):

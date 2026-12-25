@@ -3,6 +3,8 @@
 #import <objc/runtime.h>
 #import <math.h>
 
+// MARK: - 评论标签登记与单元格快照
+
 static char kDYYYCommentMetadataCellStateKey;
 
 @interface DYYYCommentMetadataLabelState : NSObject
@@ -30,8 +32,8 @@ static char kDYYYCommentMetadataCellStateKey;
     NSArray<DYYYCommentMetadataLabelState *> *_snapshot;
 }
 - (NSArray<DYYYCommentMetadataLabelState *> *)labels { return _entries; }
-// 恢复颜色可能同步触发新的登记。外层保留本轮顺序，内层按最新成员取快照。
-// 仅缓存成员，不缓存标签归属、颜色和所有权判断。
+// 恢复底色可能同步触发登记。外层沿用本轮快照，内层读取最新成员。
+// 快照只固定成员，标签归属、底色及各属性是否仍由插件控制都要重新核对。
 - (NSArray<DYYYCommentMetadataLabelState *> *)labelSnapshot {
     if (!_snapshot) _snapshot = [_entries copy];
     return _snapshot;
@@ -47,7 +49,9 @@ static char kDYYYCommentMetadataCellStateKey;
 }
 @end
 
-// 所有入口均在主线程校验，未加载的类留到下一次重试。
+// MARK: - 标签类型与面板底色校验
+
+// 在主线程核验类型；类尚未加载时，下次再查。
 static BOOL DYYYCommentMetadataIsSupportedCell(UICollectionViewCell *cell) {
     if (!cell || !NSThread.isMainThread) return NO;
     static Class cellClass;
@@ -75,6 +79,9 @@ static BOOL DYYYCommentMetadataColorsEqual(UIColor *left, UIColor *right, UITrai
     if (![left getRed:&lr green:&lg blue:&lb alpha:&la] || ![right getRed:&rr green:&rg blue:&rb alpha:&ra]) return NO;
     return fabs(lr-rr) < .0001 && fabs(lg-rg) < .0001 && fabs(lb-rb) < .0001 && fabs(la-ra) < .0001;
 }
+
+// MARK: - 背景记录与逐项恢复
+
 static DYYYCommentMetadataCellState *DYYYCommentMetadataStateForCell(UICollectionViewCell *cell) {
     DYYYCommentMetadataCellState *state = objc_getAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey);
     if (state && state.cell != cell) {
@@ -115,6 +122,9 @@ static BOOL DYYYCommentMetadataRestoreLabel(UILabel *label, UICollectionViewCell
     if (changed) [label setNeedsDisplay];
     return changed;
 }
+
+// MARK: - 文本回调登记与复用清理
+
 void DYYYCommentMetadataObserveLabel(UILabel *label) {
     if (!NSThread.isMainThread || !DYYYCommentMetadataIsSupportedLabel(label)) return;
     UIView *contentView = label.superview;
@@ -127,9 +137,8 @@ void DYYYCommentMetadataObserveLabel(UILabel *label) {
         entry = [DYYYCommentMetadataLabelState new]; entry.label = label;
         [state addEntry:entry];
     } else if (entry.captured && !DYYYCommentMetadataStillOwns(label, entry)) {
-        // A concrete native text/reuse write revokes our baseline. A later
-        // cell layout may capture only if the new native color still matches
-        // the exact panel; no badge or other label is discovered by a scan.
+        // 原生更新文本或复用标签后，若背景属性已变，旧记录就不能再用。
+        // 只恢复仍由插件控制的属性；新底色须与当前面板一致才能重新记录。
         DYYYCommentMetadataRestoreLabel(label, cell, entry);
         entry.captured = NO; entry.ownsBackgroundColor = NO;
         entry.ownsOpaque = NO; entry.ownsLayerOpaque = NO;
@@ -148,14 +157,16 @@ void DYYYCommentMetadataRelease(UICollectionViewCell *cell) {
     }
     objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
+
+// MARK: - 透明背景与同页重开
+
 void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelColor) {
     if (!NSThread.isMainThread) return;
     if (!nativePanelColor) { DYYYCommentMetadataRelease(cell); return; }
     if (!DYYYCommentMetadataIsSupportedCell(cell)) return;
     DYYYCommentMetadataCellState *state = DYYYCommentMetadataStateForCell(cell);
     if (!state) return;
-    // Iterate only labels explicitly registered by the exact text callback;
-    // this is plugin state, not a recursive content-view search.
+    // 只遍历文本回调登记的标签，不递归查找内容视图中的其他标签。
     for (DYYYCommentMetadataLabelState *entry in [state labelSnapshot]) {
         UILabel *label = entry.label;
         if (!label || label.superview != cell.contentView || !DYYYCommentMetadataIsSupportedLabel(label)) {
@@ -167,8 +178,7 @@ void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelCo
             [state removeEntry:entry];
             continue;
         }
-        // The color equality gate preserves author badges and labels with
-        // native accent backgrounds; no text, geometry or interaction changes.
+        // 只清除与面板同色的背景，保留作者徽章和原生强调色，不改文字、布局或交互。
         if (!DYYYCommentMetadataColorsEqual(label.backgroundColor, nativePanelColor, label.traitCollection)) continue;
         entry.nativeBackgroundColor = label.backgroundColor;
         entry.nativeOpaque = label.opaque; entry.nativeLayerOpaque = label.layer.opaque;
@@ -185,10 +195,8 @@ void DYYYCommentMetadataApply(UICollectionViewCell *cell, UIColor *nativePanelCo
         objc_setAssociatedObject(cell, &kDYYYCommentMetadataCellStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 void DYYYCommentMetadataSuspend(UICollectionViewCell *cell) {
-    // Same-page reopen keeps the exact cells and their labels, so a destructive
-    // release would leave the replayed ApplyCell with no registration at all.
-    // Restore only values this plugin still owns and drop every baseline flag
-    // so the next Apply can capture the current native matching panel color.
+    // 同页重开可能直接复用单元格和标签，因此保留有效登记。
+    // 只恢复仍由插件控制的属性，清除旧记录，重开时再按当前面板底色采样。
     if (!NSThread.isMainThread || !DYYYCommentMetadataIsSupportedCell(cell)) return;
     DYYYCommentMetadataCellState *state = DYYYCommentMetadataStateForCell(cell);
     if (!state) return;

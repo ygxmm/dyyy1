@@ -14,7 +14,7 @@ def section(source, start, end):
     return body[:body.index(end, len(start))]
 
 
-BATCH = section(MANAGER, "- (void)incrementCompletedAndUpdateProgressForBatch:", "// 保存完成回调")
+BATCH = section(MANAGER, "- (void)incrementCompletedAndUpdateProgressForBatch:", "- (void)setCompletionBlock:")
 LIVE = section(
     MANAGER,
     "+ (void)downloadAllLivePhotosWithProgress:(NSArray<NSDictionary *> *)livePhotos albumDescription:(NSString *)albumDescription progress:(void (^)(NSInteger current, NSInteger total))progressBlock completion:(void (^)(NSInteger successCount, NSInteger totalCount))completion onCancellation:",

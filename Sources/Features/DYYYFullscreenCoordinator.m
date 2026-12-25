@@ -6,7 +6,9 @@
 #import <objc/runtime.h>
 #import <math.h>
 
-// AwemeCore 41.2 声明；不调用 Swift 懒加载的 innerVC getter。
+// MARK: - 原生接口与布局状态
+
+// 用宿主已声明的接口核对评论归属，避免读取 innerVC 触发 Swift 懒加载。
 @interface AWECommentContainerViewController (DYYYFullscreenBinding)
 - (id)interactionViewController;
 - (id)videoPlayer;
@@ -17,7 +19,7 @@
 - (AWEAwemeModel *)model;
 @end
 
-// AwemeCore 41.6：按当前详情行的公开 getter 绑定，不能反向假定 superCell 可调用。
+// 从当前详情行的现有接口逐层确认绑定，不能假定可反向调用 superCell。
 @interface AWEAwemeDetailTableViewController (DYYYDetailHost)
 - (UITableViewCell *)currentCell;
 @end
@@ -141,8 +143,11 @@
 
 @implementation DYYYFullscreenCoordinator
 + (NSString *)buildIdentifier { return @"fullscreen-panel-owner-20261123.1"; }
+
+// MARK: - 页面来源与全屏适配范围
+
 + (NSString *)contentSourceForController:(UIViewController *)controller {
-    // 以当前内容来源为准，不能仅凭它仍挂在首页导航栈中判断。
+    // 以当前内容来源为准，不能只看控制器是否仍在首页导航栈。
     for (NSUInteger depth = 0; controller && depth < 8; depth++, controller = controller.parentViewController) {
         if (![controller respondsToSelector:@selector(referString)]) continue;
         NSString *refer = [(AWEPlayInteractionViewController *)controller referString];
@@ -217,11 +222,14 @@
     if (![NSThread isMainThread] || !DYYYGetBool(@"DYYYEnableFullScreen") || ![self usesDetailLayoutForController:controller]) return inset;
     UIView *view = controller.viewIfLoaded;
     if (!view.window || CGRectIsEmpty(view.bounds)) return inset;
-    // 行高只以本页原生视口为准；未加载时保留原生值，显示后统一修正缓存。
+    // 本页视口就绪后只移除大于零的底部留白；未就绪时沿用原生值。
     return inset > 0 ? 0 : inset;
 }
+
+// MARK: - 底栏背景与原生样式恢复
+
 + (void)restoreBackdrop:(DYYYFullscreenBarBackdrop *)saved inView:(UIView *)view {
-    // 恢复本模块仍持有的属性；切页时原生已经重设的颜色或显隐不要覆盖。
+    // 只恢复仍由本模块控制的属性，避免覆盖切页时原生重设的底色或显隐状态。
     if (saved.ownsColor && [view.backgroundColor isEqual:UIColor.clearColor]) view.backgroundColor = saved.nativeColor;
     if (saved.ownsOpacity && !view.opaque) view.opaque = YES;
     if (saved.ownsHidden && view.hidden) view.hidden = NO;
@@ -287,6 +295,9 @@
         state.updatingBottomBar = NO;
     }
 }
+
+// MARK: - 底栏占位与分页坐标换算
+
 + (CGFloat)bottomOccupiedHeightForView:(UIView *)view {
     UIWindow *window = view.window;
     if (!window) return 0;
@@ -296,7 +307,7 @@
         UIView *bar = [(AWEAwemeDetailTableViewController *)owner activeBottomBar];
         if (bar.window == window && bar.bounds.size.height > 0) return bar.bounds.size.height;
     }
-    // 评论会隐藏底栏，尺寸仍以同一窗口中的真实栏为准。
+    // 评论展开时底栏可能隐藏，仍按同一窗口内底栏的实际高度留位。
     for (UIView *bar in [self tabBars].allObjects) if (bar.window == window && bar.bounds.size.height > 0) return bar.bounds.size.height;
     return 0;
 }
@@ -305,8 +316,8 @@
     UIView *cell = [self cellForPlayer:view owner:controller];
     UIScrollView *pager = [self pagingViewForCell:cell];
     if (window && pager.window == window && [self view:cell spansWidthOf:pager] && ![anchor isDescendantOfView:cell]) {
-        // 固定底栏先跟随各自的分页 cell，再换算到文案容器；预加载、复用和
-        // 翻页都使用同一个视口基准，不能让屏幕坐标改变每页的文案区域高度。
+        // 固定底栏先按分页单元格的位置换算，再映射到文案容器。
+        // 预加载、复用和翻页都以分页视口为基准，避免屏幕坐标变化影响文案区高度。
         CGRect cellRect = [cell convertRect:cell.bounds toView:window];
         CGRect viewport = [pager convertRect:pager.bounds toView:window];
         rect.origin.y += CGRectGetMinY(cellRect) - CGRectGetMinY(viewport);
@@ -346,10 +357,10 @@
         if (fabs(frame.size.height - height) > 0.25) { frame.size.height = height; view.frame = frame; }
         return YES;
     }
-    // 没有普通底栏时，保留原有 referString 规则；合集、一起看等例外继续有效。
+    // 没有可用的原生底栏时，沿用 referString 规则，保留合集、一起看等例外。
     return NO;
 }
-// Live 图文也含 TTPlayerView 和有效视频尺寸，不能用播放器存在与否区分。
+// 实况图文也有 TTPlayerView 和有效视频尺寸，不能仅凭播放器判断内容类型。
 + (BOOL)isImageContentController:(UIViewController *)controller {
     for (NSUInteger depth = 0; controller && depth < 5; depth++, controller = controller.parentViewController) {
         if (![controller respondsToSelector:@selector(model)]) continue;
@@ -363,6 +374,9 @@
     }
     return NO;
 }
+
+// MARK: - 弱引用登记与底栏更新
+
 + (NSHashTable<UIView *> *)players {
     static NSHashTable *players;
     static dispatch_once_t once;
@@ -403,7 +417,7 @@
     BOOL hide = DYYYGetBool(@"DYYYHideBottomBg");
     BOOL playback = NO;
     if (fullscreen && !hide && bar.window) {
-        // 沿现有根底栏的选中项判定，不让后台播放控制器把“我/消息”等页面的底栏清掉。
+        // 只看根底栏当前选中项，避免后台播放控制器误清除“我”“消息”等页面的底栏背景。
         Class buttonClass = NSClassFromString(@"AWENormalModeTabBarGeneralButton");
         for (UIView *view in bar.subviews) {
             if (![view isKindOfClass:buttonClass] || view.hidden || [(AWENormalModeTabBarGeneralButton *)view status] != 2) continue;
@@ -425,9 +439,10 @@
         [self invalidateGuides];
     }
 }
-// v776: 同城页原生把互动层放在 792（852 − 60，给底栏留位），底对齐的头像/点赞/翻页器/时间
-// 都以 792 为锚点。我们按“首页推荐”规则把它撑到 852 后，整摞 UI 跟着贴到屏幕最底
-// （实测：stack 底边 791.67 → 851.67，差 60）。所以同城页必须跳过这一步。
+
+// MARK: - 首页与详情页的互动层和文案布局
+
+// 同城页的头像、点赞等控件以互动层底边为锚点。若按推荐页铺满，整组控件会下移一个底栏高度。
 + (BOOL)isInsideNearbyPage:(UIViewController *)controller {
     Class container = NSClassFromString(@"AWENearbyContainerViewController");
     Class fullscreen = NSClassFromString(@"AWENearbyFullScreenViewController");
@@ -439,12 +454,11 @@
 }
 
 + (DYYYFullscreenInteractionLayoutResult)layoutInteraction:(UIViewController *)controller {
-    // 首页推荐和关注频道共用全屏互动布局；搜索等详情页另经详情分类放行。
-    // 同城仍保持原生布局，避免与真实底栏占位策略冲突。
+    // 推荐和关注共用首页布局；搜索等详情页按详情容器判断。
     BOOL supported = [self usesHomeFeedLayoutForController:controller] ||
                      [self usesDetailLayoutForController:controller];
     if (![NSThread isMainThread] || !supported) return DYYYFullscreenInteractionLayoutNotHandled;
-    if ([self isInsideNearbyPage:controller]) return DYYYFullscreenInteractionLayoutNotHandled;   // v776: 同城保持原生 792
+    if ([self isInsideNearbyPage:controller]) return DYYYFullscreenInteractionLayoutNotHandled;   // 同城保留原生底栏占位。
     UIView *view = controller.viewIfLoaded;
     UIView *parent = view.superview;
     if (!view.window || ![self view:view spansWidthOf:parent]) return DYYYFullscreenInteractionLayoutNotHandled;
@@ -462,8 +476,7 @@
         target.size.height = MAX(0, CGRectGetMaxY(parent.bounds) - target.origin.y);
         CGRect guide = [parent convertRect:target toView:view.window];
         for (UIView *tabBar in [self tabBars].allObjects) {
-            // 清屏只隐藏底栏，不释放其占位；信息区沿用同一边界，退出时无需
-            // 等待底栏的显隐动画恢复，也不会把文案按全屏高度重新锚到底部。
+            // 清屏只隐藏底栏，不释放占位。文案沿用原边界，退出时不必等待底栏动画结束。
             if (tabBar.window != view.window || CGRectIsEmpty(tabBar.bounds)) continue;
             CGRect tabRect = [self bottomBarRect:tabBar followingView:view controller:controller];
             if (CGRectIsNull(tabRect)) continue;
@@ -476,7 +489,7 @@
     BOOL activeComment = [self hasCommentForInteractionController:controller];
     if (DYYYGetBool(@"DYYYEnableFullScreen")) {
         if (activeComment && state.normalWindow == view.window && state.closedInteractionSize.height > 0) {
-            // 评论隐藏 Tab 并不代表信息区可扩高，否则原生底部约束会下跳一个 Tab 高度。
+            // 评论打开后即使底栏隐藏，信息区也沿用打开前的高度，避免文案下跳。
             target.size.height = state.closedInteractionSize.height;
         } else if (!activeComment) {
             state.closedInteractionSize = target.size;
@@ -494,7 +507,7 @@
     NSString *previous = objc_getAssociatedObject(controller, @selector(layoutInteraction:));
     if (![signature isEqualToString:previous]) {
         objc_setAssociatedObject(controller, @selector(layoutInteraction:), signature, OBJC_ASSOCIATION_COPY_NONATOMIC);
-        // 仅几何输入变化时更新播放器，不能每次 layout 都再次标记自身。
+        // 仅在布局或开关变化时通知同一窗口的播放器，避免每次布局都触发重排。
         for (UIView *player in [self players].allObjects) if (player.window == view.window) [player setNeedsLayout];
     }
     return DYYYFullscreenInteractionLayoutVideo;
@@ -525,7 +538,7 @@
     CGFloat shift = CGRectGetMaxY(current) - CGRectGetMaxY(state.captionWindowFrame);
     if (shift > 0.25) {
         if (!state.captionAdjusted || !CGPointEqualToPoint(label.center, state.captionAppliedCenter)) state.captionNativeCenter = label.center;
-        // 只拦截越过关闭态底边的下移，保留普通评论合法的向上平移和缩放。
+        // 只限制文案下移越过评论关闭时的底边，保留原生上移和缩放。
         CGRect target = current;
         target.origin.y -= shift;
         CGPoint center = label.center;
@@ -558,6 +571,9 @@
     [self rememberInteractionGuide:controller];
     return YES;
 }
+
+// MARK: - 媒体容器与互动层的原生布局输入
+
 + (BOOL)keepsMediaHostFullscreen:(UIView *)view state:(DYYYFullscreenPlayerState *)state {
     if (!state.mediaHost || state.applying) return NO;
     UIView *parent = view.superview;
@@ -589,10 +605,10 @@
     return CGPointMake(CGRectGetMidX(state.fullscreenHostFrame), CGRectGetMidY(state.fullscreenHostFrame));
 }
 + (CGRect)frameForInteractionView:(UIView *)view proposed:(CGRect)frame {
-    // 只访问已注册的互动根视图和媒体承载区，不遍历普通视图的 responder。
+    // 只读取已登记的互动根视图和媒体容器状态，不遍历普通视图的响应链。
     DYYYFullscreenPlayerState *state = objc_getAssociatedObject(view, @selector(state:));
     if ([self keepsMediaHostFullscreen:view state:state]) {
-        // 这里收到的只是提案；只有实际落在 view 上、未被本入口处理的新值才算外部接管。
+        // 此处只记录原生建议值。只有绕过此入口且实际生效的新值才表示原生已接管布局。
         if (![DYYYFullscreenGeometry isUsablePlayerFrame:frame]) return frame;
         state.nativeHostFrame = frame;
         return state.fullscreenHostFrame;
@@ -604,6 +620,9 @@
     }
     return frame;
 }
+
+// MARK: - 评论登记与播放单元格定位
+
 + (NSMapTable<AWECommentContainerViewController *, DYYYFullscreenCommentState *> *)comments {
     static NSMapTable *comments;
     static dispatch_once_t once;
@@ -612,7 +631,7 @@
 }
 + (void)beginCommentInWindow:(UIWindow *)window {
     if (![NSThread isMainThread] || !window || !DYYYGetBool(@"DYYYEnableFullScreen") || [self hasCommentInWindow:window]) return;
-    // 只预采样关闭态，不把点击或未成功的打开动作当作可见评论。
+    // 点击时只预存评论关闭时的布局，不能据此认定面板已显示。
     for (UIView *label in [self informationLabels].allObjects) {
         if (label.window == window && [self visible:label]) [self layoutInformationLabel:label];
     }
@@ -649,7 +668,7 @@
     return CGRectIntersectsRect([view convertRect:view.bounds toView:view.window], view.window.bounds);
 }
 + (UIViewController *)owner:(UIView *)player state:(DYYYFullscreenPlayerState *)state {
-    // 复用时旧 owner 仍可能是祖先；重新查找最近的播放控制器，不能只验证 descendant。
+    // 复用后原控制器可能仍在祖先层级，须重新查找最近的播放控制器，不能只验证从属关系。
     state.owner = nil;
     UIResponder *responder = player;
     for (NSUInteger i = 0; responder && i < 16; i++, responder = responder.nextResponder) {
@@ -686,6 +705,9 @@
     }
     return CGRectNull;
 }
+
+// MARK: - 评论可见区域与作品归属
+
 + (CGRect)partialPanelForInner:(UIViewController *)inner outer:(UIViewController *)outer state:(DYYYFullscreenCommentState *)state {
     if (!inner) return CGRectNull;
     UIView *view = inner.viewIfLoaded;
@@ -695,7 +717,7 @@
     for (NSUInteger i = 0; parent && parent != outer && i < 32; i++) parent = parent.parentViewController;
     if (parent != outer) return CGRectNull;
     CGRect raw = [view convertRect:view.bounds toView:window];
-    // 原生独立全屏仍不算半屏；同一播放页、同一作品原位展开时继续沿用防缩小逻辑。
+    // 排除原生独立全屏；同页同作品的原位展开仍按评论面板处理，防止画面缩小。
     if (![DYYYFullscreenGeometry isUsablePlayerFrame:raw]) return CGRectNull;
     if (CGRectGetMinY(raw) <= CGRectGetMinY(window.bounds) + window.safeAreaInsets.top + 1 &&
         !DYYYCommentGlassOwnsExpansion(inner, outer)) return CGRectNull;
@@ -718,7 +740,7 @@
     if (!state.window) return CGRectNull;
     Class innerClass = NSClassFromString(@"AWECommentPanelContainerSwiftImpl.CommentContainerInnerViewController");
     if (!innerClass) return CGRectNull;
-    // 只在外层生命周期/布局通知中找子 controller；热路径重验弱引用，不遍历窗口。
+    // 只在外层生命周期或布局回调中查找子控制器。日常布局只核对弱引用，不遍历窗口。
     const NSUInteger limit = 32;
     NSMutableArray<UIViewController *> *queue = [NSMutableArray arrayWithObject:outer];
     for (NSUInteger i = 0; i < queue.count; i++) {
@@ -763,7 +785,7 @@
         NSString *hudItem = [hud respondsToSelector:@selector(model)] ? [self itemIDForModel:[(AWEPlayInteractionViewController *)hud model]] : nil;
         if (hudItem.length && ![hudItem isEqualToString:itemID]) return NO;
         if ([hudView isDescendantOfView:cell] || [self controller:owner descendsFrom:hud]) return YES;
-        // 有真实 HUD 但挂在另一 cell 时，不可回退到窗口内同 ID 作品。
+        // 互动层已绑定另一单元格时，即使同一窗口中有相同作品标识也不匹配。
         UIView *hudCell = [self cellForPlayer:hudView owner:hud];
         if ([hudCell isKindOfClass:UITableViewCell.class] || [hudCell isKindOfClass:UICollectionViewCell.class]) return NO;
     }
@@ -803,6 +825,9 @@
     }
     return NO;
 }
+
+// MARK: - 播放器换绑与原生位置记录
+
 + (UIViewController *)synchronizePlayer:(UIView *)player state:(DYYYFullscreenPlayerState *)state {
     UIViewController *owner = [self owner:player state:state];
     AWEAwemeModel *model = [owner respondsToSelector:@selector(model)] ? [(AWEPlayVideoViewController *)owner model] : nil;
@@ -815,7 +840,7 @@
         CGAffineTransformIsIdentity(player.transform) && CGAffineTransformIsIdentity(player.superview.transform) &&
         CGAffineTransformIsIdentity(cell.transform);
     BOOL sameItem = state.playerItemID == itemID || [state.playerItemID isEqualToString:itemID];
-    // 作品标识、对象及坐标系都要相同；旧视图上的自身结果不自动升级成新作品的原生基准。
+    // 作品标识、绑定对象和坐标系都须一致。换绑后不能把旧视图上的避让结果当成新作品的原生位置。
     if (!canCache || state.playerOwner != owner || state.playerModel != model || state.playerContent != content || !sameItem ||
         state.playerCell != cell || state.playerSuperview != player.superview || state.playerWindow != player.window ||
         !CGRectEqualToRect(state.playerSuperviewBounds, player.superview.bounds) || !CGSizeEqualToSize(state.playerCellSize, cell.bounds.size)) {
@@ -874,6 +899,9 @@
     CGRect local = [player.superview convertRect:normal fromView:window];
     return [DYYYFullscreenGeometry isUsablePlayerFrame:local] ? local : CGRectNull;
 }
+
+// MARK: - 视频避让评论面板与关闭后恢复
+
 + (CGRect)viewportForCell:(UIView *)cell window:(UIWindow *)window {
     return [self visibleRect:cell.bounds ofView:cell inWindow:window];
 }
@@ -907,7 +935,7 @@
     CGRect panel = [self panelInWindow:window viewport:viewport media:player owner:owner model:state.playerModel cell:cell];
     BOOL activeComment = !CGRectIsNull(panel);
     if (!activeComment) {
-        // 普通播放只记录本作品原生几何，不按宿主 bounds、交互层高度或视频横竖比改写。
+        // 普通播放只记录当前作品的原生布局，不按容器尺寸、互动层高度或画面比例改写。
         [self rememberNativeFrame:native forPlayer:player state:state];
         return native;
     }
@@ -937,7 +965,7 @@
         state.normalRenderSize = CGSizeZero;
         return frame;
     }
-    // 当前作品明确收到原生 setter 输入，才解除复用后对旧自身结果的等待。
+    // 当前作品已通过原生设置方法传入新布局，复用后无需再等待原生值。
     state.awaitingNativeFrame = NO;
     state.nativeFrame = frame;
     state.hasNativeFrame = YES;
@@ -974,7 +1002,7 @@
     BOOL canRestore = state.hasNativeFrame && state.adjusted && CGRectEqualToRect(current, state.lastAppliedFrame);
     if (canRestore && DYYYGetBool(@"DYYYEnableFullScreen") && ![self playerHasComment:player state:state]) {
         savedNative = [self normalFrameForPlayer:player state:state];
-        // 参考坐标系不再可比较时，不把自己的结果缓存成下一次的原生基准。
+        // 坐标系已不可比时，等待新的原生布局，不把避让结果当成原生值。
         canRestore = [DYYYFullscreenGeometry isUsablePlayerFrame:savedNative];
         if (!canRestore) {
             state.awaitingNativeFrame = YES;
@@ -982,8 +1010,8 @@
             return;
         }
     }
-    // 只有当前 frame 仍是本模块最后一次改写的结果，才允许撤销评论避让。
-    // 原生通过 bounds/center 或转场更新了几何时，以实际 frame 为准，绝不回放旧值。
+    // 只有当前 frame 仍等于本模块最后写入的值，才可撤销避让。
+    // 若原生已通过 bounds、center 或转场更新布局，以实际 frame 为准。
     CGRect native = [DYYYFullscreenGeometry nativePlayerFrameForLayout:current savedNative:savedNative
         lastApplied:state.lastAppliedFrame adjusted:canRestore];
     state.nativeFrame = native;
@@ -1058,7 +1086,7 @@
         [(AWEAwemeDetailCellViewController *)cell videoController] != controller ||
         [self isImageContentController:cell]) return NO;
 
-    // 转场包裹层可能抵消页面缩放。只看本次实际写入的父坐标，不使用缩放中的 page.frame。
+    // 转场容器可能抵消页面缩放。按父视图四角在窗口中的实际位置判断，不使用缩放中的 page.frame。
     CGRect local = parent.bounds;
     if (![DYYYFullscreenGeometry isUsablePlayerFrame:local]) return NO;
     CGFloat x0 = CGRectGetMinX(local), x1 = CGRectGetMaxX(local);
@@ -1087,8 +1115,8 @@
     BOOL sameYieldedBinding = state.yieldedMediaHostParent == parent &&
         state.yieldedMediaHostController == controller && state.yieldedMediaHostWindow == window;
     if (detail) {
-        // 转场不允许改动正在变换的宿主及直接父视图。只有更外层的页面缩放
-        // 已被转场容器抵消时，才可在稳定的父 bounds 内沿用同一提交路径。
+        // 宿主或直接父视图正在变换时不改布局。仅当转场容器抵消了外层页面缩放，
+        // 且父视图坐标仍稳定时，才可按原路径设置尺寸。
         for (UIView *ancestor = host; ancestor && ancestor != window; ancestor = ancestor.superview) {
             if (CGAffineTransformIsIdentity(ancestor.transform)) continue;
             BOOL stable = ancestor != host && ancestor != parent &&
@@ -1113,18 +1141,18 @@
                 return;
             }
             if (CGRectEqualToRect(current, state.fullscreenHostFrame)) return;
-            // 未被 setter 接管的原生实际值优先，不能把旧的全屏基线覆盖回去。
+            // 原生已在设置方法之外改动布局，保留实际值，不覆盖为旧全屏位置。
             [self yieldMediaHost:host state:state frame:current];
             return;
         }
         if (CGRectEqualToRect(current, state.fullscreenHostFrame)) {
             [self yieldMediaHost:host state:state frame:current];
-            return; // 父区或窗口绑定变化后，旧全屏结果不得成为新原生基线。
+            return; // 换绑后不能把旧全屏位置当作新绑定的原生值。
         }
-        state.mediaHost = NO; // 已见到不同于自身写入的新原生几何，可用它建立新绑定。
+        state.mediaHost = NO; // 已有不同于旧全屏结果的原生值，可据此建立新绑定。
     }
     if (sameYieldedBinding && CGRectEqualToRect(current, state.yieldedMediaHostFrame)) {
-        // 跳过一次当前原生提交；下一次布局才允许按新的原生基线重新取得资格。
+        // 本次保留原生布局，等下一次布局再判断是否接管。
         state.yieldedMediaHostParent = nil;
         state.yieldedMediaHostController = nil;
         state.yieldedMediaHostWindow = nil;
@@ -1132,7 +1160,7 @@
         return;
     }
     if (state.yieldedMediaHostParent || state.yieldedMediaHostController || state.yieldedMediaHostWindow) {
-        // 新物理绑定才可重新取得资格；旧全屏结果本身不能冒充新原生输入。
+        // 重新判断绑定时，旧全屏结果不能当作新的原生输入。
         if (CGRectEqualToRect(current, state.fullscreenHostFrame)) return;
         state.yieldedMediaHostParent = nil;
         state.yieldedMediaHostController = nil;
@@ -1172,7 +1200,7 @@
     UIViewController *detailCell = [self currentDetailCellForPage:(AWEAwemeDetailTableViewController *)controller window:window];
     if (!detailCell) return;
 
-    // 复用详情 cell 已有的直接播放子控制器入口；不遍历视图树，也不直接写播放器 frame。
+    // 复用当前详情单元格的直接播放子控制器入口，不遍历视图树，也不直接改写播放器 frame。
     for (UIViewController *child in detailCell.childViewControllers) {
         NSString *className = NSStringFromClass(child.class);
         if (![className containsString:@"Merge"] && ![className containsString:@"PlayVideoViewController"]) continue;
@@ -1197,7 +1225,7 @@
     UIView *content = nil;
     if (!pureModeList && [controller respondsToSelector:@selector(contentView)])
         content = [(AWEDPlayerViewController_Merge *)controller contentView];
-    // 仅处理本控制器当前子树，不用 contentView 旧引用跨宿主写入。
+    // 仅处理当前控制器下的视图，避免通过旧 contentView 引用改写其他宿主。
     if (content && (content == view || ![content isDescendantOfView:view])) content = nil;
     for (NSUInteger index = 0; index < (content ? 2u : 1u); ++index) {
         UIView *host = index == 0 ? view : content;
@@ -1226,6 +1254,9 @@
         state.normalRenderSize = render.bounds.size;
     }
 }
+
+// MARK: - 图文画面识别与换绑
+
 + (DYYYFullscreenImageState *)imageState:(UIView *)view {
     DYYYFullscreenImageState *state = objc_getAssociatedObject(view, @selector(imageState:));
     if (!state) {
@@ -1244,12 +1275,12 @@
         const char *type = ivar ? ivar_getTypeEncoding(ivar) : NULL;
         if (type && *type == '@') artworkIvar = ivar;
     });
-    // 不选第一个 UIImageView：加载图、装饰层和封面可能同时在树上。
+    // 加载图、装饰层和封面可能同时存在，不能直接选第一个 UIImageView。
     id art = artworkIvar && [view isKindOfClass:imageClass] ? object_getIvar(view, artworkIvar) : nil;
     return [art isKindOfClass:UIImageView.class] && [art isDescendantOfView:view] ? art : nil;
 }
 + (BOOL)usableImageTransform:(CGAffineTransform)transform {
-    // 旋转、镜像以及非均匀原生变换不接管。
+    // 保留原生旋转、镜像和非等比缩放。
     return isfinite(transform.a) && transform.a > 0 && transform.a == transform.d &&
         transform.b == 0 && transform.c == 0 && isfinite(transform.tx) && isfinite(transform.ty);
 }
@@ -1313,7 +1344,7 @@
         !CGRectEqualToRect(state.artRect, artRect) || !CGRectEqualToRect(state.bounds, view.bounds) ||
         !CGRectEqualToRect(state.hostBounds, host.bounds) || !CGSizeEqualToSize(state.cellSize, cell.bounds.size) ||
         !CGRectEqualToRect(state.windowBounds, window.bounds) || !UIEdgeInsetsEqualToEdgeInsets(state.safeArea, window.safeAreaInsets)) {
-        // 复用时不能把视图上残留的自身结果升级为新作品的关闭态。
+        // 复用时不能把上个作品残留的避让变换当成新作品关闭评论时的原生变换。
         state.awaitingNativeTransform = state.awaitingNativeTransform || state.adjusted;
         state.adjusted = NO;
         state.hasClosedTransform = NO;
@@ -1335,6 +1366,9 @@
     state.safeArea = window.safeAreaInsets;
     return valid;
 }
+
+// MARK: - 图文避让与原生变换恢复
+
 + (CGAffineTransform)targetForImageView:(UIView *)view native:(CGAffineTransform)native state:(DYYYFullscreenImageState *)state restoring:(BOOL)restoring {
     if (!DYYYGetBool(@"DYYYEnableFullScreen") || ![self usesFullscreenLayoutForController:state.owner]) {
         state.hasClosedTransform = NO;
@@ -1366,7 +1400,7 @@
     DYYYFullscreenImageState *state = [self imageState:view];
     if (state.applying) return transform;
     BOOL valid = [self synchronizeImage:view state:state];
-    state.awaitingNativeTransform = NO; // 当前绑定明确收到了原生 setter 输入。
+    state.awaitingNativeTransform = NO; // 当前绑定已收到原生设置方法传入的变换。
     state.nativeTransform = transform;
     CGAffineTransform target = valid ? [self targetForImageView:view native:transform state:state restoring:NO] : transform;
     state.lastAppliedTransform = target;
@@ -1394,7 +1428,11 @@
         }
     }
 }
+
+// MARK: - 评论显隐与跨窗口刷新
+
 + (void)invalidateCommentMediaInWindow:(UIWindow *)window {
+    // 按窗口合并同一轮刷新。面板换窗时，旧窗口也要重排，才能撤销原有避让。
     if (!window) return;
     static NSHashTable<UIWindow *> *windows;
     static dispatch_once_t once;
