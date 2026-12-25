@@ -859,16 +859,13 @@ static AWEAwemeModel *DYYYSpeedAwemeFromObject(id object) {
     return nil;
 }
 
-static NSArray<UIViewController *> *DYYYViewControllersInHierarchy(UIViewController *rootViewController) {
-    if (!rootViewController) {
-        return @[];
+// 沿用子控制器先序和展示链顺序；直接写入本轮有序集合，不为每个子树复制临时数组。
+static void DYYYAppendPlaybackControllers(UIViewController *controller,
+                                          NSMutableOrderedSet<UIViewController *> *controllers) {
+    [controllers addObject:controller];
+    for (UIViewController *child in controller.childViewControllers) {
+        DYYYAppendPlaybackControllers(child, controllers);
     }
-
-    NSMutableArray<UIViewController *> *viewControllers = [NSMutableArray arrayWithObject:rootViewController];
-    for (UIViewController *childViewController in rootViewController.childViewControllers) {
-        [viewControllers addObjectsFromArray:DYYYViewControllersInHierarchy(childViewController)];
-    }
-    return viewControllers;
 }
 
 static NSArray<UIViewController *> *DYYYViewControllersInActiveWindowHierarchy(void) {
@@ -878,7 +875,7 @@ static NSArray<UIViewController *> *DYYYViewControllersInActiveWindowHierarchy(v
     // v492: 加上最大遍历深度限制
     int guard = 0;
     while (rootViewController && guard++ < 50) {
-        [viewControllers addObjectsFromArray:DYYYViewControllersInHierarchy(rootViewController)];
+        DYYYAppendPlaybackControllers(rootViewController, viewControllers);
         rootViewController = rootViewController.presentedViewController;
     }
     return viewControllers.array;
@@ -4237,12 +4234,8 @@ static void DYYYUpdateButtonLabels(UIView *button, BOOL hide, BOOL collect) {
     if (last != next) objc_setAssociatedObject(button, &activeKey, next, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button) {
-    if (!DYYYIsFeedVideoCollectButton(button)) {
-        return;
-    }
-
-    BOOL hideButton = DYYYFeedVideoCollectButtonHideEnabled();
+// 同步入口和延迟回调都在当次使用前确认按钮身份与开关，不能跨回调沿用。
+static void DYYYApplyFeedVideoCollectButtonSettings(AWEFeedVideoButton *button, BOOL hideButton) {
     if (DYYYApplyRightInteractionButtonHidden(button, hideButton)) {
         // 已知播放页 right 行由可恢复 hidden + 原生 stack 收缩管理；不拆掉原生内容。
         if (!hideButton) DYYYUpdateButtonLabels(button, DYYYGetBool(@"DYYYHideCollectLabel"), YES);
@@ -4264,9 +4257,13 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
         return;
     }
 
-    DYYYApplyFeedVideoCollectButtonSettings(button);
     // 已知 right 行不再进入旧的延迟强隐藏；未绑定初始化也不预先清图或排队。
-    if (!button.window || DYYYApplyRightInteractionButtonHidden(button, DYYYFeedVideoCollectButtonHideEnabled()) ||
+    BOOL initialHide = DYYYFeedVideoCollectButtonHideEnabled();
+    DYYYApplyFeedVideoCollectButtonSettings(button, initialHide);
+    // 稳定关闭时第一次已归还隐藏状态并更新标签。若开关在同步回调中变化，仍重新核对。
+    if (!button.window) return;
+    BOOL hide = DYYYFeedVideoCollectButtonHideEnabled();
+    if ((!initialHide && !hide) || DYYYApplyRightInteractionButtonHidden(button, hide) ||
         !DYYYFeedVideoCollectButtonHideEnabled() || objc_getAssociatedObject(button, &kDYYYFeedVideoCollectButtonDeferredApplyKey)) {
         return;
     }
@@ -4278,13 +4275,17 @@ static void DYYYApplyFeedVideoCollectButtonSettingsWithRetry(AWEFeedVideoButton 
       if (!strongButton) {
           return;
       }
-      DYYYApplyFeedVideoCollectButtonSettings(strongButton);
+      if (DYYYIsFeedVideoCollectButton(strongButton)) {
+          DYYYApplyFeedVideoCollectButtonSettings(strongButton, DYYYFeedVideoCollectButtonHideEnabled());
+      }
       dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         AWEFeedVideoButton *delayedButton = weakButton;
         if (!delayedButton) {
             return;
         }
-        DYYYApplyFeedVideoCollectButtonSettings(delayedButton);
+        if (DYYYIsFeedVideoCollectButton(delayedButton)) {
+            DYYYApplyFeedVideoCollectButtonSettings(delayedButton, DYYYFeedVideoCollectButtonHideEnabled());
+        }
         objc_setAssociatedObject(delayedButton, &kDYYYFeedVideoCollectButtonDeferredApplyKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
       });
     });
@@ -14651,7 +14652,10 @@ static void DYYYRequestAIParseRefresh(AWEPlayInteractionViewController *controll
 
 - (void)setModel:(AWEAwemeModel *)model {
     %orig(model);
-    if (self.view.window && !self.view.hidden) {
+    // 预装配仅跟踪已入窗的视图，不为判断可见性提前触发加载；首次显示仍由 viewWillAppear: 补查。
+    if (!NSThread.isMainThread) return;
+    UIView *view = self.viewIfLoaded;
+    if (view.window && !view.hidden) {
         DYYYScheduleCurrentAwemeTracking(self, model);
     }
 }
@@ -15307,7 +15311,6 @@ static void DYYYRemoveAppLifecycleObservers(void) {
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     BOOL result = %orig;
-    initTargetClassNames();
 
     updateGlobalTransparencyCache();
 

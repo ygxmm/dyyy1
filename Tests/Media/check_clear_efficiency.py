@@ -115,6 +115,27 @@ class SourceContracts(unittest.TestCase):
         self.assertTrue(follows(match, "isKindOfClass:viewClass", "return YES;"))
         self.assertNotIn("NSClassFromString", match)
 
+    def test_only_enabled_reload_prepares_targets(self):
+        reload = body("void reloadClearButtonConfiguration(")
+        self.assertEqual(reload.count("initTargetClassNames("), 1)
+        self.assertTrue(follows(reload, "if (![NSThread isMainThread])", "dispatch_async(dispatch_get_main_queue()",
+                                "reloadClearButtonConfiguration();", "return;", 'boolForKey:@"DYYYEnableFloatClearButton"',
+                                "if (!isEnabled)", "if (hideButton)", "if (hideButton.isElementsHidden)",
+                                "[hideButton safeResetState]", "else", "[hideButton dyyyRestoreTrackedClearViews]",
+                                "[hideButton removeFromSuperview]", "hideButton = nil;", "return;",
+                                "initTargetClassNames();", "[DYYYUtils getActiveWindow]", "[HideUIButton alloc]"))
+        self.assertIn("initTargetClassNames();", body("- (void)findAndHideViews:"))
+        self.assertIn("initTargetClassNames();", body("- (void)handleTap"))
+
+    def test_launch_uses_reload_without_preheating_targets(self):
+        main = (ROOT / "DYYY.xm").read_text()
+        delegate = main.split("%hook AppDelegate\n", 1)[1].split("%end", 1)[0]
+        self.assertNotIn("initTargetClassNames(", delegate)
+        self.assertTrue(follows(delegate, "didFinishLaunchingWithOptions:", "%orig;", "reloadClearButtonConfiguration();",
+                                "UIWindowDidBecomeKeyNotification", "reloadClearButtonConfiguration();",
+                                "UIApplicationDidBecomeActiveNotification", "reloadClearButtonConfiguration();"))
+        self.assertRegex(main, r"if \(hideButton && hideButton\.isElementsHidden\) \{\s*for \(NSString \*className in targetClassNames\)")
+
     def test_entry_state_and_synchronous_reentrancy(self):
         hide = body("- (void)hideUIElements")
         self.assertTrue(follows(hide, "if (self.dyyyApplyingClearViews)", "return;",

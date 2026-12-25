@@ -1,4 +1,5 @@
 #import "DYYYHighFPSHooks.h"
+#import "DYYYPreferenceRefresh.h"
 #import "DYYYConstants.h"
 
 #import <QuartzCore/QuartzCore.h>
@@ -39,7 +40,8 @@
         [monitor dyyy_updateFramePolicy];
     }];
     [center addObserverForName:NSUserDefaultsDidChangeNotification object:NSUserDefaults.standardUserDefaults queue:nil usingBlock:^(__unused NSNotification *note) {
-        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf dyyy_updateFramePolicy]; });
+        static atomic_bool pending = false;
+        DYYYQueuePreferenceRefresh(&pending, ^{ [weakSelf dyyy_updateFramePolicy]; });
     }];
     for (NSNotificationName name in @[ NSProcessInfoThermalStateDidChangeNotification, NSProcessInfoPowerStateDidChangeNotification ]) {
         [center addObserverForName:name object:nil queue:queue usingBlock:^(__unused NSNotification *note) {

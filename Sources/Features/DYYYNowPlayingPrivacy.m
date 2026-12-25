@@ -1,4 +1,5 @@
 #import "DYYYNowPlayingPrivacy.h"
+#import "DYYYPreferenceRefresh.h"
 #import "DYYYNowPlayingPolicy.h"
 #import "DYYYRuntimeHookInstaller.h"
 #import "DYYYConstants.h"
@@ -275,6 +276,10 @@ static void DYYYApplyCurrentNowPlayingPolicy(void) {
         [NSUserDefaults.standardUserDefaults boolForKey:DYYY_DISABLE_FEED_NOW_PLAYING_INFO_KEY]];
     DYYYTrackDefaultSystemCenter();
 }
+static void DYYYQueueNowPlayingRefresh(void) {
+    static atomic_bool pending = false;
+    DYYYQueuePreferenceRefresh(&pending, ^{ DYYYApplyCurrentNowPlayingPolicy(); });
+}
 void DYYYStartNowPlayingPrivacy(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -285,7 +290,7 @@ void DYYYStartNowPlayingPrivacy(void) {
             DYYYApplyCurrentNowPlayingPolicy();
         }];
         [[NSNotificationCenter defaultCenter] addObserverForName:NSUserDefaultsDidChangeNotification object:NSUserDefaults.standardUserDefaults queue:nil usingBlock:^(__unused NSNotification *note) {
-            dispatch_async(dispatch_get_main_queue(), ^{ DYYYApplyCurrentNowPlayingPolicy(); });
+            DYYYQueueNowPlayingRefresh();
         }];
         DYYYApplyCurrentNowPlayingPolicy();
         __block NSUInteger attempts = 0;
@@ -305,5 +310,5 @@ void DYYYStartNowPlayingPrivacy(void) {
 void DYYYApplyNowPlayingPrivacySettingChange(BOOL hidden) {
     (void)hidden;
     if (!gDYYYNowPlayingPolicy) DYYYStartNowPlayingPrivacy();
-    dispatch_async(dispatch_get_main_queue(), ^{ DYYYApplyCurrentNowPlayingPolicy(); });
+    DYYYQueueNowPlayingRefresh();
 }

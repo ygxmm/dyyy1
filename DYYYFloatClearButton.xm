@@ -493,8 +493,6 @@ void reloadClearButtonConfiguration(void) {
         return;
     }
 
-    initTargetClassNames();
-
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     BOOL isEnabled = [defaults boolForKey:@"DYYYEnableFloatClearButton"];
     if (!isEnabled) {
@@ -509,6 +507,8 @@ void reloadClearButtonConfiguration(void) {
         }
         return;
     }
+
+    initTargetClassNames();
 
     UIWindow *activeWindow = [DYYYUtils getActiveWindow];
     if (!activeWindow) {

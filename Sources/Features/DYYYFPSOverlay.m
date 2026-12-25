@@ -1,4 +1,5 @@
 #import "DYYYFPSOverlay.h"
+#import "DYYYPreferenceRefresh.h"
 #import "DYYYConstants.h"
 #import "DYYYHighFPSHooks.h"
 #import "AwemeHeaders.h"
@@ -169,7 +170,8 @@ void DYYYStartFPSOverlay(void) {
         NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
         NSOperationQueue *queue = NSOperationQueue.mainQueue;
         [center addObserverForName:NSUserDefaultsDidChangeNotification object:NSUserDefaults.standardUserDefaults queue:nil usingBlock:^(__unused NSNotification *note) {
-            dispatch_async(dispatch_get_main_queue(), ^{ DYYYFPSReadPreference(); });
+            static atomic_bool pending = false;
+            DYYYQueuePreferenceRefresh(&pending, ^{ DYYYFPSReadPreference(); });
         }];
         [center addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:queue usingBlock:^(__unused NSNotification *note) {
             gDYYYFPSAppActive = YES;
