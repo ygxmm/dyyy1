@@ -49,12 +49,14 @@ class ReplyGlassContractTests(unittest.TestCase):
             "AWECommentPanelListSwiftImpl.CommentFooterView",
             "AWEListKitMagicCollectionView",
             FOOTER_EXPAND_IVAR,
-            "class_copyIvarList", "ivar_getTypeEncoding", "object_getIvar",
+            "class_copyIvarList", "object_getIvar",
             "button.titleLabel", "label.superview != button",
             "button.superview", "baseFooter.superview", "footer.superview",
         ):
             self.assertIn(token, SOURCE)
         self.assertIn(FOOTER_EXPAND_IVAR, SOURCE)
+        self.assertIn("ivar_getTypeEncoding", SWIFT_IVAR)
+        self.assertIn("DYYYSwiftObjectIvarCompatible(baseFooter, expandButton, UIButton.class)", SWIFT_IVAR)
         self.assertNotIn("label.layer.backgroundColor", SOURCE)
         self.assertNotIn("label.opaque =", SOURCE)
 
