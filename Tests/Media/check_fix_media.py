@@ -72,7 +72,10 @@ class MediaContracts(unittest.TestCase):
                       '[[PHPhotoLibrary sharedPhotoLibrary] performChanges:', video)
 
     def test_comment_counts(self):
-        self.assertIn('imagesToSave = @[imageModels[currentIndex]]', comment)
+        self.assertIn('NSArray *imagesToSave = [imageModels copy];', comment)
+        self.assertNotIn('currentIndex', comment)
+        self.assertEqual(comment.count('imagesToSave ='), 1)
+        self.assertIn('for (id imageModel in imagesToSave)', comment)
         self.assertIn('completion(0, 0, 0)', comment)
         self.assertIn('completion(0, 0, (NSInteger)imagesToSave.count)', comment)
         self.assertIn('selectedCount = (NSInteger)imagesToSave.count;', comment)

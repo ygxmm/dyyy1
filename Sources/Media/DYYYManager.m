@@ -1354,18 +1354,11 @@ static NSString *DYYYAlbumDescriptionForAwemeModel(AWEAwemeModel *awemeModel, NS
 #pragma mark - 评论区图片保存
 
 + (void)saveCommentImages:(NSArray *)imageModels
-             currentIndex:(NSInteger)currentIndex
                completion:(void (^)(NSInteger successCount, NSInteger livePhotoCount, NSInteger failedCount))completion {
-    if (!imageModels || imageModels.count == 0) {
+    NSArray *imagesToSave = [imageModels copy];
+    if (imagesToSave.count == 0) {
         if (completion) completion(0, 0, 0);
         return;
-    }
-
-    NSArray *imagesToSave = nil;
-    if (currentIndex >= 0 && currentIndex < (NSInteger)imageModels.count) {
-        imagesToSave = @[imageModels[currentIndex]];
-    } else {
-        imagesToSave = imageModels;
     }
 
     // 分离普通图片和实况照片

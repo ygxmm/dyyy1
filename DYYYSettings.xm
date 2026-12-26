@@ -54,8 +54,21 @@ static BOOL DYYYCommitValidatedBackup(NSDictionary *settings, NSDictionary<NSStr
         NSString *domain = NSBundle.mainBundle.bundleIdentifier;
         if (!documents.length || !domain.length) return NO;
         NSSet *keysToRemove = settings[DYYY_ENABLE_AUTO_PLAY_KEY] ? [NSSet setWithObject:@"DYYYisEnableAutoPlay"] : [NSSet set];
-        if (!DYYYCommitSettingsBackup(settings, icons, keysToRemove,
-            NSUserDefaults.standardUserDefaults, domain, [NSURL fileURLWithPath:documents isDirectory:YES], error)) return NO;
+        __block BOOL committed = NO;
+        __block NSError *commitError = nil;
+        void (^commit)(void) = ^{
+          committed = DYYYCommitSettingsBackup(settings, icons, keysToRemove,
+              NSUserDefaults.standardUserDefaults, domain, [NSURL fileURLWithPath:documents isDirectory:YES], &commitError);
+        };
+        if (settings[@"DYYYABTestModeString"] || settings[@"DYYYRemoteConfigURL"] || settings[DYYY_REMOTE_CONFIG_FLAG_KEY]) {
+            [DYYYABTestHook performRemoteSourceChange:commit];
+        } else {
+            commit();
+        }
+        if (!committed) {
+            if (error) *error = commitError;
+            return NO;
+        }
     } @catch (__unused NSException *exception) {
         if (error) *error = [NSError errorWithDomain:DYYYSettingsBackupValidationErrorDomain code:3 userInfo:@{NSLocalizedDescriptionKey: @"恢复失败，提交前发生异常"}];
         return NO;
@@ -4644,6 +4657,16 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                                    optionsArray:modeOptions
                                                      headerText:@"选择本地配置的应用方式"
                                                  onPresentingVC:topView()
+                                               selectionWillDismiss:^(NSString *selectedValue) {
+                                                 NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                                                 BOOL remote = [selectedValue isEqualToString:DYYY_REMOTE_MODE_STRING];
+                                                 if ([[defaults objectForKey:@"DYYYABTestModeString"] isEqual:selectedValue] &&
+                                                     [defaults boolForKey:DYYY_REMOTE_CONFIG_FLAG_KEY] == remote) return;
+                                                 [DYYYABTestHook performRemoteSourceChange:^{
+                                                   [defaults setObject:selectedValue forKey:@"DYYYABTestModeString"];
+                                                   [defaults setBool:remote forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
+                                                 }];
+                                               }
                                                selectionChanged:^(NSString *selectedValue) {
                                                  BOOL isPatchMode = [DYYYABTestHook isPatchMode];
                                                  if ([DYYYABTestHook isRemoteMode]) {
@@ -4652,17 +4675,7 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                                      item.detail = isPatchMode ? @"覆写模式" : @"替换模式";
                                                  }
 
-                                                 BOOL wasRemote = [[NSUserDefaults standardUserDefaults] boolForKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-
-                                                 if ([selectedValue isEqualToString:DYYY_REMOTE_MODE_STRING]) {
-                                                     [[NSUserDefaults standardUserDefaults] setBool:YES forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-                                                     refreshConfigConflictState();
-                                                 } else {
-                                                     if (wasRemote) {
-                                                         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:DYYY_REMOTE_CONFIG_FLAG_KEY];
-                                                         refreshConfigConflictState();
-                                                     }
-                                                 }
+                                                 refreshConfigConflictState();
 
                                                  if (![selectedValue isEqualToString:currentMode]) {
                                                      [DYYYABTestHook applyFixedABTestData];
@@ -5804,8 +5817,10 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                             NSString *bundleIdentifier = [[NSBundle mainBundle] bundleIdentifier];
                                             NSString *plistPath = [preferencesPath stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", bundleIdentifier]];
 
-                                            NSError *error = nil;
-                                            [[NSFileManager defaultManager] removeItemAtPath:plistPath error:&error];
+                                            __block NSError *error = nil;
+                                            [DYYYABTestHook performRemoteSourceChange:^{
+                                              [[NSFileManager defaultManager] removeItemAtPath:plistPath error:&error];
+                                            }];
 
                                             if (!error) {
                                                 [DYYYUtils showToast:@"抖音设置已清除，应用即将退出"];
@@ -5834,11 +5849,13 @@ void showDYYYSettingsVC(UIViewController *rootVC, BOOL hasAgreed) {
                                         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
                                         NSDictionary *allDefaults = [defaults dictionaryRepresentation];
 
-                                        for (NSString *key in allDefaults.allKeys) {
-                                            if ([key hasPrefix:@"DYYY"]) {
-                                                [defaults removeObjectForKey:key];
-                                            }
-                                        }
+                                        [DYYYABTestHook performRemoteSourceChange:^{
+                                          for (NSString *key in allDefaults.allKeys) {
+                                              if ([key hasPrefix:@"DYYY"]) {
+                                                  [defaults removeObjectForKey:key];
+                                              }
+                                          }
+                                        }];
                                         [DYYYUtils showToast:@"插件设置已清除，请重启应用"];
                                       }];
           }];

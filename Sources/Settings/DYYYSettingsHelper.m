@@ -1,4 +1,5 @@
 #import "DYYYSettingsHelper.h"
+#import "DYYYABTestHook.h"
 #import "DYYYSettingsBackupValidation.h"
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -31,6 +32,13 @@
         if ([object respondsToSelector:@selector(boolValue)] && !DYYYAutoPlaySetEnabled([object boolValue])) {
             [DYYYUtils showToast:@"已保存，抖音原生连播暂未应用"];
         }
+        return;
+    }
+    if ([key isEqualToString:@"DYYYRemoteConfigURL"]) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        id old = [defaults objectForKey:key];
+        if (old == object || [old isEqual:object]) return;
+        [DYYYABTestHook performRemoteSourceChange:^{ [defaults setObject:object forKey:key]; }];
         return;
     }
     [[NSUserDefaults standardUserDefaults] setObject:object forKey:key];

@@ -21,50 +21,17 @@ typedef const void *(__attribute__((swiftcall)) *DYYYSwiftFieldType)(const void 
 typedef DYYYSwiftReflectedTypeName (*DYYYSwiftGetTypeName)(const void *, bool);
 
 static inline bool DYYYSwiftTypeNameMatchesObjectClass(DYYYSwiftReflectedTypeName name, Class expectedClass) {
-    if (!name.data || !name.size || !expectedClass || name.size > 1024) return false;
-    char *actual = malloc(name.size + 1);
-    if (!actual) return false;
-    memcpy(actual, name.data, name.size);
-    actual[name.size] = '\0';
-
-    // Swift lazy storage is commonly Optional<SomeReference>; compare the wrapped type.
-    const char *wrappers[] = {
-        "Swift.Optional<", "Optional<", "Swift.ImplicitlyUnwrappedOptional<",
-        "ImplicitlyUnwrappedOptional<"
-    };
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (size_t index = 0; index < sizeof(wrappers) / sizeof(wrappers[0]); index++) {
-            size_t prefix = strlen(wrappers[index]);
-            size_t length = strlen(actual);
-            if (length > prefix && !strncmp(actual, wrappers[index], prefix) && actual[length - 1] == '>') {
-                memmove(actual, actual + prefix, length - prefix - 1);
-                actual[length - prefix - 1] = '\0';
-                changed = true;
-                break;
-            }
-        }
-    }
-
-    const char *display = NSStringFromClass(expectedClass).UTF8String;
-    const char *runtime = class_getName(expectedClass);
-    bool matches = (display && !strcmp(actual, display)) || (runtime && !strcmp(actual, runtime));
-    if (!matches && display) {
-        const char *simple = strrchr(display, '.');
-        simple = simple ? simple + 1 : display;
-        size_t actualLength = strlen(actual), simpleLength = strlen(simple);
-        matches = simpleLength && actualLength > simpleLength && actual[actualLength - simpleLength - 1] == '.' &&
-                  !strcmp(actual + actualLength - simpleLength, simple);
-    }
-    free(actual);
-    return matches;
+    // 只接收已核实的完整限定名和单层 Optional；Swift 返回的是定长字节串。
+    const char *expected = expectedClass == UIButton.class ? "Swift.Optional<__C.UIButton>" :
+                           expectedClass == UILabel.class ? "Swift.Optional<__C.UILabel>" : NULL;
+    return expected && name.data && name.size == strlen(expected) && !memcmp(name.data, expected, name.size);
 }
 
 static inline ptrdiff_t DYYYSwiftReflectedIvarOffset(Class cls, const char *key,
-                                                       const char *expectedScalarType,
-                                                       Class expectedObjectClass) {
-    if (!cls || !key || (!!expectedScalarType == !!expectedObjectClass)) return 0;
+                                                   const char *expectedScalarType,
+                                                   Class expectedObjectClass) {
+    if (!cls || !key || !*key || (!!expectedScalarType == !!expectedObjectClass)) return 0;
+    if (expectedScalarType && strcmp(expectedScalarType, "CoreGraphics.CGFloat")) return 0;
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
     Ivar field = NULL;
@@ -75,14 +42,20 @@ static inline ptrdiff_t DYYYSwiftReflectedIvarOffset(Class cls, const char *key,
     free(ivars);
     if (!field) return 0;
 
+    // 即使 ObjC 主动给出对象编码，也须继续核实 Swift 强引用、可变性及完整类型。
     const char *encoding = ivar_getTypeEncoding(field);
+    if (!encoding) return 0;
+    if (*encoding && expectedObjectClass) {
+        const char *typed = expectedObjectClass == UIButton.class ? "@\"UIButton\"" :
+                            expectedObjectClass == UILabel.class ? "@\"UILabel\"" : NULL;
+        if (!typed || (strcmp(encoding, "@") && strcmp(encoding, typed))) return 0;
+    } else if (*encoding && strcmp(encoding, @encode(CGFloat))) return 0;
+
     ptrdiff_t offset = ivar_getOffset(field);
     size_t alignment = expectedObjectClass ? _Alignof(void *) : _Alignof(CGFloat);
     size_t size = expectedObjectClass ? sizeof(id) : sizeof(CGFloat);
-    if (!encoding || (expectedObjectClass ? (encoding[0] && encoding[0] != '@')
-                                          : (encoding[0] && strcmp(encoding, @encode(CGFloat)))) ||
-        offset <= 0 || offset % alignment ||
-        (size_t)offset < class_getInstanceSize(class_getSuperclass(cls)) ||
+    Class parent = class_getSuperclass(cls);
+    if (!parent || offset <= 0 || offset % alignment || (size_t)offset < class_getInstanceSize(parent) ||
         (size_t)offset + size > class_getInstanceSize(cls)) return 0;
 
     DYYYSwiftFieldCount fieldCount = (DYYYSwiftFieldCount)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveCount");
@@ -112,20 +85,16 @@ static inline ptrdiff_t DYYYSwiftReflectedIvarOffset(Class cls, const char *key,
 
 static inline bool DYYYSwiftObjectIvarCompatible(Class cls, Ivar ivar, Class expectedClass) {
     if (!cls || !ivar || !expectedClass) return false;
-    const char *key = ivar_getName(ivar);
-    const char *encoding = ivar_getTypeEncoding(ivar);
-    ptrdiff_t offset = ivar_getOffset(ivar);
-    if (!key || !encoding) return false;
-
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
     bool declaredHere = false;
     for (unsigned int index = 0; index < count; index++) {
-        if (ivar_getOffset(ivars[index]) == offset && ivar_getName(ivars[index]) &&
-            !strcmp(ivar_getName(ivars[index]), key)) { declaredHere = true; break; }
+        if (ivars[index] == ivar) { declaredHere = true; break; }
     }
     free(ivars);
     if (!declaredHere) return false;
-    if (encoding[0]) return encoding[0] == '@';
-    return DYYYSwiftReflectedIvarOffset(cls, key, NULL, expectedClass) == offset;
+
+    const char *key = ivar_getName(ivar);
+    ptrdiff_t offset = ivar_getOffset(ivar);
+    return offset > 0 && DYYYSwiftReflectedIvarOffset(cls, key, NULL, expectedClass) == offset;
 }

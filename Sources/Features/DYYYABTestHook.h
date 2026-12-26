@@ -34,6 +34,9 @@
 /** 获取当前ABTest数据 (从 AWEABTestManager 获取) */
 + (NSDictionary *)getCurrentABTestData;
 
+/** 在调用线程同步写入来源偏好；写入前撤销旧请求，期间不受理新请求。 */
++ (void)performRemoteSourceChange:(void (^ _Nonnull)(void))change;
+
 /** 当前是否处于远程模式 */
 + (BOOL)isRemoteMode;
 

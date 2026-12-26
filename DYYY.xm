@@ -46,6 +46,7 @@
 
 // 管理器
 #import "DYYYManager.h"
+#import "DYYYMediaChooserSheet.h"
 #import "DYYYHookManager.h"
 #import "DYYYRuntimeHookInstaller.h"
 #import "DYYYLoginBypassManager.h"
@@ -7024,6 +7025,62 @@ BOOL commentLivePhotoNotWaterMark = DYYYGetBool(@"DYYYCommentLivePhotoNotWaterMa
 }
 %end
 
+// 实际声明在参数对象；仅旧宿主仍提供同名方法时允许读取上下文。
+static AWECommentModel *DYYYSelectedMenuComment(AWECommentLongPressPanelContext *context, AWECommentLongPressPanelParam *params) {
+    AWECommentModel *selected = [params respondsToSelector:@selector(selectdComment)] ? [params selectdComment] : nil;
+    if (!selected && [context respondsToSelector:@selector(selectdComment)]) selected = [context selectdComment];
+    return selected;
+}
+
+static BOOL DYYYCommentIsExplicitList(id source) {
+    if ([source isKindOfClass:NSNumber.class]) return [(NSNumber *)source isEqualToNumber:@0];
+    return [source isKindOfClass:NSString.class] && [(NSString *)source isEqualToString:@"0"];
+}
+
+static void DYYYRequestCommentImages(AWECommentModel *comment, NSArray *images, AWECommentLongPressPanelParam *params) {
+    NSArray *snapshot = [images copy];
+    if (!snapshot.count) return;
+    NSDictionary *extra = [params respondsToSelector:@selector(extraParams)] ? [params extraParams] : nil;
+    id source = [extra isKindOfClass:NSDictionary.class] ? extra[@"is_pic_inflow"] : nil;
+    void (^save)(NSArray *) = ^(NSArray *selected) {
+        if (!DYYYGetBool(@"DYYYForceDownloadCommentImage")) return;
+        // 弹窗关闭时可能已经换绑；只操作当次评论的同一组图片。
+        AWECommentModel *bound = [params respondsToSelector:@selector(selectdComment)] ? [params selectdComment] : nil;
+        NSArray *current = [comment imageList];
+        if ((bound && bound != comment) || ![current isKindOfClass:NSArray.class] || current.count != snapshot.count) {
+            [DYYYUtils showToast:@"评论图片已变化，请重新选择"];
+            return;
+        }
+        for (NSUInteger i = 0; i < snapshot.count; ++i) {
+            if (current[i] != snapshot[i]) {
+                [DYYYUtils showToast:@"评论图片已变化，请重新选择"];
+                return;
+            }
+        }
+        [DYYYUtils showToast:selected.count == 1 ? @"正在保存所选图片..." :
+            [NSString stringWithFormat:@"正在保存 %lu 张图片...", (unsigned long)selected.count]];
+        [DYYYManager saveCommentImages:selected
+            completion:^(NSInteger successCount, NSInteger livePhotoCount, NSInteger failedCount) {
+                NSMutableString *message = [NSMutableString stringWithFormat:@"成功保存 %ld 张", (long)successCount];
+                if (livePhotoCount > 0) [message appendFormat:@"\n(含 %ld 张实况照片)", (long)livePhotoCount];
+                if (failedCount > 0) [message appendFormat:@"\n失败 %ld 张", (long)failedCount];
+                [DYYYUtils showToast:message];
+            }];
+    };
+    if (snapshot.count == 1 || DYYYCommentIsExplicitList(source)) {
+        save(snapshot);
+        return;
+    }
+    // 大图和来源不明都不自动下载。复用原有单选弹窗，取消时不提交任何任务。
+    NSMutableArray<DYYYMediaChooserItem *> *items = [NSMutableArray arrayWithCapacity:snapshot.count];
+    for (NSUInteger i = 0; i < snapshot.count; ++i) {
+        NSString *title = [NSString stringWithFormat:@"仅保存第 %lu 张", (unsigned long)(i + 1)];
+        id image = snapshot[i];
+        [items addObject:[DYYYMediaChooserItem itemWithTitle:title handler:^{ save(@[image]); }]];
+    }
+    [DYYYMediaChooserSheet showWithItems:items];
+}
+
 %group EnableStickerSaveMenu
 static __weak YYAnimatedImageView *targetStickerView = nil;
 
@@ -7052,7 +7109,7 @@ static __weak YYAnimatedImageView *targetStickerView = nil;
         return shouldShow;
     }
     AWECommentLongPressPanelContext *context = [self commentPageContext];
-    AWECommentModel *selected = [context selectdComment] ?: [[context params] selectdComment];
+    AWECommentModel *selected = DYYYSelectedMenuComment(context, [context params]);
     AWEIMStickerModel *sticker = [selected sticker];
     if (sticker && DYYYGetBool(@"DYYYForceDownloadEmotion")) {
         return NO;
@@ -7067,7 +7124,7 @@ static __weak YYAnimatedImageView *targetStickerView = nil;
 - (void)elementTapped {
     AWECommentLongPressPanelContext *context = [self commentPageContext];
     AWECommentLongPressPanelParam *params = [context params];
-    AWECommentModel *comment = [context selectdComment] ?: [params selectdComment];
+    AWECommentModel *comment = DYYYSelectedMenuComment(context, params);
 
     // 判断保存类型(表情包/音频/图片)
     AWEIMStickerModel *sticker = [comment sticker];
@@ -7075,11 +7132,8 @@ static __weak YYAnimatedImageView *targetStickerView = nil;
     AWECommentAudioModel *audio = [comment audioModel];
     BOOL hasAudio = (audio && audio.content);
 
-    NSArray *imageList = nil;
-    if ([comment respondsToSelector:@selector(imageList)]) {
-        imageList = [comment imageList];
-    }
-    BOOL hasImages = (imageList && imageList.count > 0);
+    NSArray *imageList = [comment respondsToSelector:@selector(imageList)] ? [comment imageList] : nil;
+    BOOL hasImages = [imageList isKindOfClass:NSArray.class] && imageList.count > 0;
 
     // 整条评论菜单不提供表情保存；表情仅通过直接长按保存
     if (sticker && DYYYGetBool(@"DYYYForceDownloadEmotion")) {
@@ -7106,57 +7160,7 @@ static __weak YYAnimatedImageView *targetStickerView = nil;
 
     // 图片保存逻辑
     if (hasImages && DYYYGetBool(@"DYYYForceDownloadCommentImage")) {
-        // 检查 is_pic_inflow 判断是保存全部还是单张
-        // is_pic_inflow = 1: 点开具体图片后长按 -> 只保存当前图片
-        // is_pic_inflow = 0: 直接在评论区长按 -> 保存全部图片
-        NSDictionary *extraParams = [params extraParams];
-        BOOL isPicInflow = NO;
-        if (extraParams && [extraParams isKindOfClass:[NSDictionary class]]) {
-            id isPicInflowValue = extraParams[@"is_pic_inflow"];
-            if (isPicInflowValue) {
-                isPicInflow = [isPicInflowValue integerValue] == 1;
-            }
-        }
-
-        NSInteger currentIndex = -1; // -1 表示保存全部
-
-        if (isPicInflow) {
-            // 使用 DYYYUtils 封装的方法查找目标控制器
-            UIViewController *topVC = [DYYYUtils topView];
-
-            // 获取 Ivar 定义的类和目标控制器类
-            Class ivarClass = NSClassFromString(@"AWECommentMediaFeedSwfitImpl.CommentMediaFeedCellViewController");
-            Class targetClass = NSClassFromString(@"AWECommentMediaFeedSwfitImpl.CommentMediaFeedCommonImageCellViewController");
-
-            if (ivarClass && targetClass && topVC) {
-                Ivar multiIndexIvar = class_getInstanceVariable(ivarClass, "currentIndexInMultiImageList");
-                if (multiIndexIvar) {
-                    UIViewController *cellVC = [DYYYUtils findViewControllerOfClass:targetClass inViewController:topVC];
-                    if (cellVC) {
-                        ptrdiff_t offset = ivar_getOffset(multiIndexIvar);
-                        NSInteger *ptr = (NSInteger *)((char *)(__bridge void *)cellVC + offset);
-                        currentIndex = *ptr;
-                    }
-                }
-            }
-        }
-
-        NSString *hint = (currentIndex >= 0) ? @"正在保存当前图片..." :
-            [NSString stringWithFormat:@"正在保存 %lu 张图片...", (unsigned long)imageList.count];
-        [DYYYUtils showToast:hint];
-
-        [DYYYManager saveCommentImages:imageList
-                            currentIndex:currentIndex
-                            completion:^(NSInteger successCount, NSInteger livePhotoCount, NSInteger failedCount) {
-            NSMutableString *message = [NSMutableString stringWithFormat:@"成功保存 %ld 张", (long)successCount];
-            if (livePhotoCount > 0) {
-                [message appendFormat:@"\n(含 %ld 张实况照片)", (long)livePhotoCount];
-            }
-            if (failedCount > 0) {
-                [message appendFormat:@"\n失败 %ld 张", (long)failedCount];
-            }
-            [DYYYUtils showToast:message];
-        }];
+        DYYYRequestCommentImages(comment, imageList, params);
         return;
     }
 
