@@ -214,8 +214,10 @@ class Panel(unittest.TestCase):
         self.assertNotIn('origTapAction', tap)
         controls = _body('static BOOL ResolvePanelControls')
         for key in ('class_copyIvarList(holderClass', '"fullScreenBtn"', '"fullScreenLeaveBtn"',
-                    'ivar_getTypeEncoding', 'com.ss.iphone.ugc.Aweme', '416027'):
+                    'DYYYSwiftObjectIvarCompatible(holderClass, grow, UIButton.class)',
+                    'DYYYSwiftObjectIvarCompatible(holderClass, shrink, UIButton.class)'):
             self.assertIn(key, controls)
+        self.assertNotIn('CFBundleVersion', controls)
         self.assertNotIn('accessibilityIdentifier', _body('static void PanelButtonLayout'))
 
     def test_reopen_selection_is_a_transaction_not_a_persistent_resize_permission(self):
@@ -281,15 +283,15 @@ class Panel(unittest.TestCase):
         self.assertNotIn('list.window != s.window', end)
 
     def test_height_metadata_must_agree_with_objc_layout(self):
-        resolve = _body('static ptrdiff_t HeightOffset(')
         gate = _body('static BOOL HeightInputsAvailable(')
-        for token in ('com.ss.iphone.ugc.Aweme', '416027', 'HeightOffset(listHolderClass, "viewHeight")',
-                      'HeightOffset(listClass, "collectionViewHeight")'):
+        for token in ('DYYYSwiftReflectedIvarOffset(listHolderClass, "viewHeight", "CoreGraphics.CGFloat", nil)',
+                      'DYYYSwiftReflectedIvarOffset(listClass, "collectionViewHeight", "CoreGraphics.CGFloat", nil)'):
             self.assertIn(token, gate)
+        self.assertNotIn('CFBundleVersion', gate)
         for token in ('class_copyIvarList', 'ivar_getOffset', 'class_getInstanceSize', '_Alignof(CGFloat)',
                       'recursiveChildOffset', 'recursiveChildMetadata', 'info.isStrong', 'info.isVar',
                       'strcmp(info.name, key)', 'CoreGraphics.CGFloat', 'info.freeName(info.name)'):
-            self.assertIn(token, resolve)
+            self.assertIn(token, (R/'Sources/Core/DYYYSwiftIvarType.h').read_text())
 
     def test_search_copy_only_after_inline_acceptance(self):
         exp = _body('static BOOL Expand(')
@@ -656,15 +658,16 @@ class PageContextRebind(unittest.TestCase):
 
 
 class EmptyCellGlass(unittest.TestCase):
-    """416027 空态标签是单元直接子视图，并非普通评论正文。"""
+    """空态标签是单元直接子视图，并非普通评论正文。"""
     def test_empty_label_is_the_only_cell_field_exception(self):
         self.assertEqual(G.count('"$__lazy_storage_$_emptyLabel"'), 1)
         install = _body('static void InstallEmptyCell')
         for text in ('@"AWECommentPanelListSwiftImpl.EmptyCell"', 'class_copyIvarList(cls,',
-                     'ivar_getTypeEncoding', '@"com.ss.iphone.ugc.Aweme"', '@"416027"',
-                     'EmptyLabelEncodingAllowed(', '"comment.glass.empty.reuse", "prepareForReuse"',
+                     'DYYYSwiftObjectIvarCompatible(cls, label, UILabel.class)',
+                     '"comment.glass.empty.reuse", "prepareForReuse"',
                      '"comment.glass.empty.layout", "layoutSubviews"'):
             self.assertIn(text, install)
+        self.assertNotIn('CFBundleVersion', install)
         self.assertIn('InstallEmptyCell(v16);', _body('void DYYYCommentGlassInstall'))
         self.assertNotIn('emptyReady', _body('void DYYYCommentGlassInstall'))
         label = _body('static UILabel *EmptyLabelForCell')
@@ -706,27 +709,16 @@ class EmptyCellGlass(unittest.TestCase):
         for name in ('ReleaseOwnedCell', 'SuspendCells'):
             self.assertIn('ReleaseEmptyCellLabel(s, cell)', dict(_function_bodies())[name])
 
-    def test_production_empty_ivar_guard(self):
-        self.assertIn('static BOOL EmptyLabelEncodingAllowed(', G)
-        program = '''#include <assert.h>
-#include <stddef.h>
-typedef int BOOL;
-''' + _body('static BOOL EmptyLabelEncodingAllowed(') + '''
-int main(void) {
-    for (int verified = 0; verified <= 1; ++verified) {
-        assert(EmptyLabelEncodingAllowed("", verified) == verified);
-        assert(!EmptyLabelEncodingAllowed(NULL, verified));
-        assert(EmptyLabelEncodingAllowed("@", verified));
-        assert(EmptyLabelEncodingAllowed("@\\"UILabel\\"", verified));
-        assert(!EmptyLabelEncodingAllowed("q", verified));
-        assert(!EmptyLabelEncodingAllowed("^@", verified));
-    }
-}'''
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = str(Path(tmp) / 'empty-label')
-            subprocess.run([os.environ.get('CC','cc'), '-std=c11', '-x', 'c', '-', '-o', exe],
-                           input=program, text=True, check=True)
-            subprocess.run([exe], check=True)
+    def test_unencoded_empty_label_field_requires_swift_reflection(self):
+        install = _body('static void InstallEmptyCell')
+        helper = (R/'Sources/Core/DYYYSwiftIvarType.h').read_text()
+        self.assertIn('DYYYSwiftObjectIvarCompatible(cls, label, UILabel.class)', install)
+        self.assertIn('DYYYSwiftReflectedIvarOffset(cls, key, NULL, expectedClass)', helper)
+        self.assertIn('DYYYSwiftTypeNameMatchesObjectClass(actualType, expectedObjectClass)', helper)
+        self.assertIn('identityMatches = type && info.isStrong && info.isVar', helper)
+        legacyBuild = '416' + '027'
+        self.assertNotIn(legacyBuild, install + helper)
+
 
 class _Obj:
     def __init__(self, name):

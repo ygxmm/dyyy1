@@ -12,6 +12,7 @@ FEATURES = ROOT / "Sources/Features"
 HEADER = (FEATURES / "DYYYCommentReplyGlass.h").read_text()
 SOURCE = (FEATURES / "DYYYCommentReplyGlass.m").read_text()
 GLASS = (FEATURES / "DYYYCommentGlass.m").read_text()
+SWIFT_IVAR = (ROOT / "Sources/Core/DYYYSwiftIvarType.h").read_text()
 MAKEFILE = (ROOT / "Makefile").read_text()
 RUNNER = (ROOT / "Tests/Media/run_media_tests.sh").read_text()
 FOOTER_EXPAND_IVAR = "$__lazy_storage_$_expandButton"
@@ -117,12 +118,9 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn("DYYYReplyMethodMatches(footer, @selector(prepareForReuse), layoutABI)", install)
         self.assertIn('DYYYReplyInstallMethod(baseFooter, "comment.reply.glass.expand-button.layout"', install)
         self.assertIn('DYYYReplyInstallMethod(footer, "comment.reply.glass.reuse"', install)
-        self.assertIn('app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"', install)
-        self.assertIn('objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"', install)
-        self.assertIn("!expandButton ||", install)
-        self.assertIn("!DYYYReplyIvarEncodingIsCompatible(expandButtonType, verifiedSwiftBuild)", install)
-        self.assertNotIn("!expandButtonType", install)
-        self.assertNotIn("expandButtonType[0]", install)
+        self.assertIn('DYYYSwiftObjectIvarCompatible(baseFooter, expandButton, UIButton.class)', install)
+        self.assertNotIn("CFBundleVersion", install)
+        self.assertNotIn("DYYYReplyIvarEncodingIsCompatible", install)
         self.assertNotIn("valueForKey", install)
 
     def test_post_native_button_label_setter_rewrites_only_exact_active_expand_button(self):
@@ -153,38 +151,16 @@ class ReplyGlassContractTests(unittest.TestCase):
         self.assertIn('DYYYReplyInstallMethod(buttonLabel, "comment.reply.glass.button-label.background-color"', install)
         self.assertIn("gDYYYReplyLabelBackgroundOriginal", install)
 
-    def test_runtime_ivar_encoding_policy_executes_production_function(self):
-        function = enclosing_function(SOURCE, "DYYYReplyIvarEncodingIsCompatible(const char *encoding")
-        compiler = shutil.which("clang") or shutil.which("cc")
-        self.assertIsNotNone(compiler, "a C compiler is required for this behavior test")
-        harness = r'''#include <stddef.h>
-typedef int BOOL;
-''' + function + r'''
-int main(void) {
-    for (int verified = 0; verified <= 1; verified++) {
-        if (DYYYReplyIvarEncodingIsCompatible(NULL, verified) != verified) return 1;
-        if (DYYYReplyIvarEncodingIsCompatible("", verified) != verified) return 2;
-        if (!DYYYReplyIvarEncodingIsCompatible("@", verified)) return 3;
-        if (!DYYYReplyIvarEncodingIsCompatible("@\"UIButton\"", verified)) return 4;
-        if (DYYYReplyIvarEncodingIsCompatible("i", verified)) return 5;
-        if (DYYYReplyIvarEncodingIsCompatible("q", verified)) return 6;
-        if (DYYYReplyIvarEncodingIsCompatible("^v", verified)) return 7;
-    }
-    return 0;
-}
-'''
-        with tempfile.TemporaryDirectory(prefix="dyyy-reply-ivar-") as directory:
-            source_path = Path(directory) / "ivar_encoding_policy.c"
-            binary_path = Path(directory) / "ivar_encoding_policy"
-            source_path.write_text(harness)
-            compiled = subprocess.run(
-                [compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
-                 str(source_path), "-o", str(binary_path)],
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(compiled.returncode, 0, compiled.stderr)
-            executed = subprocess.run([str(binary_path)], capture_output=True, text=True, check=False)
-            self.assertEqual(executed.returncode, 0, executed.stderr)
+    def test_unencoded_button_ivar_requires_swift_reflection(self):
+        install = SOURCE[SOURCE.index("void DYYYCommentReplyGlassInstall(void)"):
+                         SOURCE.index("void DYYYCommentReplyGlassSetList")]
+        self.assertIn("DYYYSwiftObjectIvarCompatible(baseFooter, expandButton, UIButton.class)", install)
+        self.assertIn("DYYYSwiftReflectedIvarOffset(cls, key, NULL, expectedClass)", SWIFT_IVAR)
+        self.assertIn("DYYYSwiftTypeNameMatchesObjectClass(actualType, expectedObjectClass)", SWIFT_IVAR)
+        self.assertIn("Swift.Optional<", SWIFT_IVAR)
+        self.assertIn("info.isStrong && info.isVar", SWIFT_IVAR)
+        legacyBuild = "416" + "027"
+        self.assertNotIn(legacyBuild, SOURCE + SWIFT_IVAR)
 
     def test_color_restore_requires_exact_label_class_and_owned_clear(self):
         restore = SOURCE[SOURCE.index("static BOOL DYYYReplyCanRestore"):

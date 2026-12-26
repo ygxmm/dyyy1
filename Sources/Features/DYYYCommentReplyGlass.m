@@ -1,6 +1,7 @@
 #import "DYYYCommentReplyGlass.h"
 
 #import "DYYYRuntimeHookInstaller.h"
+#import "DYYYSwiftIvarType.h"
 #import <objc/runtime.h>
 #include <math.h>
 #include <stdlib.h>
@@ -375,12 +376,7 @@ static Ivar DYYYReplyDeclaredIvar(Class cls, const char *name) {
     return match;
 }
 
-static BOOL DYYYReplyIvarEncodingIsCompatible(const char *encoding, BOOL verifiedSwiftBuild) {
-    // 抖音 416027 的这个 Swift 懒加载字段没有 Objective-C 类型编码，已实测为 UIButton。
-    // 其他构建若缺少编码，不能据此认定字段存放对象。
-    return encoding && encoding[0] ? encoding[0] == '@' : verifiedSwiftBuild;
-}
-
+// Ivar 编码为空时，按 Swift 反射确认懒加载存储是强引用 UIButton。
 static void DYYYReplyBaseFooterLayout(id self, SEL cmd) {
     if (gDYYYReplyBaseFooterLayoutOriginal)
         ((void (*)(id, SEL))gDYYYReplyBaseFooterLayoutOriginal)(self, cmd);
@@ -420,14 +416,10 @@ void DYYYCommentReplyGlassInstall(void) {
     Class button = NSClassFromString(@"AWECommentSwiftBizUI.CommentInteractionBaseButton");
     Class buttonLabel = NSClassFromString(@"UIButtonLabel");
     Ivar expandButton = DYYYReplyDeclaredIvar(baseFooter, "$__lazy_storage_$_expandButton");
-    const char *expandButtonType = expandButton ? ivar_getTypeEncoding(expandButton) : NULL;
-    NSBundle *app = NSBundle.mainBundle;
-    BOOL verifiedSwiftBuild = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
-        [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
     const char *layoutABI = "v16@0:8";
     const char *labelBackgroundABI = "v24@0:8@16";
-    if (!baseFooter || !footer || !magicList || !button || !buttonLabel || !expandButton ||
-        !DYYYReplyIvarEncodingIsCompatible(expandButtonType, verifiedSwiftBuild) ||
+    if (!baseFooter || !footer || !magicList || !button || !buttonLabel ||
+        !DYYYSwiftObjectIvarCompatible(baseFooter, expandButton, UIButton.class) ||
         ![button isSubclassOfClass:UIButton.class] ||
         !DYYYReplyMethodMatches(baseFooter, @selector(layoutSubviews), layoutABI) ||
         !DYYYReplyMethodMatches(button, @selector(layoutSubviews), layoutABI) ||

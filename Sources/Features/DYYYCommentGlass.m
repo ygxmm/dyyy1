@@ -6,9 +6,9 @@
 #import "DYYYRuntimeHookInstaller.h"
 #import "DYYYUtils.h"
 #import "AwemeHeaders.h"
+#import "DYYYSwiftIvarType.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
-#import <dlfcn.h>
 #import <stdbool.h>
 #import <math.h>
 #import <stdlib.h>
@@ -635,71 +635,19 @@ static BOOL ExpansionBindingIsCurrent(DYYYPanelGlass *s) {
         SelectedListIsCurrent(s);
 }
 
-// MARK: - 正文高度字段的版本与类型校验
+// MARK: - 正文高度字段的运行时类型校验
 
-// 这两个 Swift 高度字段缺少 Objective-C 类型编码，只在已验证的抖音 416027 中读写。
-// 通过反射核对声明类中的字段名、可变性、CGFloat 类型和偏移，不能照搬实测偏移。
-typedef struct {
-    const char *name;
-    void (*freeName)(const char *);
-    bool isStrong, isVar;
-} DYYYGlassFieldInfo;
-typedef struct { const char *data; size_t size; } DYYYGlassTypeName;
-typedef intptr_t (__attribute__((swiftcall)) *GlassFieldCount)(const void *);
-typedef intptr_t (__attribute__((swiftcall)) *GlassFieldOffset)(const void *, intptr_t);
-typedef const void *(__attribute__((swiftcall)) *GlassFieldType)(const void *, intptr_t, DYYYGlassFieldInfo *);
-typedef DYYYGlassTypeName (*GlassTypeName)(const void *, bool);
-
-static ptrdiff_t HeightOffset(Class cls, const char *key) {
-    if (!cls || sizeof(CGFloat) != sizeof(double)) return 0;
-    unsigned int count = 0;
-    Ivar *fields = class_copyIvarList(cls, &count);
-    Ivar field = NULL;
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = ivar_getName(fields[i]);
-        if (name && !strcmp(name, key)) { field = fields[i]; break; }
-    }
-    free(fields);
-    if (!field) return 0;
-    const char *encoding = ivar_getTypeEncoding(field);
-    ptrdiff_t offset = ivar_getOffset(field);
-    if (!encoding || (*encoding && strcmp(encoding, @encode(CGFloat))) || offset <= 0 ||
-        offset % _Alignof(CGFloat) || (size_t)offset < class_getInstanceSize(class_getSuperclass(cls)) ||
-        (size_t)offset + sizeof(CGFloat) > class_getInstanceSize(cls)) return 0;
-
-    GlassFieldCount fieldCount = (GlassFieldCount)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveCount");
-    GlassFieldOffset position = (GlassFieldOffset)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveChildOffset");
-    GlassFieldType metadata = (GlassFieldType)dlsym(RTLD_DEFAULT, "swift_reflectionMirror_recursiveChildMetadata");
-    GlassTypeName typeName = (GlassTypeName)dlsym(RTLD_DEFAULT, "swift_getTypeName");
-    if (!fieldCount || !position || !metadata || !typeName) return 0;
-    const void *owner = (__bridge const void *)cls;
-    intptr_t n = fieldCount(owner);
-    if (n < 1 || n > 320) return 0;
-    for (intptr_t i = 0; i < n; i++) {
-        if (position(owner, i) != offset) continue;
-        DYYYGlassFieldInfo info = {0};
-        const void *type = metadata(owner, i, &info);
-        BOOL match = type && info.isStrong && info.isVar && info.name && !strcmp(info.name, key);
-        if (info.freeName) info.freeName(info.name);
-        if (!match) return 0;
-        DYYYGlassTypeName name = typeName(type, true);
-        const char expected[] = "CoreGraphics.CGFloat";
-        return name.data && name.size == sizeof(expected) - 1 && !memcmp(name.data, expected, name.size) ? offset : 0;
-    }
-    return 0;
-}
-
+// Swift 反射逐次核对字段名、可变性、CGFloat 类型与实例布局；不依赖特定 App build 或缓存偏移。
 static ptrdiff_t rootHeightOffset, rowsHeightOffset;
 static BOOL HeightInputsAvailable(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSBundle *bundle = NSBundle.mainBundle;
-        if (![bundle.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] ||
-            ![[bundle objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"]) return;
-        rootHeightOffset = HeightOffset(listHolderClass, "viewHeight");
-        rowsHeightOffset = HeightOffset(listClass, "collectionViewHeight");
+        if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] ||
+            sizeof(CGFloat) != sizeof(double)) return;
+        rootHeightOffset = DYYYSwiftReflectedIvarOffset(listHolderClass, "viewHeight", "CoreGraphics.CGFloat", nil);
+        rowsHeightOffset = DYYYSwiftReflectedIvarOffset(listClass, "collectionViewHeight", "CoreGraphics.CGFloat", nil);
     });
-    return rootHeightOffset && rowsHeightOffset;
+    return rootHeightOffset > 0 && rowsHeightOffset > 0;
 }
 
 // MARK: - 列表根视图与正文高度的同步写入
@@ -1329,7 +1277,7 @@ static DYYYPanelGlass *ForHolder(id holder) {
     return s && s.root == root && s.inner.viewIfLoaded == root ? s : nil;
 }
 static BOOL HandlePanelTap(id action, UITapGestureRecognizer *gesture) {
-    // 抖音 416027 的展开和收起按钮由手势代理执行闭包，不经过 holder 的进出全屏方法。
+    // 原生展开/收起按钮通过手势代理执行闭包，不经过 holder 的进出全屏方法。
     if (!expansionReady || !NSThread.isMainThread || object_getClass(action) != tapActionClass ||
         object_getClass(gesture) != tapGestureClass || gesture.delegate != action ||
         gesture.state != UIGestureRecognizerStateRecognized) return NO;
@@ -1372,15 +1320,11 @@ static BOOL Install(Class cls, const char *key, const char *selector, const char
                                       replacement, &abi, 1, original};
     return cls && DYYYInstallRuntimeHook(request).status == DYYYRuntimeHookInstallStatusInstalled && *original;
 }
-// 仅在抖音 416027 实测该 Swift 字段的编码为空串。字段缺失、编码缺失或类型非对象时均拒绝。
-static BOOL EmptyLabelEncodingAllowed(const char *encoding, BOOL verifiedBuild) {
-    return encoding && (encoding[0] ? encoding[0] == '@' : verifiedBuild);
-}
+// Swift 字段无 Objective-C 编码时，必须由反射确认它是强引用 UILabel。
 static void InstallEmptyCell(const char *abi) {
     if (emptyReady) return;
     Class cls = NSClassFromString(@"AWECommentPanelListSwiftImpl.EmptyCell");
     if (!cls || ![cls isSubclassOfClass:UICollectionViewCell.class]) return;
-    // 只读取 EmptyCell 自己声明的懒加载字段，不沿父类查找同名字段。
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList(cls, &count);
     Ivar label = NULL;
@@ -1389,11 +1333,7 @@ static void InstallEmptyCell(const char *abi) {
         if (name && !strcmp(name, "$__lazy_storage_$_emptyLabel")) { label = ivars[index]; break; }
     }
     free(ivars);
-    const char *encoding = label ? ivar_getTypeEncoding(label) : NULL;
-    NSBundle *app = NSBundle.mainBundle;
-    BOOL verifiedBuild = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
-        [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
-    if (!EmptyLabelEncodingAllowed(encoding, verifiedBuild)) return;
+    if (!DYYYSwiftObjectIvarCompatible(cls, label, UILabel.class)) return;
     Method layout = class_getInstanceMethod(cls, @selector(layoutSubviews));
     Method reuse = class_getInstanceMethod(cls, @selector(prepareForReuse));
     const char *layoutType = layout ? method_getTypeEncoding(layout) : NULL;
@@ -1407,25 +1347,22 @@ static void InstallEmptyCell(const char *abi) {
                  Install(cls, "comment.glass.empty.layout", "layoutSubviews", abi,
                          (IMP)EmptyCellLayout, &origEmptyCellLayout);
 }
-// 只从已核实的两个字段识别按钮，不按文案、位置或布局顺序猜测。
+// 全屏按钮必须是 holder 自身声明的强引用 UIKit 按钮字段；无编码时用 Swift 反射确认真实类型。
 static BOOL ResolvePanelControls(void) {
     if (!holderClass || ![buttonsClass isSubclassOfClass:UIButton.class] ||
         ![tapGestureClass isSubclassOfClass:UITapGestureRecognizer.class]) return NO;
-    NSBundle *app = NSBundle.mainBundle;
-    BOOL known = [app.bundleIdentifier isEqualToString:@"com.ss.iphone.ugc.Aweme"] &&
-        [[app objectForInfoDictionaryKey:@"CFBundleVersion"] isEqual:@"416027"];
     unsigned int count = 0;
     Ivar *fields = class_copyIvarList(holderClass, &count);
     Ivar grow = NULL, shrink = NULL;
     for (unsigned int i = 0; i < count; ++i) {
         const char *name = ivar_getName(fields[i]);
-        if (!name || (strcmp(name, "fullScreenBtn") && strcmp(name, "fullScreenLeaveBtn"))) continue;
-        const char *types = ivar_getTypeEncoding(fields[i]);
-        if (!types || (types[0] ? types[0] != '@' : !known)) continue;
-        if (!strcmp(name, "fullScreenBtn")) grow = fields[i]; else shrink = fields[i];
+        if (!name) continue;
+        if (!strcmp(name, "fullScreenBtn")) grow = fields[i];
+        else if (!strcmp(name, "fullScreenLeaveBtn")) shrink = fields[i];
     }
     free(fields);
-    if (!grow || !shrink) return NO;
+    if (!DYYYSwiftObjectIvarCompatible(holderClass, grow, UIButton.class) ||
+        !DYYYSwiftObjectIvarCompatible(holderClass, shrink, UIButton.class)) return NO;
     holderMagnifyIvar = grow; holderShrinkIvar = shrink;
     return YES;
 }
