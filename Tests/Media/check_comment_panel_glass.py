@@ -288,10 +288,13 @@ class Panel(unittest.TestCase):
                       'DYYYSwiftReflectedIvarOffset(listClass, "collectionViewHeight", "CoreGraphics.CGFloat", nil)'):
             self.assertIn(token, gate)
         self.assertNotIn('CFBundleVersion', gate)
+        helper = (R/'Sources/Core/DYYYSwiftIvarType.h').read_text()
         for token in ('class_copyIvarList', 'ivar_getOffset', 'class_getInstanceSize', '_Alignof(CGFloat)',
                       'recursiveChildOffset', 'recursiveChildMetadata', 'info.isStrong', 'info.isVar',
-                      'strcmp(info.name, key)', 'CoreGraphics.CGFloat', 'info.freeName(info.name)'):
-            self.assertIn(token, (R/'Sources/Core/DYYYSwiftIvarType.h').read_text())
+                      'strcmp(info.name, key)', 'info.freeName(info.name)',
+                      '!memcmp(actualType.data, expectedScalarType'):
+            self.assertIn(token, helper)
+        self.assertIn('"CoreGraphics.CGFloat"', gate)
 
     def test_search_copy_only_after_inline_acceptance(self):
         exp = _body('static BOOL Expand(')
