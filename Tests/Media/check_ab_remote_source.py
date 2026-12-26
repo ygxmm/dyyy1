@@ -55,9 +55,16 @@ change = between(hook, '+ (void)performRemoteSourceChange:', '/** 当前是否�
 program = r'''
 #include <assert.h>
 #include <stddef.h>
+#ifdef __APPLE__
+// Cocoa copies blocks capturing the mock class. Use the real runtime root and its object lifetime methods.
+#import <objc/NSObject.h>
+#else
+typedef bool BOOL;
+typedef unsigned long NSUInteger;
 #define YES true
 #define NO false
 #define nil ((id)0)
+#endif
 #define NSLog(...)
 #define DYYY_REMOTE_CONFIG_FLAG_KEY nil
 #define DYYY_REMOTE_CONFIG_CHANGED_NOTIFICATION nil
@@ -69,8 +76,6 @@ program = r'''
 #define NSData ABEffects
 #define NSURL ABEffects
 @class NSString, NSDictionary, NSError, NSURLResponse, ABEffects;
-typedef bool BOOL;
-typedef unsigned long NSUInteger;
 typedef int DYYYABConfigMode;
 enum { DYYYABConfigModeUnspecified, Patch, Replace, DYYYABConfigModeRemote };
 typedef void (^Block)(void);
@@ -100,7 +105,11 @@ static void dispatch_async(int, Block block) { assert(!ui); ui = (Block)_Block_c
 static void drain() { if (ui) { Block block = ui; ui = 0; block(); } }
 '''
 program += r'''
+#ifdef __APPLE__
+@interface ABEffects : NSObject
+#else
 __attribute__((objc_root_class)) @interface ABEffects
+#endif
 @property(readonly) int length;
 - (BOOL)isEqual:(id)other;
 - (void)resume;
